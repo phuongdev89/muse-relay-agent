@@ -96,10 +96,9 @@ Never paste tokens or secrets into agent chat, `project.json`, or `config.json`.
 
 ## Desktop Agent Integration (Codex & Antigravity)
 
-The skill package at [`skills/muse-desk/`](skills/muse-desk/SKILL.md) uses standard YAML frontmatter (`name: muse-desk`) and works with both **Codex** and **Antigravity**.
+The skill package at [`skills/muse-desk/`](skills/muse-desk/SKILL.md) uses standard YAML frontmatter (`name: muse-desk`), includes a self-contained [`scripts/bootstrap.sh`](skills/muse-desk/scripts/bootstrap.sh), and works with both **Codex** and **Antigravity**.
 
-1. **Ensure the CLI binary is available** (`npm run build && npm link` so `desk` and `muse-desk` are on `PATH`).
-2. **Install or symlink the skill**:
+1. **Install or symlink `skills/muse-desk`** (you can copy only `skills/muse-desk/` to a fresh machine that has Node.js `>= 22`, `git`, `ffmpeg`, and `ffprobe`):
    - **Codex:** symlink or copy `skills/muse-desk` into your Codex skills directory (e.g., `~/.codex/skills/muse-desk`):
      ```bash
      mkdir -p ~/.codex/skills
@@ -110,7 +109,8 @@ The skill package at [`skills/muse-desk/`](skills/muse-desk/SKILL.md) uses stand
      mkdir -p ~/.gemini/config/skills
      ln -sfn "$(pwd)/skills/muse-desk" ~/.gemini/config/skills/muse-desk
      ```
-3. **Give the desktop agent a brief** (for example: *"Create a 40-second animated short using the `muse-desk` skill in `./my-video`"*). The skill guides it through capability discovery, workspace initialization, storyboard planning, optional group coordination, idempotent execution/recovery, and `ffprobe`-verified export.
+2. **Give the desktop agent a brief** (for example: *"Create a 40-second animated short using the `muse-desk` skill in `./my-video`"*).
+   - On first run, **Step 0 (`scripts/bootstrap.sh`)** automatically clones and builds `muse-relay-agent` (into `~/.local/share/muse-relay-agent` if `desk` is not already installed), links `desk` / `muse-desk` into `~/.local/bin`, creates `~/muse-desk-workspaces`, writes `~/.config/muse-desk/config.json`, scaffolds a `0600` `~/.config/muse-desk/credentials.json`, and asks only for your bearer token / Relay URL (or confirmation to use `mock` mode).
 
 ---
 
@@ -131,6 +131,8 @@ muse-relay-agent/
 ├── skills/
 │   └── muse-desk/
 │       ├── SKILL.md              # Agent Skill for Codex & Antigravity
+│       ├── scripts/
+│       │   └── bootstrap.sh      # Auto-clone/build, link CLI, init config & 0600 credentials
 │       └── references/
 │           └── cli-workflow.md   # Payloads, error handling, and recovery playbook
 ├── src/

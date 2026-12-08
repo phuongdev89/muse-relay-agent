@@ -8,7 +8,8 @@ description: Orchestrate end-to-end local video production with Muse Relay using
 Use this skill whenever the user asks to plan, produce, resume, troubleshoot, or export a video project with Muse Relay via the `desk` (or `muse-desk`) CLI.
 
 **Binary & output contract:**
-- Invoke `desk <command> ...` (alias `muse-desk <command> ...`, or `node /path/to/muse-relay-agent/dist/cli.js <command> ...` if not globally linked).
+- Always run **Step 0 (`scripts/bootstrap.sh`)** first. It checks prerequisites (`node >= 22`, `npm`, `ffmpeg`, `ffprobe`), automatically clones/builds `muse-relay-agent` if `desk` is not yet installed, links `desk` / `muse-desk` into `~/.local/bin`, initializes `~/.config/muse-desk/config.json`, creates a `0600` `~/.config/muse-desk/credentials.json` scaffold, and outputs JSON with `deskBin`.
+- Use the `deskBin` returned by `bootstrap.sh` (typically `desk` if on `PATH`, or `~/.local/bin/desk`) for all subsequent commands.
 - Every CLI command outputs a single JSON object to stdout (`{ "ok": true, "command": "...", ... }` on success, or `{ "ok": false, "command": "...", "error": { "code": "...", "message": "..." } }` on failure with exit code `1`).
 - Pass `--compact` if you want single-line JSON output.
 - Pass `--workspace <dir>` (`-w <dir>`) on every workspace command so the target directory is explicit.
@@ -17,10 +18,11 @@ Use this skill whenever the user asks to plan, produce, resume, troubleshoot, or
 
 ## Core Guardrails (Always Enforce)
 
-1. **Check capabilities before locking durations.** Never assume `8s` clips or start/end keyframes are supported. Always run `desk capabilities` (and let `desk plan` validate against `/capabilities`) before finalizing scene durations.
-2. **Never store or paste credentials in chat or workspace files.** Bearer tokens belong only in `MUSE_DESK_TOKEN`, a `0600` credentials file (`credentials.json`), or a keychain reference (`keychain-ref`). Never write tokens into `project.json`, `config.json`, `storyboard/*`, or agent messages.
-3. **Keep Relay as the job & asset authority; keep `project.json` as the local manifest.** Do not hand-edit `project.json` to mark jobs succeeded or assets downloaded—let `desk resume`, `desk retry`, and `desk status --sync` reconcile state atomically.
-4. **Neutral "agent" terminology & group discipline.**
+1. **Bootstrap before running CLI commands.** Always run `scripts/bootstrap.sh` (from this skill's directory) on first invocation so a fresh machine has the CLI, config, workspace root, and `0600` credentials file initialized automatically.
+2. **Check capabilities before locking durations.** Never assume `8s` clips or start/end keyframes are supported. Always run `desk capabilities` (and let `desk plan` validate against `/capabilities`) before finalizing scene durations.
+3. **Never store or paste credentials in chat or workspace files.** Bearer tokens belong only in `MUSE_DESK_TOKEN`, a `0600` credentials file (`credentials.json`), or a keychain reference (`keychain-ref`). Never write tokens into `project.json`, `config.json`, `storyboard/*`, or agent messages.
+4. **Keep Relay as the job & asset authority; keep `project.json` as the local manifest.** Do not hand-edit `project.json` to mark jobs succeeded or assets downloaded—let `desk resume`, `desk retry`, and `desk status --sync` reconcile state atomically.
+5. **Neutral "agent" terminology & group discipline.**
    - Always refer to participating workers neutrally as **agents** (e.g., `"Visual Agent"`, `"Motion Agent"`). Non-neutral participant or topology terms in prose, group names, system prompts, or messages are rejected by the CLI with `forbidden_terminology`.
    - Use `--mention <agentName>` to wake **at most one** target agent per message.
    - Omit `--mention` when posting a history-only status note (`wokenAgents: []`).
@@ -29,15 +31,40 @@ Use this skill whenever the user asks to plan, produce, resume, troubleshoot, or
 
 ---
 
-## Step-by-Step Workflow (Brief → Export)
+## Step-by-Step Workflow (Bootstrap → Export)
+
+### Step 0: Auto-Bootstrap & Credential Gate (Always Run First)
+
+Run the bundled [bootstrap script](scripts/bootstrap.sh) from this skill's directory:
+
+```bash
+bash <skill-dir>/scripts/bootstrap.sh
+```
+
+(Optional flags if the user already specified them: `--relay-url <url>`, `--gateway <http|mock>`, `--workspace-dir <dir>`, `--update`.)
+
+Parse the single JSON object printed to stdout:
+- If `ok` is `false`:
+  - Stop and show the user `error.message` and `error.details.installHints` (for example, installing `node >= 22`, `ffmpeg`/`ffprobe`, `git`, or setting `MUSE_DESK_REPO_URL` if the repository is private and needs an authenticated clone URL).
+- Save `DESK_BIN` from `deskBin` (use `desk` directly if `pathReady: true`, or the absolute `deskBin` path such as `~/.local/bin/desk` if `pathReady: false`).
+- Check `needsCredential` and `credentialsPermissionsOk`:
+  - If `credentialsPermissionsOk` is `false`: tell the user to run `chmod 600 <credentialsPath>` before proceeding.
+  - If `needsCredential` is `true` (`gatewayMode: "http"` and no token yet):
+    - Tell the user that the CLI, workspace root (`defaultWorkspaceDir`), `config.json`, and `0600` credentials file (`credentialsPath`) are all set up.
+    - Ask the user **only** to:
+      1. Open `credentialsPath` (e.g. `~/.config/muse-desk/credentials.json`) and fill `"token": "<your-desk-bearer-token>"` **without pasting the token into chat** (or export `MUSE_DESK_TOKEN` in their environment).
+      2. Confirm or provide their `relayUrl` if it is not the shown `relayUrl` (currently `http://localhost:8787`), or tell you to switch to local `mock` mode (`--gateway mock`) for offline testing.
+    - Wait for the user to confirm (or provide `relayUrl` / request `mock` mode). If they give a `relayUrl` or choose `mock`, apply it with `$DESK_BIN config set ...`, then re-run `scripts/bootstrap.sh` to confirm `needsCredential: false` before moving to Step 1.
+
+---
 
 ### Step 1: Pre-Flight Config & Capabilities Check
 
-Verify Desk configuration and query Gateway capabilities before creating a project or splitting durations:
+Verify Desk configuration and query Gateway capabilities (using `$DESK_BIN` from Step 0) before creating a project or splitting durations:
 
 ```bash
-desk config show
-desk capabilities
+$DESK_BIN config show
+$DESK_BIN capabilities
 ```
 
 Parse the JSON response from `capabilities`:
@@ -48,7 +75,7 @@ Parse the JSON response from `capabilities`:
 - `capabilities.groups_enabled`: whether group collaboration rooms are available.
 - `capabilities.available_agents`: list of `{ id, name, capabilities, live }` agents available for group rooms.
 
-If `desk config show` shows `gatewayMode: "http"` and no token is configured, instruct the user to set `MUSE_DESK_TOKEN` or configure `credentials.json` (`chmod 600`) outside chat before proceeding.
+If `$DESK_BIN capabilities` fails due to connection refused on `http://localhost:8787` (`needsRelayUrl: true`), ask the user for the real Muse Relay Gateway URL (update via `$DESK_BIN config set --relay-url <url>`) or confirm whether to run in local `mock` mode (`$DESK_BIN config set --gateway mock`).
 
 ---
 

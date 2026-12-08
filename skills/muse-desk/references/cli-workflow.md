@@ -49,6 +49,7 @@ Validation rules enforced by `planProject`:
 
 | Command | Check These Fields | Expected / Healthy Value |
 |---|---|---|
+| `scripts/bootstrap.sh` | `ok`, `deskBin`, `pathReady`, `configPath`, `credentialsPath`, `needsCredential`, `needsRelayUrl`, `credentialsPermissionsOk` | `ok: true`, `deskBin` non-empty, `credentialsPermissionsOk: true`; if `needsCredential: true`, ask user to fill token into `credentialsPath` (or set `MUSE_DESK_TOKEN`) |
 | `desk capabilities` | `capabilities.video.enabled`, `capabilities.video.supported_durations_seconds`, `capabilities.video.supports_start_end_frames`, `capabilities.groups_enabled` | `enabled: true`, array of supported seconds (e.g. `[4, 5, 6, 8]`) |
 | `desk init` | `ok`, `projectId`, `webUrl`, `orchestrator`, `referenceFiles` | `ok: true`, `orchestrator: "desk"`, `projectId` non-null (unless `--no-remote`) |
 | `desk plan` | `ok`, `storyboardRevision`, `totalDurationSeconds`, `scenes[]`, `storyboardFiles` | `storyboardRevision >= 1`, `scenes.length` matches split, `storyboard/*` paths written |
@@ -96,6 +97,9 @@ Note on audio & subtitles: if you place custom `.wav`/`.mp3`/`.aac`/`.m4a`/`.ogg
 
 | Situation | Action |
 |---|---|
+| `bootstrap.sh` reports `needsCredential: true` | Everything else is initialized; instruct the user to put their bearer token into `credentialsPath` (`0600`) or export `MUSE_DESK_TOKEN`, and confirm `relayUrl` (or switch to `--gateway mock`). |
+| `bootstrap.sh` reports `clone_failed` | Ask the user to check GitHub access or re-run with `MUSE_DESK_REPO_URL=<reachable-git-url> bash scripts/bootstrap.sh`. |
+| `bootstrap.sh` reports `missing_prerequisites` | Show the user the exact install hint (`error.details.installHints`) for Node >= 22, `git`, `ffmpeg`, or `ffprobe`. |
 | `desk resume` interrupted mid-run or network dropped after `POST /jobs` | Re-run `desk resume --workspace <dir>`. Pending `create_job` intents match remote `idempotency_key` or replay with the same key—never creates duplicate jobs. |
 | `desk resume` reports `timedOut: true` | Jobs are still `queued` or `running` on Relay. Re-run `desk resume --workspace <dir>` to continue polling without re-dispatching. |
 | `desk resume` reports entries in `failedJobs` or `cancelledJobs` | Run `desk retry --workspace <dir> --scene <sceneId> --node <start\|end\|video>` for each failed node. |
