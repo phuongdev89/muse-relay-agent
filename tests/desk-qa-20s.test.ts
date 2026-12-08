@@ -375,3 +375,77 @@ test("exportProject 4x5s exact-slot clips with xfade + acrossfade preserves 20s 
     await rm(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("exportProject supports per-scene sceneTrims and scenePlaybackRates with audio atempo", async () => {
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "desk-scene-speed-"));
+  try {
+    const assetsDir = path.join(tmpDir, "assets");
+    await mkdir(path.join(assetsDir, "scene-1"), { recursive: true });
+    await execFileAsync("ffmpeg", [
+      "-y",
+      "-hide_banner",
+      "-loglevel",
+      "error",
+      "-f",
+      "lavfi",
+      "-i",
+      "color=c=blue:s=320x180:d=8:r=24",
+      "-f",
+      "lavfi",
+      "-i",
+      "sine=frequency=440:duration=8:sample_rate=44100",
+      "-c:v",
+      "libx264",
+      "-preset",
+      "ultrafast",
+      "-pix_fmt",
+      "yuv420p",
+      "-c:a",
+      "aac",
+      path.join(assetsDir, "scene-1", "video.mp4"),
+    ]);
+
+    await initWorkspace(tmpDir, {
+      title: "Per-Scene Speed Test",
+      topic: "Speed QA",
+      summary: "Test sceneTrims & scenePlaybackRates",
+      targetDurationSeconds: 5,
+      aspectRatio: "16:9",
+      referenceFiles: [],
+      createdAt: new Date().toISOString(),
+    });
+
+    const manifest = await readManifest(tmpDir);
+    manifest.scenes = [
+      {
+        id: "scene-1",
+        index: 0,
+        name: "S1",
+        role: "hook",
+        durationSeconds: 5,
+        startPrompt: "s1",
+        endPrompt: "e1",
+        videoPrompt: "v1",
+        status: "ready",
+        videoPath: "assets/scene-1/video.mp4",
+      },
+    ];
+    const { writeFile } = await import("node:fs/promises");
+    await writeFile(path.join(tmpDir, "project.json"), JSON.stringify(manifest, null, 2));
+
+    const result = await exportProject({
+      workspaceDir: tmpDir,
+      fps: 24,
+      skipUpload: true,
+      sceneTrims: { "scene-1": 1.0 },
+      scenePlaybackRates: { "scene-1": 1.25 },
+    });
+
+    assert.equal(result.qaReport.passed, true);
+    assert.ok(
+      result.qaReport.durationDeltaSeconds <= result.qaReport.frameToleranceSeconds,
+    );
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+  }
+});

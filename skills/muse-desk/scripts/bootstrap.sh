@@ -363,6 +363,7 @@ chmod +x "$REPO_DIR/dist/cli.js"
 mkdir -p "$BIN_DIR"
 case "$(uname -s 2>/dev/null || echo unknown)" in
   MINGW*|MSYS*|CYGWIN*)
+    CLI_WIN_PATH="$(cygpath -w "$REPO_DIR/dist/cli.js" 2>/dev/null || node -e 'console.log(require("path").resolve(process.argv[1], "dist", "cli.js"))' "$REPO_DIR")"
     for cmd_name in desk muse-desk; do
       cat > "$BIN_DIR/$cmd_name" <<EOF
 #!/usr/bin/env bash
@@ -371,13 +372,15 @@ EOF
       chmod +x "$BIN_DIR/$cmd_name"
       cat > "$BIN_DIR/$cmd_name.cmd" <<EOF
 @echo off
-node "%~dp0..\\..\\${REPO_DIR##*/}\\dist\\cli.js" %*
+node "$CLI_WIN_PATH" %*
 EOF
     done
+    DESK_BIN="$BIN_DIR/muse-desk.cmd"
     ;;
   *)
     ln -sfn "$REPO_DIR/dist/cli.js" "$BIN_DIR/desk"
     ln -sfn "$REPO_DIR/dist/cli.js" "$BIN_DIR/muse-desk"
+    DESK_BIN="$BIN_DIR/desk"
     ;;
 esac
 
@@ -390,7 +393,7 @@ if [ "${MUSE_DESK_SKIP_NPM_LINK:-0}" != "1" ] && [ -n "$GLOBAL_NPM_PREFIX" ] && 
   esac
 fi
 
-DESK_BIN="$BIN_DIR/desk"
+# (DESK_BIN set above per OS)
 
 # 7. Initialize single 0600 config.yaml (or existing legacy config) and defaultWorkspaceDir
 if [ -n "$CONFIG_ARG" ]; then
@@ -496,10 +499,26 @@ node -e '
   const hasToken = Boolean(show.hasToken);
   const needsCredential = cfg.gatewayMode === "http" && !hasToken;
   const needsRelayUrl = cfg.gatewayMode === "http" && cfg.relayUrl === "http://localhost:8787";
-  const originalPathDirs = (process.env.ORIGINAL_PATH || "").split(path.delimiter).filter(Boolean);
+  const normDir = (d) => {
+    let s = d.replace(/\\+$/, "");
+    if (process.platform === "win32") {
+      const m = /^\/([a-zA-Z])\/(.*)$/.exec(s);
+      if (m) s = `${m[1].toUpperCase()}:/${m[2]}`;
+      return path.resolve(s).toLowerCase();
+    }
+    return path.resolve(s);
+  };
+  const originalPathDirs = (process.env.ORIGINAL_PATH || "")
+    .split(path.delimiter)
+    .filter(Boolean)
+    .map(normDir);
+  const deskBase = path.basename(process.env.DESK_BIN);
   const pathReady =
-    path.basename(process.env.DESK_BIN) === "desk" &&
-    originalPathDirs.includes(path.dirname(process.env.DESK_BIN));
+    (deskBase === "desk" ||
+      deskBase === "muse-desk" ||
+      deskBase === "muse-desk.cmd" ||
+      deskBase === "desk.cmd") &&
+    originalPathDirs.includes(normDir(path.dirname(process.env.DESK_BIN)));
 
   console.log(JSON.stringify({
     ok: true,

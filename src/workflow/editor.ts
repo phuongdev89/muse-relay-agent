@@ -31,6 +31,8 @@ export interface ExportProjectOptions {
   transition?: ExportTransition;
   transitionDurationSeconds?: number;
   trimStartSeconds?: number;
+  sceneTrims?: Record<string, number>;
+  scenePlaybackRates?: Record<string, number>;
 }
 
 export interface QaReport {
@@ -200,6 +202,15 @@ export async function exportProject(
     const clipDurationSeconds =
       scene.durationSeconds + (hasNextTransition ? transitionDurationSeconds : 0);
 
+    const trimStartSeconds =
+      options.sceneTrims?.[scene.id] ??
+      (scene as unknown as { trim_start_seconds?: number }).trim_start_seconds ??
+      defaultTrimStartSeconds;
+    const playbackRate =
+      options.scenePlaybackRates?.[scene.id] ??
+      (scene as unknown as { playback_rate?: number }).playback_rate ??
+      1;
+
     await normalizeSceneClip({
       inputPath: srcAbs,
       outputPath: normAbs,
@@ -208,7 +219,8 @@ export async function exportProject(
       fps,
       durationSeconds: clipDurationSeconds,
       padDurationSeconds: hasNextTransition ? transitionDurationSeconds : 0,
-      trimStartSeconds: defaultTrimStartSeconds,
+      trimStartSeconds,
+      playbackRate,
     });
     normalizedAbsPaths.push(normAbs);
 
@@ -577,15 +589,36 @@ async function normalizeSceneClip(params: {
     trimStartSeconds = 0,
     playbackRate = 1,
   } = params;
+  if (!Number.isFinite(playbackRate) || playbackRate <= 0) {
+    throw new Error(`Invalid playbackRate '${playbackRate}'. Expected a positive finite number.`);
+  }
   const probe = await runFfprobe(inputPath);
   const hasAudio = Boolean(probe.audioStream);
   const ptsPrefix =
-    playbackRate > 0 && playbackRate !== 1 ? `setpts=PTS/${playbackRate},` : "";
+    playbackRate !== 1 ? `setpts=PTS/${playbackRate},` : "";
   const tpadSuffix =
     padDurationSeconds > 0
       ? `,tpad=stop_mode=clone:stop_duration=${padDurationSeconds}`
       : "";
   const vf = `${ptsPrefix}scale=${width}:${height}:force_original_aspect_ratio=decrease,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=${fps}${tpadSuffix},format=yuv420p`;
+
+  const audioFilters: string[] = [];
+  if (hasAudio && playbackRate !== 1) {
+    // Chain atempo filters to support any positive rate (each atempo must be in [0.5, 2.0])
+    let remaining = playbackRate;
+    while (remaining > 2.0) {
+      audioFilters.push("atempo=2.0");
+      remaining /= 2.0;
+    }
+    while (remaining < 0.5) {
+      audioFilters.push("atempo=0.5");
+      remaining /= 0.5;
+    }
+    audioFilters.push(`atempo=${remaining}`);
+  }
+  if (hasAudio && padDurationSeconds > 0) {
+    audioFilters.push("apad", `atrim=0:${durationSeconds}`);
+  }
 
   const args: string[] = ["-y", "-hide_banner", "-loglevel", "error"];
   if (trimStartSeconds > 0) {
@@ -600,9 +633,7 @@ async function normalizeSceneClip(params: {
     String(durationSeconds),
     "-vf",
     vf,
-    ...(hasAudio && padDurationSeconds > 0
-      ? ["-af", `apad,atrim=0:${durationSeconds}`]
-      : []),
+    ...(audioFilters.length > 0 ? ["-af", audioFilters.join(",")] : []),
     "-map",
     "0:v:0",
     "-map",

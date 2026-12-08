@@ -56,7 +56,9 @@ test("config, 0600 credentials, and secret redaction", async () => {
 
     const savedCredPath = await saveFileToken("super-secret-bearer-token-1234", loaded);
     const info = await stat(savedCredPath);
-    assert.equal(info.mode & 0o777, 0o600);
+    if (process.platform !== "win32") {
+      assert.equal(info.mode & 0o777, 0o600);
+    }
 
     const token = await resolveToken(loaded);
     assert.equal(token, "super-secret-bearer-token-1234");

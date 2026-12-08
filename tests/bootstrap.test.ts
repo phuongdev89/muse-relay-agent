@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
+import { existsSync } from "node:fs";
 import { cp, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -12,7 +13,22 @@ async function makeTempDir(prefix: string): Promise<string> {
   return mkdtemp(path.join(os.tmpdir(), prefix));
 }
 
-test("symlinked dist/cli.js executes CLI commands properly", async () => {
+async function runDeskWrapper(
+  deskBin: string,
+  args: string[],
+  options: { cwd?: string; env?: NodeJS.ProcessEnv } = {},
+): Promise<{ stdout: string; stderr: string }> {
+  if (process.platform === "win32") {
+    return execFileAsync("cmd.exe", ["/c", deskBin, ...args], options);
+  }
+  return execFileAsync(deskBin, args, options);
+}
+
+test("symlinked dist/cli.js executes CLI commands properly", async (t) => {
+  if (process.platform === "win32") {
+    t.skip("POSIX symlink test skipped on Windows without Developer Mode");
+    return;
+  }
   const tmp = await makeTempDir("desk-symlink-");
   try {
     const linkPath = path.join(tmp, "desk");
@@ -23,11 +39,82 @@ test("symlinked dist/cli.js executes CLI commands properly", async () => {
     assert.equal(parsed.command, "help");
     assert.equal(parsed.name, "muse-desk");
   } finally {
-    await rm(tmp, { recursive: true, force: true });
+    await rm(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
   }
 });
 
-test("copied muse-desk skill bootstraps repo, CLI, and single 0600 config.yaml (or .env) in fresh HOME", async () => {
+test("Windows .cmd wrapper created by bootstrap executes dist/cli.js in custom dir with spaces", async (t) => {
+  if (process.platform !== "win32") {
+    t.skip("Windows .cmd wrapper test only runs on win32");
+    return;
+  }
+  const bashBin = "C:\\Program Files\\Git\\bin\\bash.exe";
+  if (!existsSync(bashBin)) {
+    t.skip("Git Bash not found at C:\\Program Files\\Git\\bin\\bash.exe");
+    return;
+  }
+  const tmp = await makeTempDir("desk win space ");
+  try {
+    const originDir = path.join(tmp, "origin");
+    const homeDir = path.join(tmp, "home dir");
+    const customHome = path.join(tmp, "custom desk home");
+    const customBin = path.join(tmp, "custom bin dir");
+    const copiedSkillDir = path.join(tmp, "copied skill", "muse-desk");
+
+    await mkdir(originDir, { recursive: true });
+    await mkdir(homeDir, { recursive: true });
+    await mkdir(customBin, { recursive: true });
+
+    for (const entry of ["package.json", "package-lock.json", "tsconfig.json", "src", "skills"]) {
+      await cp(path.resolve(entry), path.join(originDir, entry), { recursive: true });
+    }
+    await execFileAsync("git", ["init", "-q"], { cwd: originDir });
+    await execFileAsync("git", ["config", "user.email", "test@example.com"], { cwd: originDir });
+    await execFileAsync("git", ["config", "user.name", "Test"], { cwd: originDir });
+    await execFileAsync("git", ["add", "."], { cwd: originDir });
+    await execFileAsync("git", ["commit", "-qm", "init"], { cwd: originDir });
+    await cp(path.resolve("skills/muse-desk"), copiedSkillDir, { recursive: true });
+
+    const bootstrapScript = path.join(copiedSkillDir, "scripts", "bootstrap.sh");
+    const env = {
+      ...process.env,
+      HOME: homeDir,
+      MUSE_DESK_HOME: customHome,
+      MUSE_DESK_BIN_DIR: customBin,
+      MUSE_DESK_REPO_URL: originDir,
+      MUSE_DESK_SKIP_NPM_LINK: "1",
+      PATH: `${customBin}${path.delimiter}${process.env.PATH ?? ""}`,
+    };
+    const res = await execFileAsync(bashBin, [bootstrapScript, "--gateway", "mock"], { env });
+    const parsed = JSON.parse(res.stdout) as { ok: boolean; deskBin: string; pathReady: boolean };
+    assert.equal(parsed.ok, true);
+    assert.equal(path.basename(parsed.deskBin), "muse-desk.cmd");
+    assert.equal(parsed.pathReady, true);
+
+    const helpRes = await runDeskWrapper(parsed.deskBin, ["--help"], { env });
+    const parsedHelp = JSON.parse(helpRes.stdout) as { ok: boolean; command: string; name: string };
+    assert.equal(parsedHelp.ok, true);
+    assert.equal(parsedHelp.command, "help");
+    assert.equal(parsedHelp.name, "muse-desk");
+
+    const capRes = await runDeskWrapper(parsed.deskBin, ["capabilities", "--gateway", "mock"], { env });
+    const parsedCap = JSON.parse(capRes.stdout) as { ok: boolean; command: string };
+    assert.equal(parsedCap.ok, true);
+    assert.equal(parsedCap.command, "capabilities");
+  } finally {
+    await rm(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+  }
+});
+
+test("copied muse-desk skill bootstraps repo, CLI, and single 0600 config.yaml (or .env) in fresh HOME", async (t) => {
+  const bashBin =
+    process.platform === "win32"
+      ? "C:\\Program Files\\Git\\bin\\bash.exe"
+      : "bash";
+  if (process.platform === "win32" && !existsSync(bashBin)) {
+    t.skip("Git Bash not found at C:\\Program Files\\Git\\bin\\bash.exe");
+    return;
+  }
   const tmp = await makeTempDir("desk-bootstrap-");
   try {
     const originDir = path.join(tmp, "origin");
@@ -65,7 +152,7 @@ test("copied muse-desk skill bootstraps repo, CLI, and single 0600 config.yaml (
     const bootstrapScript = path.join(copiedSkillDir, "scripts", "bootstrap.sh");
 
     // 1. Fresh machine run: clones, installs, builds, links, scaffolds single 0600 config.yaml
-    const firstRun = await execFileAsync("bash", [bootstrapScript], {
+    const firstRun = await execFileAsync(bashBin, [bootstrapScript], {
       cwd: homeDir,
       env: bootstrapEnv,
     });
@@ -87,7 +174,9 @@ test("copied muse-desk skill bootstraps repo, CLI, and single 0600 config.yaml (
     assert.equal(cfgPath.endsWith("config.yaml"), true);
     const cfgStat = await stat(cfgPath);
     if (process.platform !== "win32") {
-      assert.equal(cfgStat.mode & 0o777, 0o600);
+      if (process.platform !== "win32") {
+        assert.equal(cfgStat.mode & 0o777, 0o600);
+      }
     }
 
     const wsStat = await stat(String(firstJson.defaultWorkspaceDir));
@@ -100,7 +189,7 @@ test("copied muse-desk skill bootstraps repo, CLI, and single 0600 config.yaml (
       .replace('token: ""', "token: sk-desk-test_token_123456");
     await writeFile(cfgPath, updatedYaml, { encoding: "utf8", mode: 0o600 });
 
-    const secondRun = await execFileAsync("bash", [bootstrapScript], {
+    const secondRun = await execFileAsync(bashBin, [bootstrapScript], {
       cwd: homeDir,
       env: bootstrapEnv,
     });
@@ -121,7 +210,7 @@ test("copied muse-desk skill bootstraps repo, CLI, and single 0600 config.yaml (
       { encoding: "utf8", mode: 0o600 },
     );
 
-    const envRun = await execFileAsync("bash", [bootstrapScript], {
+    const envRun = await execFileAsync(bashBin, [bootstrapScript], {
       cwd: homeDir,
       env: bootstrapEnv,
     });
@@ -132,7 +221,7 @@ test("copied muse-desk skill bootstraps repo, CLI, and single 0600 config.yaml (
     assert.equal(envJson.needsCredential, false);
 
     // 4. Switching to mock mode via bootstrap.sh works end-to-end with bootstrapped deskBin
-    const mockRun = await execFileAsync("bash", [bootstrapScript, "--gateway", "mock"], {
+    const mockRun = await execFileAsync(bashBin, [bootstrapScript, "--gateway", "mock"], {
       cwd: homeDir,
       env: bootstrapEnv,
     });
@@ -141,7 +230,7 @@ test("copied muse-desk skill bootstraps repo, CLI, and single 0600 config.yaml (
     assert.equal(mockJson.gatewayMode, "mock");
     assert.equal(mockJson.needsCredential, false);
 
-    const capRun = await execFileAsync(String(mockJson.deskBin), ["capabilities"], {
+    const capRun = await runDeskWrapper(String(mockJson.deskBin), ["capabilities"], {
       cwd: homeDir,
       env: bootstrapEnv,
     });
@@ -149,6 +238,6 @@ test("copied muse-desk skill bootstraps repo, CLI, and single 0600 config.yaml (
     assert.equal(capJson.ok, true);
     assert.equal(capJson.capabilities.video.enabled, true);
   } finally {
-    await rm(tmp, { recursive: true, force: true });
+    await rm(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
   }
 });

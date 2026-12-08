@@ -8,6 +8,31 @@ const VALID_TRANSITIONS = new Set<ExportTransition>([
   "wipeleft",
 ]);
 
+function parseSceneMap(
+  raw: string | undefined,
+  flagName: string,
+  requirePositive = false,
+): Record<string, number> | undefined {
+  if (!raw?.trim()) return undefined;
+  const out: Record<string, number> = {};
+  for (const part of raw.split(",")) {
+    const [k, v] = part.split("=");
+    const num = Number(v);
+    if (
+      !k?.trim() ||
+      !v?.trim() ||
+      !Number.isFinite(num) ||
+      (requirePositive ? num <= 0 : num < 0)
+    ) {
+      throw new Error(
+        `Invalid --${flagName} entry '${part}'. Expected sceneId=${requirePositive ? "positive number" : "non-negative number"}.`,
+      );
+    }
+    out[k.trim()] = num;
+  }
+  return out;
+}
+
 export async function runExportCommand(argv: string[]): Promise<Record<string, unknown>> {
   const parsed = parseCommandArgs(argv, {
     fps: { type: "string" },
@@ -15,13 +40,15 @@ export async function runExportCommand(argv: string[]): Promise<Record<string, u
     transition: { type: "string" },
     "transition-duration": { type: "string" },
     "trim-start": { type: "string" },
+    "scene-trim": { type: "string" },
+    "scene-speed": { type: "string" },
   });
 
   const runtime = await buildCommandRuntime(parsed.values);
   if (runtime.flags.help) {
     return {
       usage:
-        "desk export --workspace <dir> [--fps 24] [--skip-upload] [--transition <none|fade|dissolve|wipeleft>] [--transition-duration <sec>] [--trim-start <sec>]",
+        "desk export --workspace <dir> [--fps 24] [--skip-upload] [--transition <none|fade|dissolve|wipeleft>] [--transition-duration <sec>] [--trim-start <sec>] [--scene-trim <id=sec,...>] [--scene-speed <id=rate,...>]",
     };
   }
 
@@ -45,6 +72,8 @@ export async function runExportCommand(argv: string[]): Promise<Record<string, u
       "transition-duration",
     ),
     trimStartSeconds: asNumber(parsed.values["trim-start"], "trim-start"),
+    sceneTrims: parseSceneMap(asString(parsed.values["scene-trim"]), "scene-trim"),
+    scenePlaybackRates: parseSceneMap(asString(parsed.values["scene-speed"]), "scene-speed", true),
   });
 
   return {
