@@ -54,10 +54,10 @@ Validation rules enforced by `planProject`:
 | `desk init` | `ok`, `projectId`, `webUrl`, `orchestrator`, `referenceFiles` | `ok: true`, `orchestrator: "desk"`, `projectId` non-null (unless `--no-remote`) |
 | `desk plan` | `ok`, `storyboardRevision`, `totalDurationSeconds`, `scenes[]`, `storyboardFiles` | `storyboardRevision >= 1`, `scenes.length` matches split, `storyboard/*` paths written |
 | `desk group send` | `ok`, `message.id`, `wokenAgents[]`, `replies[]` | `wokenAgents` contains targeted agent ID when `--mention` is used; `[]` when omitted |
-| `desk resume` | `ok`, `recoveredIntents[]`, `dispatchedJobIds[]`, `downloadedAssets[]`, `failedJobs[]`, `cancelledJobs[]`, `timedOut` | `failedJobs: []`, `cancelledJobs: []`, `timedOut: false`, all `scenes[].status === "ready"` |
+| `desk resume` | `ok`, `recoveredIntents[]`, `dispatchedJobIds[]`, `downloadedAssets[]`, `failedJobs[]`, `cancelledJobs[]`, `timedOut` | `failedJobs: []`, `cancelledJobs: []`, `timedOut: false`, all `scenes[].status === "ready"` (or `start`/`end` downloaded when `--keyframes-only` is set) |
 | `desk retry` | `ok`, `sceneId`, `nodeType`, `idempotencyKey`, `job.status`, `downloadedAssets[]` | `job.status: "succeeded"`, new `idempotencyKey` prefix `retry-<sceneId>-<nodeType>-...` |
 | `desk status --sync` | `ok`, `synced`, `scenes[]`, `jobs`, `pendingIntents[]` | `jobs.queued === 0 && jobs.running === 0`, `pendingIntents: []` |
-| `desk export` | `ok`, `localPath`, `absolutePath`, `qaReportPath`, `assetId`, `webUrl`, `qaReport.passed`, `ffprobe` | `qaReport.passed: true`, `qaReport.durationDeltaSeconds <= qaReport.frameToleranceSeconds`, `assetId` non-null |
+| `desk export` | `ok`, `localPath`, `absolutePath`, `qaReportPath`, `assetId`, `webUrl`, `qaReport.passed`, `ffprobe` | `qaReport.passed: true`, `qaReport.durationDeltaSeconds <= qaReport.frameToleranceSeconds`, `assetId` non-null; supports `--transition <none\|fade\|dissolve\|wipeleft>`, `--transition-duration <sec>`, `--trim-start <sec>` |
 
 ---
 

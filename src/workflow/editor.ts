@@ -21,11 +21,16 @@ const execFileAsync = promisify(execFile);
 
 const AUDIO_EXTS = new Set([".wav", ".mp3", ".aac", ".m4a", ".ogg", ".flac"]);
 
+export type ExportTransition = "none" | "fade" | "dissolve" | "wipeleft";
+
 export interface ExportProjectOptions {
   workspaceDir: string;
   client?: DeskGatewayClient;
   fps?: number;
   skipUpload?: boolean;
+  transition?: ExportTransition;
+  transitionDurationSeconds?: number;
+  trimStartSeconds?: number;
 }
 
 export interface QaReport {
@@ -120,6 +125,10 @@ export async function exportProject(
 ): Promise<ExportProjectResult> {
   const { workspaceDir } = options;
   const fps = Math.max(1, Math.round(options.fps ?? 24));
+  const transition: ExportTransition = options.transition ?? "none";
+  const transitionDurationSeconds =
+    transition === "none" ? 0 : Math.max(0, options.transitionDurationSeconds ?? 0.4);
+  const defaultTrimStartSeconds = Math.max(0, options.trimStartSeconds ?? 0);
   let manifest = await readManifest(workspaceDir);
 
   if (manifest.scenes.length === 0) {
@@ -176,11 +185,20 @@ export async function exportProject(
   }> = [];
 
   const concatLines: string[] = [];
+  const normalizedAbsPaths: string[] = [];
+  const useTransition =
+    transition !== "none" &&
+    transitionDurationSeconds > 0 &&
+    orderedScenes.length > 1;
   let cursor = 0;
-  for (const scene of orderedScenes) {
+  for (let i = 0; i < orderedScenes.length; i += 1) {
+    const scene = orderedScenes[i]!;
     const srcAbs = resolveWorkspacePath(workspaceDir, scene.videoPath!);
     const normRel = `edit/norm-${scene.id}.mp4`;
     const normAbs = resolveWorkspacePath(workspaceDir, normRel);
+    const hasNextTransition = useTransition && i < orderedScenes.length - 1;
+    const clipDurationSeconds =
+      scene.durationSeconds + (hasNextTransition ? transitionDurationSeconds : 0);
 
     await normalizeSceneClip({
       inputPath: srcAbs,
@@ -188,8 +206,11 @@ export async function exportProject(
       width,
       height,
       fps,
-      durationSeconds: scene.durationSeconds,
+      durationSeconds: clipDurationSeconds,
+      padDurationSeconds: hasNextTransition ? transitionDurationSeconds : 0,
+      trimStartSeconds: defaultTrimStartSeconds,
     });
+    normalizedAbsPaths.push(normAbs);
 
     const startSeconds = cursor;
     const endSeconds = cursor + scene.durationSeconds;
@@ -241,6 +262,10 @@ export async function exportProject(
 
   await assembleTimeline({
     concatPath: resolveWorkspacePath(workspaceDir, concatRel),
+    normalizedPaths: normalizedAbsPaths,
+    sceneDurations: orderedScenes.map((s) => s.durationSeconds),
+    transition,
+    transitionDurationSeconds,
     audioPaths: audioAbsPaths,
     subtitlePath: subtitleAbs,
     outputPath: reviewAbs,
@@ -537,22 +562,51 @@ async function normalizeSceneClip(params: {
   height: number;
   fps: number;
   durationSeconds: number;
+  padDurationSeconds?: number;
+  trimStartSeconds?: number;
+  playbackRate?: number;
 }): Promise<void> {
-  const { inputPath, outputPath, width, height, fps, durationSeconds } = params;
-  const vf = `scale=${width}:${height}:force_original_aspect_ratio=decrease,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=${fps},format=yuv420p`;
-
-  await execFileAsync("ffmpeg", [
-    "-y",
-    "-hide_banner",
-    "-loglevel",
-    "error",
-    "-i",
+  const {
     inputPath,
+    outputPath,
+    width,
+    height,
+    fps,
+    durationSeconds,
+    padDurationSeconds = 0,
+    trimStartSeconds = 0,
+    playbackRate = 1,
+  } = params;
+  const probe = await runFfprobe(inputPath);
+  const hasAudio = Boolean(probe.audioStream);
+  const ptsPrefix =
+    playbackRate > 0 && playbackRate !== 1 ? `setpts=PTS/${playbackRate},` : "";
+  const tpadSuffix =
+    padDurationSeconds > 0
+      ? `,tpad=stop_mode=clone:stop_duration=${padDurationSeconds}`
+      : "";
+  const vf = `${ptsPrefix}scale=${width}:${height}:force_original_aspect_ratio=decrease,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=${fps}${tpadSuffix},format=yuv420p`;
+
+  const args: string[] = ["-y", "-hide_banner", "-loglevel", "error"];
+  if (trimStartSeconds > 0) {
+    args.push("-ss", String(trimStartSeconds));
+  }
+  args.push("-i", inputPath);
+  if (!hasAudio) {
+    args.push("-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=44100");
+  }
+  args.push(
     "-t",
     String(durationSeconds),
     "-vf",
     vf,
-    "-an",
+    ...(hasAudio && padDurationSeconds > 0
+      ? ["-af", `apad,atrim=0:${durationSeconds}`]
+      : []),
+    "-map",
+    "0:v:0",
+    "-map",
+    hasAudio ? "0:a:0" : "1:a:0",
     "-c:v",
     "libx264",
     "-preset",
@@ -561,60 +615,116 @@ async function normalizeSceneClip(params: {
     "yuv420p",
     "-r",
     String(fps),
+    "-c:a",
+    "aac",
+    "-ar",
+    "44100",
+    "-ac",
+    "2",
     outputPath,
-  ]);
+  );
+
+  await execFileAsync("ffmpeg", args);
 }
 
 async function assembleTimeline(params: {
   concatPath: string;
+  normalizedPaths: string[];
+  sceneDurations: number[];
+  transition: ExportTransition;
+  transitionDurationSeconds: number;
   audioPaths: string[];
   subtitlePath: string;
   outputPath: string;
   targetDurationSeconds: number;
   fps: number;
 }): Promise<void> {
-  const { concatPath, audioPaths, subtitlePath, outputPath, targetDurationSeconds, fps } =
-    params;
-
-  const args: string[] = [
-    "-y",
-    "-hide_banner",
-    "-loglevel",
-    "error",
-    "-f",
-    "concat",
-    "-safe",
-    "0",
-    "-i",
+  const {
     concatPath,
-  ];
+    normalizedPaths,
+    sceneDurations,
+    transition,
+    transitionDurationSeconds,
+    audioPaths,
+    subtitlePath,
+    outputPath,
+    targetDurationSeconds,
+    fps,
+  } = params;
 
+  const useXfade =
+    transition !== "none" &&
+    transitionDurationSeconds > 0 &&
+    normalizedPaths.length > 1;
+
+  const args: string[] = ["-y", "-hide_banner", "-loglevel", "error"];
+
+  if (useXfade) {
+    for (const clipPath of normalizedPaths) {
+      args.push("-i", clipPath);
+    }
+  } else {
+    args.push("-f", "concat", "-safe", "0", "-i", concatPath);
+  }
+
+  const audioStartIndex = useXfade ? normalizedPaths.length : 1;
   for (const audioPath of audioPaths) {
     args.push("-i", audioPath);
   }
-  const subtitleInputIndex = 1 + audioPaths.length;
+  const subtitleInputIndex = audioStartIndex + audioPaths.length;
   args.push("-i", subtitlePath);
 
-  if (audioPaths.length === 1) {
-    args.push(
-      "-filter_complex",
-      `[1:a]apad,atrim=0:${targetDurationSeconds}[aout]`,
-      "-map",
-      "0:v:0",
-      "-map",
-      "[aout]",
+  const filterParts: string[] = [];
+  let videoMap = "0:v:0";
+
+  if (useXfade) {
+    let prevV = "0:v";
+    let prevA = "0:a";
+    let offset = sceneDurations[0] ?? 0;
+    for (let i = 1; i < normalizedPaths.length; i += 1) {
+      const outV = i === normalizedPaths.length - 1 ? "vout" : `vx${i}`;
+      const outA = i === normalizedPaths.length - 1 ? "aclips" : `ax${i}`;
+      filterParts.push(
+        `[${prevV}][${i}:v]xfade=transition=${transition}:duration=${transitionDurationSeconds}:offset=${offset}[${outV}]`,
+      );
+      filterParts.push(
+        `[${prevA}][${i}:a]acrossfade=d=${transitionDurationSeconds}[${outA}]`,
+      );
+      prevV = outV;
+      prevA = outA;
+      offset += sceneDurations[i] ?? 0;
+    }
+    videoMap = "[vout]";
+  }
+
+  if (useXfade) {
+    const extAudioInputs = audioPaths
+      .map((_, idx) => `[${audioStartIndex + idx}:a]`)
+      .join("");
+    filterParts.push(
+      `[aclips]${extAudioInputs}amix=inputs=${1 + audioPaths.length}:duration=longest:normalize=0,apad,atrim=0:${targetDurationSeconds}[aout]`,
+    );
+  } else if (audioPaths.length === 1) {
+    filterParts.push(
+      `[${audioStartIndex}:a]apad,atrim=0:${targetDurationSeconds}[aout]`,
     );
   } else {
-    const inputs = audioPaths.map((_, idx) => `[${idx + 1}:a]`).join("");
-    args.push(
-      "-filter_complex",
+    const inputs = audioPaths
+      .map((_, idx) => `[${audioStartIndex + idx}:a]`)
+      .join("");
+    filterParts.push(
       `${inputs}amix=inputs=${audioPaths.length}:duration=longest:normalize=0,apad,atrim=0:${targetDurationSeconds}[aout]`,
-      "-map",
-      "0:v:0",
-      "-map",
-      "[aout]",
     );
   }
+
+  args.push(
+    "-filter_complex",
+    filterParts.join(";"),
+    "-map",
+    videoMap,
+    "-map",
+    "[aout]",
+  );
 
   args.push(
     "-map",

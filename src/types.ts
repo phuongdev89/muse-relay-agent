@@ -228,6 +228,7 @@ export interface StoryboardScene {
   end_prompt: string;
   video_prompt: string;
   scale_anchor_desc?: string;
+  screen_direction?: string;
   state_change?: string;
   reference_asset_ids?: string[];
 }

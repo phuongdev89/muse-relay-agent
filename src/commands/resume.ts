@@ -7,13 +7,15 @@ export async function runResumeCommand(argv: string[]): Promise<Record<string, u
     "poll-interval-ms": { type: "string" },
     "timeout-ms": { type: "string" },
     "no-keyframes": { type: "boolean" },
+    "keyframes-only": { type: "boolean" },
+    "stop-after-keyframes": { type: "boolean" },
   });
 
   const runtime = await buildCommandRuntime(parsed.values);
   if (runtime.flags.help) {
     return {
       usage:
-        "desk resume --workspace <dir> [--sync-only] [--poll-interval-ms <ms>] [--timeout-ms <ms>] [--no-keyframes]",
+        "desk resume --workspace <dir> [--sync-only] [--poll-interval-ms <ms>] [--timeout-ms <ms>] [--no-keyframes] [--keyframes-only]",
     };
   }
 
@@ -25,6 +27,9 @@ export async function runResumeCommand(argv: string[]): Promise<Record<string, u
     pollIntervalMs: asNumber(parsed.values["poll-interval-ms"], "poll-interval-ms"),
     timeoutMs: asNumber(parsed.values["timeout-ms"], "timeout-ms"),
     keyframes: parsed.values["no-keyframes"] ? false : undefined,
+    keyframesOnly: Boolean(
+      parsed.values["keyframes-only"] || parsed.values["stop-after-keyframes"],
+    ),
   });
 
   return {

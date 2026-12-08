@@ -215,6 +215,18 @@ export async function runInitCommand(argv: string[]): Promise<Record<string, unk
 
   if (!noRemote) {
     const client = await runtime.getClient();
+    if (museRecipients.length === 0) {
+      const caps = await withTransientRetry(() => client.getCapabilities());
+      const agents = caps.available_agents ?? [];
+      const liveAgents = agents.filter((a) => a.live);
+      const selected = (liveAgents.length > 0 ? liveAgents : agents).map(
+        (a) => a.id,
+      );
+      if (selected.length > 0) {
+        museRecipients.push(...selected);
+        manifest.brief.museRecipients = [...selected];
+      }
+    }
     const projectPayload = buildCreateProjectPayload(manifest.brief, "desk");
     const projectKey = createIdempotencyKey("proj");
 

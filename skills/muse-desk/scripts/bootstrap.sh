@@ -361,8 +361,25 @@ chmod +x "$REPO_DIR/dist/cli.js"
 
 # 6. Link binaries into ~/.local/bin (and global npm prefix if writable & inside current user/system prefix)
 mkdir -p "$BIN_DIR"
-ln -sfn "$REPO_DIR/dist/cli.js" "$BIN_DIR/desk"
-ln -sfn "$REPO_DIR/dist/cli.js" "$BIN_DIR/muse-desk"
+case "$(uname -s 2>/dev/null || echo unknown)" in
+  MINGW*|MSYS*|CYGWIN*)
+    for cmd_name in desk muse-desk; do
+      cat > "$BIN_DIR/$cmd_name" <<EOF
+#!/usr/bin/env bash
+exec node "$REPO_DIR/dist/cli.js" "\$@"
+EOF
+      chmod +x "$BIN_DIR/$cmd_name"
+      cat > "$BIN_DIR/$cmd_name.cmd" <<EOF
+@echo off
+node "%~dp0..\\..\\${REPO_DIR##*/}\\dist\\cli.js" %*
+EOF
+    done
+    ;;
+  *)
+    ln -sfn "$REPO_DIR/dist/cli.js" "$BIN_DIR/desk"
+    ln -sfn "$REPO_DIR/dist/cli.js" "$BIN_DIR/muse-desk"
+    ;;
+esac
 
 GLOBAL_NPM_PREFIX="$(npm prefix -g 2>/dev/null || true)"
 if [ "${MUSE_DESK_SKIP_NPM_LINK:-0}" != "1" ] && [ -n "$GLOBAL_NPM_PREFIX" ] && [ -w "$GLOBAL_NPM_PREFIX/bin" ] 2>/dev/null; then

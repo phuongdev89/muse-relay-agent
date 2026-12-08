@@ -58,6 +58,16 @@ interface RelayCapabilitiesResponse {
   can_create_projects?: boolean;
   projects?: ProjectGrantSummary[];
   media?: Array<"image" | "video">;
+  muses?: Array<{
+    recipient: string;
+    name?: string;
+    cap_image?: boolean;
+    cap_video?: boolean;
+    cap_chat?: boolean;
+    capabilities?: string[];
+    online?: boolean;
+    setup_done?: boolean;
+  }>;
 }
 
 interface RelayScene {
@@ -192,11 +202,36 @@ export class HttpDeskGatewayClient implements DeskGatewayClient {
       "/capabilities",
     );
     const media = Array.isArray(raw.media) ? raw.media : [];
+    const muses = Array.isArray(raw.muses) ? raw.muses : [];
+    const availableAgents = muses
+      .filter(
+        (m) => typeof m.recipient === "string" && m.recipient.trim().length > 0,
+      )
+      .map((m) => {
+        const caps: Array<"image" | "video" | "chat"> = [];
+        if (m.cap_image) caps.push("image");
+        if (m.cap_video) caps.push("video");
+        if (m.cap_chat) caps.push("chat");
+        if (caps.length === 0 && Array.isArray(m.capabilities)) {
+          for (const c of m.capabilities) {
+            if (c === "image" || c === "video" || c === "chat") {
+              caps.push(c);
+            }
+          }
+        }
+        return {
+          id: m.recipient,
+          name: m.name?.trim() || m.recipient,
+          capabilities: caps,
+          live: Boolean(m.online && m.setup_done),
+        };
+      });
     return {
       api_version: "1.0.0",
       can_create_projects: Boolean(raw.can_create_projects),
       project_grants: Array.isArray(raw.projects) ? raw.projects : [],
       orchestrators: ["desk", "cinema_manager"],
+      available_agents: availableAgents,
       image: {
         enabled: media.includes("image"),
         supported_aspect_ratios: [...SUPPORTED_ASPECT_RATIOS],
@@ -342,6 +377,9 @@ export class HttpDeskGatewayClient implements DeskGatewayClient {
         ? { reference_asset_ids: request.reference_asset_ids }
         : {}),
       ...(request.aspect_ratio ? { aspect_ratio: request.aspect_ratio } : {}),
+      ...(request.duration_seconds !== undefined
+        ? { duration_seconds: request.duration_seconds }
+        : {}),
       count: 1,
     };
     const accepted = await this.requestJson<{ job_id: string }>(

@@ -137,6 +137,7 @@ export interface ResumeProjectOptions {
   pollIntervalMs?: number;
   timeoutMs?: number;
   keyframes?: boolean;
+  keyframesOnly?: boolean;
 }
 
 export interface ResumeProjectResult {
@@ -326,7 +327,11 @@ export async function resumeProject(
   });
 
   if (options.syncOnly) {
-    const requiredNodes = getRequiredNodes(capabilities, options.keyframes);
+    const requiredNodes = getRequiredNodes(
+      capabilities,
+      options.keyframes,
+      options.keyframesOnly,
+    );
     const jobs = Object.values(synced.manifest.jobs);
     const latest = synced.manifest.scenes.flatMap((s) =>
       requiredNodes
@@ -360,6 +365,7 @@ export async function resumeProject(
     pollIntervalMs: options.pollIntervalMs,
     timeoutMs: options.timeoutMs,
     keyframes: options.keyframes,
+    keyframesOnly: options.keyframesOnly,
   });
 
   return {

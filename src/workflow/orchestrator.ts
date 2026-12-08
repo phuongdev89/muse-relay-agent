@@ -28,6 +28,8 @@ export interface OrchestrateOptions {
   pollIntervalMs?: number;
   timeoutMs?: number;
   keyframes?: boolean;
+  /** When true, dispatch and download only `start`/`end` keyframes and stop before `video`. */
+  keyframesOnly?: boolean;
   /** Optional hook/limit on transient createJob retries (default: 4). */
   maxCreateRetries?: number;
 }
@@ -46,7 +48,11 @@ export interface OrchestrateResult {
 export function getRequiredNodes(
   capabilities: GatewayCapabilities,
   keyframes?: boolean,
+  keyframesOnly?: boolean,
 ): NodeType[] {
+  if (keyframesOnly) {
+    return ["start", "end"];
+  }
   const useStartEnd =
     keyframes !== undefined
       ? keyframes
@@ -148,7 +154,11 @@ export async function dispatchAndPollSceneJobs(
   const capabilities =
     options.capabilities ??
     (await withTransientRetry(() => client.getCapabilities()));
-  const requiredNodes = getRequiredNodes(capabilities, options.keyframes);
+  const requiredNodes = getRequiredNodes(
+    capabilities,
+    options.keyframes,
+    options.keyframesOnly,
+  );
   const pollIntervalMs = Math.max(
     50,
     options.pollIntervalMs ?? capabilities.polling_interval_ms ?? 500,

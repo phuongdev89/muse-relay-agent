@@ -1,17 +1,35 @@
-import { exportProject } from "../workflow/editor.js";
-import { asNumber, buildCommandRuntime, parseCommandArgs } from "./context.js";
+import { exportProject, type ExportTransition } from "../workflow/editor.js";
+import { asNumber, asString, buildCommandRuntime, parseCommandArgs } from "./context.js";
+
+const VALID_TRANSITIONS = new Set<ExportTransition>([
+  "none",
+  "fade",
+  "dissolve",
+  "wipeleft",
+]);
 
 export async function runExportCommand(argv: string[]): Promise<Record<string, unknown>> {
   const parsed = parseCommandArgs(argv, {
     fps: { type: "string" },
     "skip-upload": { type: "boolean" },
+    transition: { type: "string" },
+    "transition-duration": { type: "string" },
+    "trim-start": { type: "string" },
   });
 
   const runtime = await buildCommandRuntime(parsed.values);
   if (runtime.flags.help) {
     return {
-      usage: "desk export --workspace <dir> [--fps 24] [--skip-upload]",
+      usage:
+        "desk export --workspace <dir> [--fps 24] [--skip-upload] [--transition <none|fade|dissolve|wipeleft>] [--transition-duration <sec>] [--trim-start <sec>]",
     };
+  }
+
+  const transitionRaw = asString(parsed.values.transition) ?? "none";
+  if (!VALID_TRANSITIONS.has(transitionRaw as ExportTransition)) {
+    throw new Error(
+      `Invalid --transition '${transitionRaw}'. Expected one of: none, fade, dissolve, wipeleft.`,
+    );
   }
 
   const skipUpload = Boolean(parsed.values["skip-upload"]);
@@ -21,6 +39,12 @@ export async function runExportCommand(argv: string[]): Promise<Record<string, u
     client,
     fps: asNumber(parsed.values.fps, "fps"),
     skipUpload,
+    transition: transitionRaw as ExportTransition,
+    transitionDurationSeconds: asNumber(
+      parsed.values["transition-duration"],
+      "transition-duration",
+    ),
+    trimStartSeconds: asNumber(parsed.values["trim-start"], "trim-start"),
   });
 
   return {

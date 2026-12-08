@@ -18,7 +18,7 @@ Use this skill whenever the user asks to plan, produce, resume, troubleshoot, or
 
 ## Core Guardrails (Always Enforce)
 
-1. **Bootstrap before running CLI commands.** Always run `scripts/bootstrap.sh` (from this skill's directory) on first invocation so a fresh machine has the CLI, workspace root, and single `0600` `config.yaml` initialized automatically.
+1. **Bootstrap before running CLI commands.** Always run `scripts/bootstrap.sh` (from this skill's directory) on first invocation so a fresh machine has the CLI, workspace root, and single `0600` `config.yaml` initialized automatically. On Windows, prefer `muse-desk` over `desk` (`C:\Windows\system32\desk.cpl` precedes user `PATH` entries and can shadow `desk`).
 2. **Check capabilities before locking durations.** Never assume `8s` clips or start/end keyframes are supported. Always run `desk capabilities` (and let `desk plan` validate against `/capabilities`) before finalizing scene durations.
 3. **Never store or paste credentials in chat or workspace files.** Bearer tokens belong only in `MUSE_DESK_TOKEN` (shell or `.env`), the single `0600` `~/.config/muse-desk/config.yaml` (`token:`), or a keychain reference (`keychain-ref`). Never write tokens into `project.json`, `storyboard/*`, or agent messages.
 4. **Keep Relay as the job & asset authority; keep `project.json` as the local manifest.** Do not hand-edit `project.json` to mark jobs succeeded or assets downloaded—let `desk resume`, `desk retry`, and `desk status --sync` reconcile state atomically.
@@ -101,7 +101,7 @@ desk init \
 ```
 
 Useful flags:
-- `--ref <file>`: repeat for multiple reference images; files are copied into `refs/` with workspace-relative paths saved in `project.json`.
+- `--ref <file>`: repeat for multiple reference images; files are copied into `refs/` with workspace-relative paths saved in `project.json`. **Mandatory for multi-scene projects with recurring characters or environments (≥ 2 scenes):** provide at least 1 canonical reference image in `refs/` before `init` (or generate/select a sample keyframe first and pass `--ref`) so `reference_asset_ids` is never `[]`.
 - `--recipient <uuid>`: repeat to assign Relay production agent recipient UUIDs (`muse_recipients`) at project creation.
 - `--openai-agent-id <uuid>`: optional Relay OpenAI collaborator agent UUID (`openai_agent_id`).
 - `--group` or `--group "Room Name"`: optionally create and link a collaboration group during initialization.
@@ -113,6 +113,8 @@ Confirm `"ok": true`, `"projectId"`, and `"webUrl"` from stdout.
 ---
 
 ### Step 3: Plan & Sync Storyboard (`desk plan`)
+
+Lock screen direction (`screen_direction`: `left-to-right` | `right-to-left` | `vertical-up`) and relative character positions (`chaser` always behind along the motion axis, `runner` always ahead) consistently across `storyboard/storyboard.json`, `storyboard/characters.md`, `start_prompt`, `end_prompt`, and `video_prompt` to prevent 180°-rule axis breaks.
 
 Run `desk plan` to inspect capabilities, upload `refs/*` (deduplicated by SHA-256), generate `storyboard/script.md`, `storyboard/characters.md`, and `storyboard/storyboard.json`, and sync `PUT /projects/{id}/storyboard`:
 
@@ -162,13 +164,23 @@ Rules when working with groups:
 
 ---
 
-### Step 5: Execute & Recover (`desk resume`)
+### Step 5: Execute & Recover (`desk resume`) — Two-Phase Visual QA Gate
 
-Dispatch all remaining scene jobs in dependency order (`start` & `end` keyframes before `video` when `supports_start_end_frames` is `true`), poll by `job_id`, and download, verify (non-empty + SHA-256 + magic bytes / `ffprobe`), and register outputs into `assets/<sceneId>/<nodeType>.<ext>`:
+**Phase 5A — Keyframes Only & Keyframe QA Gate:**
+```bash
+desk resume --workspace ./my-project --keyframes-only --poll-interval-ms 2000 --timeout-ms 900000
+```
+Inspect every `start` and `end` keyframe directly before dispatching `video` jobs:
+- Action relation matches brief (who chases, who flees; no head-on facing reversal)?
+- `screen_direction` matches adjacent scenes?
+- Character appearance, collar/props, and scale match `--ref` and `aspect_ratio`?
+If any check fails, update prompts (`desk plan --force`) and run `desk retry --workspace ./my-project --scene <id> --node <start|end>`.
 
+**Phase 5B — Video Dispatch & Clip Motion QA Gate (≥ 2 fps):**
 ```bash
 desk resume --workspace ./my-project --poll-interval-ms 2000 --timeout-ms 900000
 ```
+Before `export`, extract a contact sheet at **≥ 2 fps** (`0.5s`/tile) for every `video.mp4` and check for mid-clip character overlap/position swap, actual `ffprobe` duration vs `durationSeconds`, and end-of-clip distortion. Never rely solely on `qaReport.passed === true` as proof of visual content quality.
 
 **Crash & network-drop recovery:**
 - `desk resume` reads `project.json` first, resolves any `pending` intents (`create_project`, `create_job`, `upload_asset`) using the **exact same `idempotencyKey`** (matching remote jobs or replaying safely without creating duplicates), syncs the Relay snapshot, and continues dispatching/polling remaining nodes.
@@ -206,8 +218,13 @@ Once all scenes report `status: "ready"` (each with a verified `videoPath`), pro
 Normalize scene clips, assemble the timeline with FFmpeg, mix audio (`audio/*` or fallback ambient track) and subtitles (`audio/*.srt` or auto-generated `.srt`), verify `exports/final.mp4` with `ffprobe`, write `exports/qa-report.json`, and upload the final export to Relay:
 
 ```bash
-desk export --workspace ./my-project --fps 24
+desk export --workspace ./my-project --fps 24 --transition fade --transition-duration 0.4
 ```
+
+**Editing QA Gate:**
+- Do not hard-cut from `0s` if the generated clip is longer than its slot: use `--trim-start <sec>` (or gentle speed-ramp `<= 1.35×`, avoiding `>= 1.7×` unless required).
+- Use `--transition <none|fade|dissolve|wipeleft>` and `--transition-duration <sec>` when cutting across space/time; `xfade` preserves `targetDurationSeconds ± 1 frame`.
+- If using original clip audio, check actual loudness with `ffmpeg -af volumedetect`.
 
 (Pass `--skip-upload` only if running an offline local check without Relay upload.)
 
