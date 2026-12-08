@@ -1,0 +1,324 @@
+import { copyFile, mkdir, stat } from "node:fs/promises";
+import path from "node:path";
+import {
+  createIdempotencyKey,
+  initWorkspace,
+  readManifest,
+  reconcileProjectSnapshot,
+  recordIntent,
+  resolveWorkspacePath,
+  updateIntentStatus,
+  writeManifest,
+} from "../manifest.js";
+import type { GroupMember, ProjectBrief } from "../types.js";
+import {
+  buildCreateProjectPayload,
+  intentStatusForError,
+  withTransientRetry,
+} from "../workflow/payloads.js";
+import {
+  asNumber,
+  asString,
+  asStringArray,
+  buildCommandRuntime,
+  CliError,
+  parseCommandArgs,
+} from "./context.js";
+import {
+  assertNeutralGroupCopy,
+  DEFAULT_GROUP_SYSTEM_PROMPT,
+} from "./group.js";
+
+/**
+ * Normalizes `--group` when passed either as `--group` (boolean) or
+ * `--group <name>` / `--group=<name>`.
+ */
+function normalizeInitArgs(argv: string[]): string[] {
+  const out: string[] = [];
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i]!;
+    if (arg === "--group") {
+      out.push("--group");
+      const next = argv[i + 1];
+      if (next && !next.startsWith("-")) {
+        out.push("--group-name", next);
+        i += 1;
+      }
+    } else if (arg.startsWith("--group=")) {
+      const val = arg.slice("--group=".length);
+      out.push("--group");
+      if (val) out.push("--group-name", val);
+    } else {
+      out.push(arg);
+    }
+  }
+  return out;
+}
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export async function runInitCommand(argv: string[]): Promise<Record<string, unknown>> {
+  const parsed = parseCommandArgs(normalizeInitArgs(argv), {
+    title: { type: "string" },
+    topic: { type: "string" },
+    brief: { type: "string" },
+    duration: { type: "string" },
+    "aspect-ratio": { type: "string" },
+    style: { type: "string" },
+    ref: { type: "string", multiple: true },
+    recipient: { type: "string", multiple: true },
+    "openai-agent-id": { type: "string" },
+    group: { type: "boolean" },
+    "group-name": { type: "string" },
+    "no-remote": { type: "boolean" },
+    overwrite: { type: "boolean" },
+  });
+
+  const runtime = await buildCommandRuntime(parsed.values);
+  if (runtime.flags.help) {
+    return {
+      usage:
+        "desk init --workspace <dir> --title <title> [--topic <topic>] [--brief <summary>] [--duration 40] [--aspect-ratio 16:9] [--style <style>] [--ref <file>...] [--recipient <uuid>...] [--openai-agent-id <uuid>] [--group [name]] [--no-remote] [--overwrite]",
+    };
+  }
+
+  const title = asString(parsed.values.title);
+  const topic = asString(parsed.values.topic) ?? title;
+  const summary = asString(parsed.values.brief) ?? topic;
+  if (!title || !topic || !summary) {
+    throw new CliError(
+      "invalid_arguments",
+      "Missing required --title (and/or --topic) for `init`.",
+    );
+  }
+  if (title.length > 80) {
+    throw new CliError(
+      "invalid_arguments",
+      "--title must be 1-80 characters for Relay compatibility.",
+    );
+  }
+  if (summary.length > 500) {
+    throw new CliError(
+      "invalid_arguments",
+      "--brief must be at most 500 characters for Relay compatibility.",
+    );
+  }
+
+  const durationSeconds = asNumber(parsed.values.duration, "duration") ?? 40;
+  if (durationSeconds <= 0) {
+    throw new CliError("invalid_arguments", "--duration must be greater than 0");
+  }
+  const aspectRatio = asString(parsed.values["aspect-ratio"]) ?? "16:9";
+  const style = asString(parsed.values.style);
+  const refInputs = asStringArray(parsed.values.ref);
+  const recipientInputs = asStringArray(parsed.values.recipient);
+  const openaiAgentIdRaw = asString(parsed.values["openai-agent-id"]);
+  const noRemote = Boolean(parsed.values["no-remote"]);
+  const overwrite = Boolean(parsed.values.overwrite);
+  const wantGroup = Boolean(parsed.values.group);
+  const groupName = asString(parsed.values["group-name"]) ?? `${title} Room`;
+
+  const museRecipients: string[] = [];
+  for (const raw of recipientInputs) {
+    const trimmed = raw.trim().toLowerCase();
+    if (!UUID_RE.test(trimmed)) {
+      throw new CliError(
+        "invalid_arguments",
+        `Invalid --recipient '${raw}'; expected UUID.`,
+      );
+    }
+    if (!museRecipients.includes(trimmed)) {
+      museRecipients.push(trimmed);
+    }
+  }
+
+  let openaiAgentId: string | undefined;
+  if (openaiAgentIdRaw) {
+    const trimmed = openaiAgentIdRaw.trim().toLowerCase();
+    if (!UUID_RE.test(trimmed)) {
+      throw new CliError(
+        "invalid_arguments",
+        `Invalid --openai-agent-id '${openaiAgentIdRaw}'; expected UUID.`,
+      );
+    }
+    openaiAgentId = trimmed;
+  }
+
+  assertNeutralGroupCopy(groupName, "group name");
+
+  // Validate source reference files before mutating workspace
+  for (const refInput of refInputs) {
+    const absSrc = path.resolve(refInput);
+    const info = await stat(absSrc).catch(() => null);
+    if (!info || !info.isFile()) {
+      throw new CliError(
+        "reference_not_found",
+        `Reference file not found: ${refInput}`,
+      );
+    }
+  }
+
+  const workspaceDir = runtime.flags.workspaceDir;
+  if (!overwrite) {
+    const existingManifest = await stat(path.join(workspaceDir, "project.json")).catch(
+      () => null,
+    );
+    if (existingManifest) {
+      throw new CliError(
+        "workspace_exists",
+        `Workspace already initialized at ${path.join(workspaceDir, "project.json")}`,
+      );
+    }
+  }
+
+  const refsDir = path.join(workspaceDir, "refs");
+  await mkdir(refsDir, { recursive: true });
+
+  const copiedRelRefs: string[] = [];
+  for (const refInput of refInputs) {
+    const absSrc = path.resolve(refInput);
+    const base = path.basename(absSrc);
+    let destRel = `refs/${base}`;
+    let destAbs = resolveWorkspacePath(workspaceDir, destRel);
+
+    if (copiedRelRefs.includes(destRel)) {
+      const ext = path.extname(base);
+      const stem = path.basename(base, ext);
+      destRel = `refs/${stem}-${copiedRelRefs.length + 1}${ext}`;
+      destAbs = resolveWorkspacePath(workspaceDir, destRel);
+    }
+    if (absSrc !== destAbs) {
+      await copyFile(absSrc, destAbs);
+    }
+    copiedRelRefs.push(destRel);
+  }
+
+  const brief: ProjectBrief = {
+    title,
+    topic,
+    summary,
+    targetDurationSeconds: durationSeconds,
+    aspectRatio,
+    ...(style ? { style } : {}),
+    ...(openaiAgentId ? { openaiAgentId } : {}),
+    ...(museRecipients.length > 0 ? { museRecipients } : {}),
+    referenceFiles: copiedRelRefs,
+    createdAt: new Date().toISOString(),
+  };
+
+  let manifest = await initWorkspace(workspaceDir, brief, {
+    orchestrator: "desk",
+    overwrite,
+  });
+
+  let createdGroup: Record<string, unknown> | null = null;
+
+  if (!noRemote) {
+    const client = await runtime.getClient();
+    const projectPayload = buildCreateProjectPayload(manifest.brief, "desk");
+    const projectKey = createIdempotencyKey("proj");
+
+    const { intent } = await recordIntent(workspaceDir, {
+      kind: "create_project",
+      idempotencyKey: projectKey,
+      payload: projectPayload,
+    });
+
+    try {
+      const project = await withTransientRetry(() =>
+        client.createProject(projectPayload, projectKey),
+      );
+      await updateIntentStatus(workspaceDir, intent.intentId, "committed", {
+        resolvedId: project.id,
+      });
+      manifest = await reconcileProjectSnapshot(workspaceDir, project);
+    } catch (err) {
+      await updateIntentStatus(
+        workspaceDir,
+        intent.intentId,
+        intentStatusForError(err),
+        { error: (err as Error).message },
+      );
+      throw err;
+    }
+
+    if (wantGroup && manifest.projectId) {
+      const caps = await withTransientRetry(() => client.getCapabilities());
+      if (!caps.groups_enabled) {
+        throw new CliError(
+          "groups_disabled",
+          "Relay capabilities report groups_enabled=false",
+        );
+      }
+
+      const agentMembers: GroupMember[] =
+        caps.available_agents && caps.available_agents.length > 0
+          ? caps.available_agents.map((a) => ({
+              id: a.id,
+              name: a.name,
+              kind: "agent" as const,
+              role: a.capabilities.join("/"),
+            }))
+          : museRecipients.map((id, idx) => ({
+              id,
+              name: `Agent ${idx + 1}`,
+              kind: "agent" as const,
+            }));
+
+      const members: GroupMember[] = [
+        { id: "owner-01", name: "Owner", kind: "owner" },
+        ...agentMembers,
+      ];
+
+      const groupPayload = {
+        name: groupName,
+        system_prompt: DEFAULT_GROUP_SYSTEM_PROMPT,
+        members,
+      };
+      const groupKey = createIdempotencyKey(`grp-${manifest.projectId}`);
+      const { intent: grpIntent } = await recordIntent(workspaceDir, {
+        kind: "create_group",
+        idempotencyKey: groupKey,
+        payload: groupPayload,
+      });
+
+      try {
+        const group = await withTransientRetry(() =>
+          client.createGroup(manifest.projectId!, groupPayload, groupKey),
+        );
+        await updateIntentStatus(workspaceDir, grpIntent.intentId, "committed", {
+          resolvedId: group.id,
+        });
+        manifest = await readManifest(workspaceDir);
+        manifest = { ...manifest, groupId: group.id };
+        await writeManifest(workspaceDir, manifest);
+        createdGroup = {
+          id: group.id,
+          name: group.name,
+          members: group.members,
+        };
+      } catch (err) {
+        await updateIntentStatus(
+          workspaceDir,
+          grpIntent.intentId,
+          intentStatusForError(err),
+          { error: (err as Error).message },
+        );
+        throw err;
+      }
+    }
+  }
+
+  return {
+    workspaceDir,
+    projectId: manifest.projectId,
+    webUrl: manifest.webUrl,
+    orchestrator: manifest.orchestrator,
+    stateRevision: manifest.stateRevision,
+    storyboardRevision: manifest.storyboardRevision,
+    groupId: manifest.groupId,
+    group: createdGroup,
+    referenceFiles: manifest.brief.referenceFiles,
+    remoteCreated: !noRemote,
+  };
+}

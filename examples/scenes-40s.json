@@ -1,0 +1,82 @@
+{
+  "category": "animated-short",
+  "dependency_explanation": "Five sequential 8-second scenes totaling 40s, preserving red fox proportions, emerald scarf, and warm amber lantern lighting across misty bamboo hills.",
+  "assets": [
+    {
+      "id": "char-fox",
+      "name": "Young Red Fox",
+      "kind": "character",
+      "prompt": "Stylized 3D animated young red fox with cream chest fur and an emerald green scarf",
+      "uses_character_ref": true
+    },
+    {
+      "id": "prop-lantern",
+      "name": "Paper Lantern Spirit",
+      "kind": "prop",
+      "prompt": "Floating warm amber paper lantern with soft golden inner glow and gentle swaying tassel",
+      "uses_character_ref": false
+    }
+  ],
+  "scenes": [
+    {
+      "id": "scene-1",
+      "name": "Misty Awakening",
+      "role": "hook",
+      "duration_seconds": 8,
+      "editorial_trim_notes": "Hold wide dusk mist for 1s, then reveal warm lantern descending beside the fox.",
+      "start_prompt": "Stylized 3D animation, wide shot of misty blue bamboo forest at dusk, small red fox with emerald scarf shivering beside mossy stones",
+      "end_prompt": "Stylized 3D animation, warm amber paper lantern floating down beside the surprised young red fox, golden rim light on fur",
+      "video_prompt": "Stylized 3D animation, slow dolly in through drifting bamboo mist as a warm amber paper lantern descends beside the young red fox",
+      "scale_anchor_desc": "Paper lantern is half the height of the young red fox; emerald scarf hangs to chest",
+      "state_change": "Forest shifts from cold blue dusk to warm amber lantern glow"
+    },
+    {
+      "id": "scene-2",
+      "name": "Stepping Stones",
+      "role": "setup",
+      "duration_seconds": 8,
+      "editorial_trim_notes": "Match lantern elevation from end of scene-1.",
+      "start_prompt": "Stylized 3D animation, young red fox with emerald scarf cautiously stepping onto wet mossy river stones following the floating amber lantern",
+      "end_prompt": "Stylized 3D animation, red fox mid-stream looking ahead at glowing fireflies rising along the far bamboo bank",
+      "video_prompt": "Stylized 3D animation, smooth parallel tracking shot across shallow creek as fox hops stone to stone behind the bobbing lantern",
+      "scale_anchor_desc": "Fox paws fit comfortably on stepping stones; lantern stays one body-length ahead",
+      "state_change": "Fox shifts from hesitant posture to steady, curious stride"
+    },
+    {
+      "id": "scene-3",
+      "name": "Bamboo Archway",
+      "role": "body",
+      "duration_seconds": 8,
+      "editorial_trim_notes": "Keep lantern centered through the archway transition.",
+      "start_prompt": "Stylized 3D animation, low angle looking up through tall interlocking bamboo archway as the red fox and amber lantern enter",
+      "end_prompt": "Stylized 3D animation, bamboo parted to reveal distant hillside cottage lights glowing in the valley mist",
+      "video_prompt": "Stylized 3D animation, gentle crane-up follow shot gliding through bamboo archway as mist clears to reveal valley lights",
+      "scale_anchor_desc": "Tall bamboo stalks frame fox and lantern in lower third; scarf flutters gently",
+      "state_change": "Dense enclosed mist opens into wide panoramic valley vista"
+    },
+    {
+      "id": "scene-4",
+      "name": "Bridge of Fireflies",
+      "role": "body",
+      "duration_seconds": 8,
+      "editorial_trim_notes": "Cut on joyful sprint toward the hillside path.",
+      "start_prompt": "Stylized 3D animation, weathered wooden footbridge dusted with fireflies, young red fox trotting eagerly behind the lantern",
+      "end_prompt": "Stylized 3D animation, fox pausing at the end of the bridge with ears perked toward a warm cottage doorway up the slope",
+      "video_prompt": "Stylized 3D animation, dynamic Steadicam follow across wooden bridge surrounded by swirling golden fireflies and lantern light",
+      "scale_anchor_desc": "Bridge railings rise just above fox shoulder height; lantern hovers at eye level",
+      "state_change": "Lantern brightness swells in harmony with fireflies as home comes into view"
+    },
+    {
+      "id": "scene-5",
+      "name": "Homeward Glow",
+      "role": "reward",
+      "duration_seconds": 8,
+      "editorial_trim_notes": "Settle on warm final frame cleanly at 40.0s.",
+      "start_prompt": "Stylized 3D animation, young red fox with emerald scarf arriving at a cozy stone cottage porch lit by warm hearth light",
+      "end_prompt": "Stylized 3D animation, red fox curled happily beside the glowing doorway as the paper lantern floats upward into the starry night sky",
+      "video_prompt": "Stylized 3D animation, slow pull-back as the red fox settles safely at the warm cottage doorstep and the paper lantern rises softly into twilight",
+      "scale_anchor_desc": "Cottage doorway frames fox warmly; lantern shrinks smoothly as it ascends",
+      "state_change": "Journey concludes in safe warmth as lantern departs skyward"
+    }
+  ]
+}

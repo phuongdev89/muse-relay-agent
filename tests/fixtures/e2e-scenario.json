@@ -1,0 +1,65 @@
+{
+  "scenario": "lantern-valley-40s-e2e",
+  "brief": {
+    "title": "Lantern Valley",
+    "topic": "A small paper lantern spirit guides a lost fox home through misty bamboo hills",
+    "target_duration_seconds": 40,
+    "aspect_ratio": "16:9",
+    "scene_count": 5,
+    "scene_duration_seconds": 8
+  },
+  "scenes": [
+    {
+      "id": "scene-1",
+      "name": "Misty Awakening",
+      "role": "hook",
+      "duration_seconds": 8,
+      "start_prompt": "Wide shot of misty bamboo forest at dusk, small red fox beside mossy stones",
+      "end_prompt": "Warm amber paper lantern floating beside the red fox",
+      "video_prompt": "Slow dolly in as amber paper lantern descends beside young fox"
+    },
+    {
+      "id": "scene-2",
+      "name": "Stepping Stones",
+      "role": "setup",
+      "duration_seconds": 8,
+      "start_prompt": "Red fox stepping onto wet creek stones following floating lantern",
+      "end_prompt": "Fox mid-stream facing glowing fireflies along far bank",
+      "video_prompt": "Tracking shot as fox hops across creek stones behind warm lantern"
+    },
+    {
+      "id": "scene-3",
+      "name": "Torii Ridge",
+      "role": "body",
+      "duration_seconds": 8,
+      "start_prompt": "Fox climbing stone steps under mist-covered wooden gate with floating lantern",
+      "end_prompt": "Fox reaching ridge clearing overlooking distant warm village lights",
+      "video_prompt": "Crane shot rising behind fox and lantern as valley lights appear"
+    },
+    {
+      "id": "scene-4",
+      "name": "Homeward Trail",
+      "role": "body",
+      "duration_seconds": 8,
+      "start_prompt": "Fox trotting down golden leaf path guided by steady lantern glow",
+      "end_prompt": "Wooden cottage porch illuminated by warm doorway light",
+      "video_prompt": "Smooth follow cam as fox races toward cottage porch"
+    },
+    {
+      "id": "scene-5",
+      "name": "Lantern Farewell",
+      "role": "reward",
+      "duration_seconds": 8,
+      "start_prompt": "Fox sitting happily on warm cottage porch watching lantern float upward",
+      "end_prompt": "Lantern merging into starry night sky above peaceful valley",
+      "video_prompt": "Gentle tilt up as lantern ascends into clear starry sky while fox watches"
+    }
+  ],
+  "expected_final_export": {
+    "filename": "final.mp4",
+    "kind": "export",
+    "is_export": true,
+    "content_type": "video/mp4",
+    "duration_seconds": 40
+  }
+}

@@ -1,0 +1,1033 @@
+import { redactObject } from "../config.js";
+import { createIdempotencyKey } from "../manifest.js";
+import type {
+  AssetKind,
+  AssetListResponse,
+  CreateGroupRequest,
+  CreateJobRequest,
+  CreateProjectRequest,
+  GatewayAsset,
+  GatewayCapabilities,
+  GatewayErrorBody,
+  GatewayGroup,
+  GatewayJob,
+  GatewayProject,
+  GroupListResponse,
+  GroupMessage,
+  GroupMessageCursor,
+  GroupMessagesPage,
+  JobListResponse,
+  PostGroupMessageRequest,
+  PostGroupMessageResponse,
+  ProjectGrantSummary,
+  PutStoryboardRequest,
+  PutStoryboardResponse,
+  SceneRole,
+  StoryboardScene,
+  UpdateGroupRequest,
+  UpdateProjectRequest,
+  UploadAssetRequest,
+} from "../types.js";
+import {
+  type DeskGatewayClient,
+  type DownloadedAssetContent,
+  GatewayError,
+  type ListAssetsQuery,
+  type ListGroupMessagesQuery,
+  type ListJobsQuery,
+} from "./types.js";
+
+export interface HttpDeskGatewayClientOptions {
+  baseUrl: string;
+  token: string;
+  timeoutMs?: number;
+  fetchImpl?: typeof fetch;
+}
+
+const DEFAULT_TIMEOUT_MS = 30_000;
+const RETRYABLE_HTTP_STATUS = new Set([429, 502, 503, 504]);
+const SUPPORTED_ASPECT_RATIOS = ["9:16", "16:9", "1:1", "4:5", "3:4"];
+const SUPPORTED_VIDEO_DURATIONS = [4, 5, 6, 7, 8, 9, 10];
+const VALID_SCENE_ROLES = new Set<SceneRole>(["hook", "setup", "body", "reward"]);
+
+// ---------------------------------------------------------------------------
+// Relay `/api/desk/v1` Wire Types
+// ---------------------------------------------------------------------------
+
+interface RelayCapabilitiesResponse {
+  can_create_projects?: boolean;
+  projects?: ProjectGrantSummary[];
+  media?: Array<"image" | "video">;
+}
+
+interface RelayScene {
+  id?: string;
+  nameVi?: string;
+  name?: string;
+  role?: string;
+  durationSeconds?: number;
+  editorialTrimNotes?: string;
+  startPrompt?: string;
+  endPrompt?: string;
+  videoPrompt?: string;
+  scaleAnchorDesc?: string;
+  stateChange?: string;
+}
+
+interface RelayProject {
+  id: string;
+  tool_id?: string;
+  name: string;
+  description?: string;
+  openai_agent_id?: string;
+  state_revision: number;
+  orchestrator: "desk" | "cinema_manager";
+  state?: {
+    topic?: string;
+    topicInput?: string;
+    aspectRatio?: string;
+    aspect_ratio?: string;
+    storyboard?: {
+      topic?: string;
+      category?: string;
+      totalDurationSeconds?: number;
+      scenes?: RelayScene[];
+    };
+    scenes?: Array<RelayScene | { plan?: RelayScene }>;
+    [key: string]: unknown;
+  };
+  status?: "active" | "done";
+  muse_recipients?: string[];
+  created_at: string;
+  updated_at: string;
+}
+
+interface RelayJob {
+  id: string;
+  project_id: string;
+  scene_id: string | null;
+  kind: "image" | "video";
+  node_type: "start" | "end" | "video";
+  status: "queued" | "running" | "succeeded" | "failed" | "cancelled";
+  cancellation_requested: boolean;
+  result_asset_ids: string[];
+  error: { code: string; retryable: boolean } | null;
+  created_at: string;
+  updated_at: string;
+}
+
+interface RelayAsset {
+  id: string;
+  filename: string;
+  mime_type: string;
+  scene_id: string | null;
+  kind: "reference" | "output" | "export";
+  created_at: string;
+  size_bytes: number;
+  sha256: string | null;
+}
+
+interface RelayGroup {
+  id: string;
+  name: string;
+  members: Array<{ muse_recipient: string; name: string }>;
+  rules: string | null;
+  created_at: string;
+}
+
+interface RelayMessage {
+  id: string;
+  text: string;
+  from_kind: string;
+  from_name: string;
+  turn: number;
+  batch_id: string | null;
+  created_at: string;
+  status: string;
+}
+
+interface RelayMessagePage {
+  items: RelayMessage[];
+  has_more: boolean;
+  next_cursor: GroupMessageCursor | null;
+}
+
+interface RelayMessageAccepted {
+  group_id: string;
+  message_ids: string[];
+  status: "recorded" | "pending" | "done";
+  expires_at?: string;
+}
+
+/**
+ * HTTP client for Relay `/api/desk/v1` using Node 22 native `fetch`.
+ */
+export class HttpDeskGatewayClient implements DeskGatewayClient {
+  private readonly apiBase: string;
+  private readonly originBase: string;
+  private readonly token: string;
+  private readonly timeoutMs: number;
+  private readonly fetchImpl: typeof fetch;
+
+  constructor(options: HttpDeskGatewayClientOptions) {
+    if (!options.baseUrl.trim()) {
+      throw new Error("HttpDeskGatewayClient requires a non-empty baseUrl");
+    }
+    if (!options.token.trim()) {
+      throw new Error("HttpDeskGatewayClient requires a non-empty bearer token");
+    }
+    const cleanBase = options.baseUrl.replace(/\/+$/, "");
+    this.apiBase = cleanBase.endsWith("/api/desk/v1")
+      ? cleanBase
+      : `${cleanBase}/api/desk/v1`;
+    this.originBase = deriveOriginBase(this.apiBase);
+    this.token = options.token.trim();
+    this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+    this.fetchImpl = options.fetchImpl ?? globalThis.fetch;
+  }
+
+  async getCapabilities(): Promise<GatewayCapabilities> {
+    const raw = await this.requestJson<RelayCapabilitiesResponse>(
+      "GET",
+      "/capabilities",
+    );
+    const media = Array.isArray(raw.media) ? raw.media : [];
+    return {
+      api_version: "1.0.0",
+      can_create_projects: Boolean(raw.can_create_projects),
+      project_grants: Array.isArray(raw.projects) ? raw.projects : [],
+      orchestrators: ["desk", "cinema_manager"],
+      image: {
+        enabled: media.includes("image"),
+        supported_aspect_ratios: [...SUPPORTED_ASPECT_RATIOS],
+        max_reference_assets: 4,
+        max_file_size_mb: 100,
+        max_prompt_chars: 4000,
+      },
+      video: {
+        enabled: media.includes("video"),
+        supported_durations_seconds: [...SUPPORTED_VIDEO_DURATIONS],
+        max_duration_seconds: 10,
+        supported_aspect_ratios: [...SUPPORTED_ASPECT_RATIOS],
+        max_reference_assets: 6,
+        max_file_size_mb: 100,
+        supports_start_end_frames: true,
+      },
+      groups_enabled: true,
+      polling_interval_ms: 2000,
+      idempotency_ttl_seconds: 86400,
+    };
+  }
+
+  async createProject(
+    request: CreateProjectRequest,
+    idempotencyKey?: string,
+  ): Promise<GatewayProject> {
+    const key = idempotencyKey?.trim() || createIdempotencyKey("proj");
+    const wireBody = {
+      name: request.name.trim().slice(0, 80),
+      ...(request.description !== undefined
+        ? { description: request.description.trim().slice(0, 500) }
+        : {}),
+      orchestrator: request.orchestrator ?? "desk",
+      ...(request.openai_agent_id
+        ? { openai_agent_id: request.openai_agent_id }
+        : {}),
+      ...(request.muse_recipients?.length
+        ? { muse_recipients: request.muse_recipients }
+        : {}),
+    };
+    const res = await this.requestJson<{ project: RelayProject }>(
+      "POST",
+      "/projects",
+      { body: wireBody, idempotencyKey: key },
+    );
+    return mapRelayProject(res.project, this.originBase);
+  }
+
+  async getProject(projectId: string): Promise<GatewayProject> {
+    const res = await this.requestJson<{ project: RelayProject }>(
+      "GET",
+      `/projects/${encodeURIComponent(projectId)}`,
+    );
+    return mapRelayProject(res.project, this.originBase);
+  }
+
+  async updateProject(
+    projectId: string,
+    request: UpdateProjectRequest,
+  ): Promise<GatewayProject> {
+    const wireBody = {
+      ...(request.name !== undefined
+        ? { name: request.name.trim().slice(0, 80) }
+        : {}),
+      ...(request.description !== undefined
+        ? { description: request.description.trim().slice(0, 500) }
+        : {}),
+      ...(request.orchestrator !== undefined
+        ? { orchestrator: request.orchestrator }
+        : {}),
+      ...(request.openai_agent_id !== undefined
+        ? { openai_agent_id: request.openai_agent_id }
+        : {}),
+      ...(request.muse_recipients !== undefined
+        ? { muse_recipients: request.muse_recipients }
+        : {}),
+    };
+    const res = await this.requestJson<{ project: RelayProject }>(
+      "PATCH",
+      `/projects/${encodeURIComponent(projectId)}`,
+      { body: wireBody },
+    );
+    return mapRelayProject(res.project, this.originBase);
+  }
+
+  async putStoryboard(
+    projectId: string,
+    request: PutStoryboardRequest,
+  ): Promise<PutStoryboardResponse> {
+    const wireBody = {
+      expected_revision: request.expected_revision,
+      ...(request.topic !== undefined ? { topic: request.topic } : {}),
+      scenes: request.scenes.map(mapStoryboardSceneToRelay),
+    };
+    const res = await this.requestJson<{ project: RelayProject }>(
+      "PUT",
+      `/projects/${encodeURIComponent(projectId)}/storyboard`,
+      { body: wireBody },
+    );
+    const mapped = mapRelayProject(res.project, this.originBase);
+    const reqRefMap = new Map(
+      request.scenes.map((s) => [s.id, s.reference_asset_ids]),
+    );
+    const scenes = mapped.scenes.map((scene) => {
+      const reqRefs = reqRefMap.get(scene.id);
+      return !scene.reference_asset_ids?.length && reqRefs?.length
+        ? { ...scene, reference_asset_ids: [...reqRefs] }
+        : scene;
+    });
+    const sb = res.project.state?.storyboard;
+    const totalDurationSeconds =
+      typeof sb?.totalDurationSeconds === "number"
+        ? sb.totalDurationSeconds
+        : scenes.reduce((sum, s) => sum + s.duration_seconds, 0);
+
+    return {
+      project_id: res.project.id,
+      storyboard_revision: res.project.state_revision,
+      state_revision: res.project.state_revision,
+      topic: mapped.topic || request.topic,
+      category: nonEmptyStr(sb?.category) ?? request.category,
+      total_duration_seconds: totalDurationSeconds,
+      dependency_explanation: request.dependency_explanation,
+      assets: request.assets,
+      scenes,
+      updated_at: res.project.updated_at,
+    };
+  }
+
+  async createJob(
+    projectId: string,
+    request: CreateJobRequest,
+    idempotencyKey: string,
+  ): Promise<GatewayJob> {
+    if (!idempotencyKey.trim()) {
+      throw new Error("createJob requires a non-empty idempotencyKey");
+    }
+    const wireBody = {
+      kind: request.job_type,
+      scene_id: request.scene_id,
+      node_type: request.node_type,
+      ...(request.reference_asset_ids?.length
+        ? { reference_asset_ids: request.reference_asset_ids }
+        : {}),
+      ...(request.aspect_ratio ? { aspect_ratio: request.aspect_ratio } : {}),
+      count: 1,
+    };
+    const accepted = await this.requestJson<{ job_id: string }>(
+      "POST",
+      `/projects/${encodeURIComponent(projectId)}/jobs`,
+      { body: wireBody, idempotencyKey },
+    );
+    const now = new Date().toISOString();
+    return {
+      id: accepted.job_id,
+      project_id: projectId,
+      scene_id: request.scene_id,
+      job_type: request.job_type,
+      node_type: request.node_type,
+      status: "queued",
+      idempotency_key: idempotencyKey,
+      asset_ids: [],
+      error_code: null,
+      error_message: null,
+      retryable: false,
+      cancel_requested: false,
+      assigned_agent: null,
+      created_at: now,
+      updated_at: now,
+      started_at: null,
+      completed_at: null,
+    };
+  }
+
+  async listJobs(projectId: string, query?: ListJobsQuery): Promise<JobListResponse> {
+    const res = await this.requestJson<{ jobs: RelayJob[] }>(
+      "GET",
+      `/projects/${encodeURIComponent(projectId)}/jobs`,
+    );
+    let items = (Array.isArray(res.jobs) ? res.jobs : []).map(mapRelayJob);
+    if (query?.scene_id) {
+      items = items.filter((j) => j.scene_id === query.scene_id);
+    }
+    if (query?.status) {
+      items = items.filter((j) => j.status === query.status);
+    }
+    return {
+      items,
+      next_cursor: null,
+      has_more: false,
+    };
+  }
+
+  async getJob(projectId: string, jobId: string): Promise<GatewayJob> {
+    const res = await this.requestJson<{ job: RelayJob }>(
+      "GET",
+      `/projects/${encodeURIComponent(projectId)}/jobs/${encodeURIComponent(jobId)}`,
+    );
+    return mapRelayJob(res.job);
+  }
+
+  async cancelJob(projectId: string, jobId: string): Promise<GatewayJob> {
+    const res = await this.requestJson<{ job: RelayJob }>(
+      "POST",
+      `/projects/${encodeURIComponent(projectId)}/jobs/${encodeURIComponent(jobId)}/cancel`,
+    );
+    return mapRelayJob(res.job);
+  }
+
+  async listAssets(
+    projectId: string,
+    query?: ListAssetsQuery,
+  ): Promise<AssetListResponse> {
+    const res = await this.requestJson<{ items: RelayAsset[] }>(
+      "GET",
+      `/projects/${encodeURIComponent(projectId)}/assets`,
+    );
+    let items = (Array.isArray(res.items) ? res.items : []).map((a) =>
+      mapRelayAsset(a, projectId),
+    );
+    if (query?.scene_id) {
+      items = items.filter((a) => a.scene_id === query.scene_id);
+    }
+    if (query?.kind) {
+      items = items.filter((a) => a.kind === query.kind);
+    }
+    return {
+      items,
+      next_cursor: null,
+      has_more: false,
+    };
+  }
+
+  async uploadAsset(
+    projectId: string,
+    request: UploadAssetRequest,
+    idempotencyKey?: string,
+  ): Promise<GatewayAsset> {
+    const key = idempotencyKey?.trim() || createIdempotencyKey("asset");
+    const bytes = Buffer.from(request.content_base64, "base64");
+    const headers: Record<string, string> = {
+      "Content-Type": "application/octet-stream",
+      "X-File-Name": encodeURIComponent(request.filename),
+      "X-Asset-Kind":
+        request.is_export || request.kind === "export" ? "export" : "reference",
+    };
+    if (request.content_type) {
+      headers["X-Mime-Type"] = request.content_type;
+    }
+    if (request.scene_id) {
+      headers["X-Scene-Id"] = request.scene_id;
+    }
+
+    const response = await this.executeFetch(
+      "POST",
+      `/projects/${encodeURIComponent(projectId)}/assets`,
+      {
+        rawBody: bytes,
+        headers,
+        idempotencyKey: key,
+        accept: "application/json",
+      },
+    );
+    const raw = await parseJsonResponse<RelayAsset>(
+      response,
+      "POST",
+      `/projects/${encodeURIComponent(projectId)}/assets`,
+    );
+    return mapRelayAsset(raw, projectId);
+  }
+
+  async getAsset(projectId: string, assetId: string): Promise<GatewayAsset> {
+    const list = await this.listAssets(projectId);
+    const found = list.items.find((a) => a.id === assetId);
+    if (!found) {
+      throw new GatewayError(404, {
+        code: "asset_not_found",
+        message: `Asset '${assetId}' not found in project '${projectId}'`,
+        retryable: false,
+      });
+    }
+    return found;
+  }
+
+  async downloadAssetContent(
+    projectId: string,
+    assetId: string,
+  ): Promise<DownloadedAssetContent> {
+    const route = `/projects/${encodeURIComponent(projectId)}/assets/${encodeURIComponent(assetId)}`;
+    const response = await this.executeFetch("GET", route, { accept: "*/*" });
+
+    let buf: Buffer;
+    try {
+      buf = Buffer.from(await response.arrayBuffer());
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      throw new GatewayError(
+        0,
+        {
+          code: "network_error",
+          message: `Gateway download GET ${route} interrupted: ${msg}`,
+          retryable: true,
+        },
+        err,
+      );
+    }
+
+    const contentType =
+      response.headers.get("content-type") ?? "application/octet-stream";
+    const etagMatch = /^(?:W\/)?"?([0-9a-f]{64})"?$/i.exec(
+      response.headers.get("etag") ?? "",
+    );
+    const sha256 =
+      response.headers.get("x-asset-sha256") ?? etagMatch?.[1] ?? undefined;
+    const disposition = response.headers.get("content-disposition") ?? "";
+
+    return {
+      data: buf,
+      contentType,
+      sha256,
+      filename: parseDispositionFilename(disposition),
+    };
+  }
+
+  async listGroups(projectId: string): Promise<GroupListResponse> {
+    const res = await this.requestJson<{ items: RelayGroup[] }>(
+      "GET",
+      `/projects/${encodeURIComponent(projectId)}/groups`,
+    );
+    return {
+      items: (Array.isArray(res.items) ? res.items : []).map((g) =>
+        mapRelayGroup(g, projectId),
+      ),
+    };
+  }
+
+  async createGroup(
+    projectId: string,
+    request: CreateGroupRequest,
+    idempotencyKey?: string,
+  ): Promise<GatewayGroup> {
+    const key = idempotencyKey?.trim() || createIdempotencyKey("grp");
+    const wireBody = {
+      name: request.name,
+      rules: request.system_prompt ?? null,
+      members: request.members
+        .filter((m) => m.kind !== "owner")
+        .map((m) => ({ muse_recipient: m.id, name: m.name })),
+    };
+    const raw = await this.requestJson<RelayGroup>(
+      "POST",
+      `/projects/${encodeURIComponent(projectId)}/groups`,
+      { body: wireBody, idempotencyKey: key },
+    );
+    return mapRelayGroup(raw, projectId);
+  }
+
+  async getGroup(projectId: string, groupId: string): Promise<GatewayGroup> {
+    const raw = await this.requestJson<RelayGroup>(
+      "GET",
+      `/projects/${encodeURIComponent(projectId)}/groups/${encodeURIComponent(groupId)}`,
+    );
+    return mapRelayGroup(raw, projectId);
+  }
+
+  async updateGroup(
+    projectId: string,
+    groupId: string,
+    request: UpdateGroupRequest,
+  ): Promise<GatewayGroup> {
+    const wireBody = {
+      ...(request.name !== undefined ? { name: request.name } : {}),
+      ...(request.system_prompt !== undefined
+        ? { rules: request.system_prompt }
+        : {}),
+      ...(request.members !== undefined
+        ? {
+            members: request.members
+              .filter((m) => m.kind !== "owner")
+              .map((m) => ({ muse_recipient: m.id, name: m.name })),
+          }
+        : {}),
+    };
+    const raw = await this.requestJson<RelayGroup>(
+      "PATCH",
+      `/projects/${encodeURIComponent(projectId)}/groups/${encodeURIComponent(groupId)}`,
+      { body: wireBody },
+    );
+    return mapRelayGroup(raw, projectId);
+  }
+
+  async listGroupMessages(
+    projectId: string,
+    groupId: string,
+    query?: ListGroupMessagesQuery,
+  ): Promise<GroupMessagesPage> {
+    const qs = buildQuery({
+      limit: query?.limit,
+      before: query?.before,
+      before_id: query?.before_id,
+    });
+    const raw = await this.requestJson<RelayMessagePage>(
+      "GET",
+      `/projects/${encodeURIComponent(projectId)}/groups/${encodeURIComponent(groupId)}/messages${qs}`,
+    );
+    return {
+      items: (Array.isArray(raw.items) ? raw.items : []).map((m) =>
+        mapRelayMessage(m, projectId, groupId),
+      ),
+      next_cursor: raw.next_cursor ?? null,
+      has_more: Boolean(raw.has_more),
+    };
+  }
+
+  async postGroupMessage(
+    projectId: string,
+    groupId: string,
+    request: PostGroupMessageRequest,
+    idempotencyKey?: string,
+  ): Promise<PostGroupMessageResponse> {
+    const key = idempotencyKey?.trim() || createIdempotencyKey("msg");
+    const wireBody = {
+      text: request.content,
+      ...(request.reference_asset_ids?.length
+        ? { reference_asset_ids: request.reference_asset_ids }
+        : {}),
+    };
+    const raw = await this.requestJson<RelayMessageAccepted>(
+      "POST",
+      `/projects/${encodeURIComponent(projectId)}/groups/${encodeURIComponent(groupId)}/messages`,
+      { body: wireBody, idempotencyKey: key },
+    );
+    const messageIds = Array.isArray(raw.message_ids) ? raw.message_ids : [];
+    const message: GroupMessage = {
+      id: messageIds[0] ?? "",
+      group_id: raw.group_id || groupId,
+      project_id: projectId,
+      sender_kind: request.sender_kind ?? "owner",
+      sender_name: request.sender_name ?? "Owner",
+      content: request.content,
+      mentions: [],
+      dispatched_to: [],
+      reference_asset_ids: [...(request.reference_asset_ids ?? [])],
+      created_at: new Date().toISOString(),
+    };
+    return {
+      group_id: raw.group_id || groupId,
+      message_ids: messageIds,
+      status: raw.status,
+      ...(raw.expires_at ? { expires_at: raw.expires_at } : {}),
+      message,
+      woken_agents: [],
+      replies: [],
+    };
+  }
+
+  private async requestJson<T>(
+    method: string,
+    route: string,
+    options?: { body?: unknown; idempotencyKey?: string },
+  ): Promise<T> {
+    const response = await this.executeFetch(method, route, {
+      body: options?.body,
+      idempotencyKey: options?.idempotencyKey,
+      accept: "application/json",
+    });
+    return parseJsonResponse<T>(response, method, route);
+  }
+
+  private async executeFetch(
+    method: string,
+    route: string,
+    options: {
+      body?: unknown;
+      rawBody?: Uint8Array | Buffer;
+      headers?: Record<string, string>;
+      idempotencyKey?: string;
+      accept: string;
+    },
+  ): Promise<Response> {
+    const url = `${this.apiBase}${route}`;
+    const headers: Record<string, string> = {
+      Authorization: `Bearer ${this.token}`,
+      Accept: options.accept,
+      ...(options.headers ?? {}),
+    };
+    if (options.idempotencyKey) {
+      headers["Idempotency-Key"] = options.idempotencyKey;
+    }
+
+    let requestBody: BodyInit | undefined;
+    if (options.rawBody !== undefined) {
+      if (!headers["Content-Type"]) {
+        headers["Content-Type"] = "application/octet-stream";
+      }
+      requestBody = new Uint8Array(options.rawBody);
+    } else if (options.body !== undefined) {
+      headers["Content-Type"] = "application/json";
+      requestBody = JSON.stringify(options.body);
+    }
+
+    let response: Response;
+    try {
+      response = await this.fetchImpl(url, {
+        method,
+        headers,
+        body: requestBody,
+        signal: AbortSignal.timeout(this.timeoutMs),
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      throw new GatewayError(
+        0,
+        {
+          code: "network_error",
+          message: `Gateway request ${method} ${route} failed: ${msg}`,
+          retryable: true,
+        },
+        err,
+      );
+    }
+
+    if (!response.ok) {
+      throw await parseGatewayErrorResponse(response, method, route);
+    }
+    return response;
+  }
+}
+
+async function parseJsonResponse<T>(
+  response: Response,
+  method: string,
+  route: string,
+): Promise<T> {
+  try {
+    return (await response.json()) as T;
+  } catch (err) {
+    const isSyntax = err instanceof SyntaxError;
+    const msg = err instanceof Error ? err.message : String(err);
+    throw new GatewayError(
+      isSyntax ? response.status : 0,
+      {
+        code: isSyntax ? "invalid_json_response" : "network_error",
+        message: `Gateway ${method} ${route} failed reading JSON response: ${msg}`,
+        retryable: !isSyntax,
+      },
+      err,
+    );
+  }
+}
+
+async function parseGatewayErrorResponse(
+  response: Response,
+  method: string,
+  route: string,
+): Promise<GatewayError> {
+  const retryableDefault = RETRYABLE_HTTP_STATUS.has(response.status);
+  let rawText = "";
+  try {
+    rawText = await response.text();
+  } catch {
+    rawText = "";
+  }
+
+  if (rawText) {
+    try {
+      const parsed = JSON.parse(rawText) as Partial<GatewayErrorBody> & {
+        error?: unknown;
+      };
+      const code =
+        typeof parsed.code === "string" && parsed.code
+          ? parsed.code
+          : typeof parsed.error === "string" && parsed.error
+            ? parsed.error
+            : undefined;
+      if (code) {
+        const message =
+          typeof parsed.message === "string" && parsed.message
+            ? parsed.message
+            : `Gateway ${method} ${route} failed with '${code}' (HTTP ${response.status})`;
+        return new GatewayError(response.status, {
+          code,
+          message,
+          retryable:
+            typeof parsed.retryable === "boolean"
+              ? parsed.retryable
+              : retryableDefault,
+          request_id:
+            typeof parsed.request_id === "string" ? parsed.request_id : undefined,
+          details: parsed.details ? redactObject(parsed.details) : undefined,
+        });
+      }
+    } catch {
+      // Fall through to plain-text error mapping
+    }
+  }
+
+  return new GatewayError(response.status, {
+    code: `http_${response.status}`,
+    message:
+      rawText.slice(0, 400) ||
+      `Gateway ${method} ${route} returned HTTP ${response.status}`,
+    retryable: retryableDefault,
+  });
+}
+
+function mapRelayProject(project: RelayProject, originBase: string): GatewayProject {
+  const state = project.state ?? {};
+  const sbScenes = Array.isArray(state.storyboard?.scenes)
+    ? state.storyboard.scenes
+    : null;
+  const rawStateScenes = Array.isArray(state.scenes)
+    ? state.scenes.map((item) =>
+        item &&
+        typeof item === "object" &&
+        "plan" in item &&
+        item.plan &&
+        typeof item.plan === "object"
+          ? item.plan
+          : (item as RelayScene),
+      )
+    : [];
+  const relayScenes =
+    sbScenes && sbScenes.length > 0 ? sbScenes : rawStateScenes;
+  const scenes = relayScenes.map(mapRelaySceneToStoryboardScene);
+  const topic =
+    nonEmptyStr(state.storyboard?.topic) ??
+    nonEmptyStr(state.topic) ??
+    nonEmptyStr(state.topicInput) ??
+    nonEmptyStr(project.description) ??
+    project.name;
+  const aspectRatio =
+    nonEmptyStr(state.aspectRatio) ??
+    nonEmptyStr(state.aspect_ratio) ??
+    "9:16";
+
+  return {
+    id: project.id,
+    name: project.name,
+    description: project.description ?? "",
+    topic,
+    aspect_ratio: aspectRatio,
+    orchestrator: project.orchestrator,
+    status: project.status === "done" ? "done" : "active",
+    state_revision: project.state_revision,
+    storyboard_revision: project.state_revision,
+    web_url: `${originBase}/studio/projects/${encodeURIComponent(project.id)}`,
+    group_id: null,
+    ...(project.openai_agent_id
+      ? { openai_agent_id: project.openai_agent_id }
+      : {}),
+    ...(Array.isArray(project.muse_recipients)
+      ? { muse_recipients: project.muse_recipients }
+      : {}),
+    scenes,
+    created_at: project.created_at,
+    updated_at: project.updated_at,
+  };
+}
+
+function mapRelaySceneToStoryboardScene(
+  scene: RelayScene,
+  index: number,
+): StoryboardScene {
+  const role: SceneRole =
+    typeof scene.role === "string" && VALID_SCENE_ROLES.has(scene.role as SceneRole)
+      ? (scene.role as SceneRole)
+      : index === 0
+        ? "hook"
+        : "body";
+
+  return {
+    id: nonEmptyStr(scene.id) ?? `scene-${index + 1}`,
+    name: nonEmptyStr(scene.nameVi) ?? nonEmptyStr(scene.name) ?? `Scene ${index + 1}`,
+    role,
+    duration_seconds:
+      typeof scene.durationSeconds === "number" && Number.isFinite(scene.durationSeconds)
+        ? scene.durationSeconds
+        : 8,
+    ...(nonEmptyStr(scene.editorialTrimNotes)
+      ? { editorial_trim_notes: scene.editorialTrimNotes }
+      : {}),
+    start_prompt: typeof scene.startPrompt === "string" ? scene.startPrompt : "",
+    end_prompt: typeof scene.endPrompt === "string" ? scene.endPrompt : "",
+    video_prompt: typeof scene.videoPrompt === "string" ? scene.videoPrompt : "",
+    ...(nonEmptyStr(scene.scaleAnchorDesc)
+      ? { scale_anchor_desc: scene.scaleAnchorDesc }
+      : {}),
+    ...(nonEmptyStr(scene.stateChange)
+      ? { state_change: scene.stateChange }
+      : {}),
+  };
+}
+
+function mapStoryboardSceneToRelay(scene: StoryboardScene): RelayScene {
+  return {
+    id: scene.id,
+    nameVi: scene.name,
+    role: scene.role,
+    durationSeconds: scene.duration_seconds,
+    editorialTrimNotes: scene.editorial_trim_notes ?? "",
+    startPrompt: scene.start_prompt,
+    endPrompt: scene.end_prompt,
+    videoPrompt: scene.video_prompt,
+    scaleAnchorDesc: scene.scale_anchor_desc ?? "",
+    stateChange: scene.state_change ?? "",
+  };
+}
+
+function mapRelayJob(job: RelayJob): GatewayJob {
+  const isTerminal =
+    job.status === "succeeded" ||
+    job.status === "failed" ||
+    job.status === "cancelled";
+  return {
+    id: job.id,
+    project_id: job.project_id,
+    scene_id: job.scene_id ?? "",
+    job_type: job.kind,
+    node_type: job.node_type,
+    status: job.status,
+    idempotency_key: "",
+    asset_ids: Array.isArray(job.result_asset_ids) ? job.result_asset_ids : [],
+    error_code: job.error?.code ?? null,
+    error_message: job.error?.code ?? null,
+    retryable: Boolean(job.error?.retryable),
+    cancel_requested: Boolean(job.cancellation_requested),
+    assigned_agent: null,
+    created_at: job.created_at,
+    updated_at: job.updated_at,
+    started_at: null,
+    completed_at: isTerminal ? job.updated_at : null,
+  };
+}
+
+function mapRelayAsset(asset: RelayAsset, projectId: string): GatewayAsset {
+  const kind: AssetKind =
+    asset.kind === "export"
+      ? "export"
+      : asset.kind === "reference"
+        ? "reference"
+        : asset.mime_type.startsWith("video/")
+          ? "video"
+          : "image";
+  return {
+    id: asset.id,
+    project_id: projectId,
+    scene_id: asset.scene_id ?? null,
+    job_id: null,
+    kind,
+    filename: asset.filename,
+    content_type: asset.mime_type,
+    size_bytes: asset.size_bytes,
+    sha256: asset.sha256 ?? "",
+    is_export: asset.kind === "export",
+    content_url: `/api/desk/v1/projects/${encodeURIComponent(projectId)}/assets/${encodeURIComponent(asset.id)}`,
+    created_at: asset.created_at,
+  };
+}
+
+function mapRelayGroup(group: RelayGroup, projectId: string): GatewayGroup {
+  return {
+    id: group.id,
+    project_id: projectId,
+    name: group.name,
+    system_prompt: group.rules ?? "",
+    members: (Array.isArray(group.members) ? group.members : []).map((m) => ({
+      id: m.muse_recipient,
+      name: m.name,
+      kind: "agent" as const,
+    })),
+    created_at: group.created_at,
+    updated_at: group.created_at,
+  };
+}
+
+function mapRelayMessage(
+  msg: RelayMessage,
+  projectId: string,
+  groupId: string,
+): GroupMessage {
+  return {
+    id: msg.id,
+    group_id: groupId,
+    project_id: projectId,
+    sender_kind: msg.from_kind === "owner" ? "owner" : "agent",
+    sender_name: msg.from_name,
+    content: msg.text,
+    mentions: [],
+    dispatched_to: [],
+    reference_asset_ids: [],
+    created_at: msg.created_at,
+  };
+}
+
+function parseDispositionFilename(disposition: string): string | undefined {
+  const starMatch = /filename\*=(?:UTF-8''|utf-8'')([^;\s]+)/i.exec(disposition);
+  if (starMatch?.[1]) {
+    try {
+      return decodeURIComponent(starMatch[1].replace(/^"|"$/g, ""));
+    } catch {
+      // Fall through to plain filename match
+    }
+  }
+  const plainMatch = /filename="([^"]+)"|filename=([^;\s]+)/i.exec(disposition);
+  return (plainMatch?.[1] ?? plainMatch?.[2])?.trim() || undefined;
+}
+
+function deriveOriginBase(apiBase: string): string {
+  try {
+    return new URL(apiBase).origin;
+  } catch {
+    return apiBase.replace(/\/api\/desk\/v1$/, "");
+  }
+}
+
+function nonEmptyStr(value: unknown): string | undefined {
+  return typeof value === "string" && value.trim().length > 0
+    ? value.trim()
+    : undefined;
+}
+
+function buildQuery(
+  params: Record<string, string | number | undefined>,
+): string {
+  const sp = new URLSearchParams();
+  for (const [k, v] of Object.entries(params)) {
+    if (v !== undefined && v !== "") {
+      sp.set(k, String(v));
+    }
+  }
+  const str = sp.toString();
+  return str ? `?${str}` : "";
+}

@@ -1,0 +1,43 @@
+import { type DeskConfig, resolveToken } from "../config.js";
+import { HttpDeskGatewayClient } from "./httpClient.js";
+import { MockDeskGatewayClient, type MockAdapterOptions } from "./mockAdapter.js";
+import type { DeskGatewayClient } from "./types.js";
+
+export * from "./httpClient.js";
+export * from "./mockAdapter.js";
+export * from "./mockMedia.js";
+export * from "./types.js";
+
+export interface CreateGatewayClientOptions {
+  tokenOverride?: string;
+  timeoutMs?: number;
+  fetchImpl?: typeof fetch;
+  mockOptions?: Omit<MockAdapterOptions, "statePath">;
+}
+
+/**
+ * Instantiates the appropriate `DeskGatewayClient` (`http` or `mock`) from `DeskConfig`.
+ */
+export async function createGatewayClient(
+  config: DeskConfig,
+  options?: CreateGatewayClientOptions,
+): Promise<DeskGatewayClient> {
+  if (config.gatewayMode === "mock") {
+    return new MockDeskGatewayClient({
+      statePath: config.mockStatePath,
+      ...options?.mockOptions,
+    });
+  }
+
+  const token = options?.tokenOverride?.trim() || (await resolveToken(config));
+  if (!token) {
+    throw new Error("Bearer token is required when gatewayMode='http'");
+  }
+
+  return new HttpDeskGatewayClient({
+    baseUrl: config.relayUrl,
+    token,
+    timeoutMs: options?.timeoutMs,
+    fetchImpl: options?.fetchImpl,
+  });
+}

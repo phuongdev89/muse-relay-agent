@@ -1,0 +1,27 @@
+{
+  "idempotency_key": "idem-scene-1-video-001",
+  "first_request": {
+    "scene_id": "scene-1",
+    "job_type": "video",
+    "node_type": "video",
+    "prompt": "Slow dolly in through drifting mist as warm amber lantern descends beside the young fox",
+    "duration_seconds": 8
+  },
+  "conflicting_request": {
+    "scene_id": "scene-1",
+    "job_type": "video",
+    "node_type": "video",
+    "prompt": "Completely different prompt reusing the same Idempotency-Key",
+    "duration_seconds": 8
+  },
+  "conflict_response_409": {
+    "code": "idempotency_conflict",
+    "message": "Idempotency-Key 'idem-scene-1-video-001' was already used with a different request payload",
+    "retryable": false,
+    "details": {
+      "idempotency_key": "idem-scene-1-video-001",
+      "existing_resource_id": "job_01JDESK_S1_VID"
+    },
+    "request_id": "req_01JDESK_IDEM_409"
+  }
+}

@@ -1,0 +1,37 @@
+{
+  "api_version": "1.0.0",
+  "orchestrators": ["desk", "cinema_manager"],
+  "image": {
+    "enabled": true,
+    "supported_aspect_ratios": ["16:9", "9:16", "1:1", "4:5", "3:4"],
+    "max_reference_assets": 4,
+    "max_file_size_mb": 20,
+    "max_prompt_chars": 4000
+  },
+  "video": {
+    "enabled": true,
+    "supported_durations_seconds": [4, 5, 6, 8],
+    "max_duration_seconds": 8,
+    "supported_aspect_ratios": ["16:9", "9:16", "1:1"],
+    "max_reference_assets": 2,
+    "max_file_size_mb": 50,
+    "supports_start_end_frames": true
+  },
+  "groups_enabled": true,
+  "polling_interval_ms": 2000,
+  "idempotency_ttl_seconds": 86400,
+  "available_agents": [
+    {
+      "id": "agent-visual-01",
+      "name": "Visual Agent",
+      "capabilities": ["chat", "image"],
+      "live": true
+    },
+    {
+      "id": "agent-motion-01",
+      "name": "Motion Agent",
+      "capabilities": ["chat", "video"],
+      "live": true
+    }
+  ]
+}

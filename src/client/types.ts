@@ -1,0 +1,162 @@
+import type {
+  AssetKind,
+  AssetListResponse,
+  CreateGroupRequest,
+  CreateJobRequest,
+  CreateProjectRequest,
+  GatewayAsset,
+  GatewayCapabilities,
+  GatewayErrorBody,
+  GatewayGroup,
+  GatewayJob,
+  GatewayProject,
+  GroupListResponse,
+  GroupMessagesPage,
+  JobListResponse,
+  JobStatus,
+  PostGroupMessageRequest,
+  PostGroupMessageResponse,
+  PutStoryboardRequest,
+  PutStoryboardResponse,
+  UpdateGroupRequest,
+  UpdateProjectRequest,
+  UploadAssetRequest,
+} from "../types.js";
+
+/**
+ * Typed error raised by any `DeskGatewayClient` implementation when the
+ * Gateway returns a non-2xx HTTP status or transport failure occurs.
+ */
+export class GatewayError extends Error {
+  readonly status: number;
+  readonly code: string;
+  readonly retryable: boolean;
+  readonly requestId?: string;
+  readonly details?: Record<string, unknown>;
+
+  constructor(
+    status: number,
+    body: GatewayErrorBody,
+    cause?: unknown,
+  ) {
+    super(body.message, cause ? { cause } : undefined);
+    this.name = "GatewayError";
+    this.status = status;
+    this.code = body.code;
+    this.retryable = body.retryable;
+    this.requestId = body.request_id;
+    this.details = body.details;
+  }
+}
+
+export interface DownloadedAssetContent {
+  data: Buffer;
+  contentType: string;
+  sha256?: string;
+  filename?: string;
+}
+
+export interface ListJobsQuery {
+  scene_id?: string;
+  status?: JobStatus;
+  limit?: number;
+  cursor?: string;
+}
+
+export interface ListAssetsQuery {
+  scene_id?: string;
+  kind?: AssetKind;
+  limit?: number;
+  cursor?: string;
+}
+
+export interface ListGroupMessagesQuery {
+  limit?: number;
+  before?: string;
+  before_id?: string;
+  after?: string;
+}
+
+/**
+ * Contract-first client interface for `/api/desk/v1`.
+ * Implemented by both `HttpDeskGatewayClient` and `MockDeskGatewayClient`.
+ */
+export interface DeskGatewayClient {
+  getCapabilities(): Promise<GatewayCapabilities>;
+
+  createProject(
+    request: CreateProjectRequest,
+    idempotencyKey?: string,
+  ): Promise<GatewayProject>;
+
+  getProject(projectId: string): Promise<GatewayProject>;
+
+  updateProject(
+    projectId: string,
+    request: UpdateProjectRequest,
+  ): Promise<GatewayProject>;
+
+  putStoryboard(
+    projectId: string,
+    request: PutStoryboardRequest,
+  ): Promise<PutStoryboardResponse>;
+
+  createJob(
+    projectId: string,
+    request: CreateJobRequest,
+    idempotencyKey: string,
+  ): Promise<GatewayJob>;
+
+  listJobs(projectId: string, query?: ListJobsQuery): Promise<JobListResponse>;
+
+  getJob(projectId: string, jobId: string): Promise<GatewayJob>;
+
+  cancelJob(projectId: string, jobId: string): Promise<GatewayJob>;
+
+  listAssets(
+    projectId: string,
+    query?: ListAssetsQuery,
+  ): Promise<AssetListResponse>;
+
+  uploadAsset(
+    projectId: string,
+    request: UploadAssetRequest,
+    idempotencyKey?: string,
+  ): Promise<GatewayAsset>;
+
+  getAsset(projectId: string, assetId: string): Promise<GatewayAsset>;
+
+  downloadAssetContent(
+    projectId: string,
+    assetId: string,
+  ): Promise<DownloadedAssetContent>;
+
+  listGroups(projectId: string): Promise<GroupListResponse>;
+
+  createGroup(
+    projectId: string,
+    request: CreateGroupRequest,
+    idempotencyKey?: string,
+  ): Promise<GatewayGroup>;
+
+  getGroup(projectId: string, groupId: string): Promise<GatewayGroup>;
+
+  updateGroup(
+    projectId: string,
+    groupId: string,
+    request: UpdateGroupRequest,
+  ): Promise<GatewayGroup>;
+
+  listGroupMessages(
+    projectId: string,
+    groupId: string,
+    query?: ListGroupMessagesQuery,
+  ): Promise<GroupMessagesPage>;
+
+  postGroupMessage(
+    projectId: string,
+    groupId: string,
+    request: PostGroupMessageRequest,
+    idempotencyKey?: string,
+  ): Promise<PostGroupMessageResponse>;
+}

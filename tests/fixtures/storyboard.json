@@ -1,0 +1,105 @@
+{
+  "put_request": {
+    "expected_revision": 0,
+    "topic": "A small paper lantern spirit guides a lost fox home through misty bamboo hills",
+    "category": "animated-short",
+    "total_duration_seconds": 40,
+    "dependency_explanation": "Five sequential 8-second scenes preserving lantern spirit and red fox continuity.",
+    "assets": [
+      {
+        "id": "char-fox",
+        "name": "Young Red Fox",
+        "kind": "character",
+        "prompt": "Stylized 3D animated young red fox with cream chest fur and emerald scarf",
+        "uses_character_ref": true,
+        "reference_asset_ids": ["asset_ref_01"]
+      }
+    ],
+    "scenes": [
+      {
+        "id": "scene-1",
+        "name": "Misty Awakening",
+        "role": "hook",
+        "duration_seconds": 8,
+        "editorial_trim_notes": "Open on wide bamboo mist, cut on lantern glow",
+        "start_prompt": "Wide shot of misty bamboo forest at dusk, small red fox shivering beside mossy stones",
+        "end_prompt": "Warm amber paper lantern floating down beside the surprised red fox",
+        "video_prompt": "Slow dolly in through drifting mist as warm amber lantern descends beside the young fox",
+        "scale_anchor_desc": "Lantern is half the height of the fox",
+        "state_change": "Forest shifts from cold blue dusk to warm amber light",
+        "reference_asset_ids": ["asset_ref_01"]
+      },
+      {
+        "id": "scene-2",
+        "name": "Stepping Stones",
+        "role": "setup",
+        "duration_seconds": 8,
+        "editorial_trim_notes": "Match lantern elevation from scene-1",
+        "start_prompt": "Red fox cautiously stepping onto wet river stones following the floating lantern",
+        "end_prompt": "Fox mid-stream looking across at glowing fireflies along the bank",
+        "video_prompt": "Tracking shot parallel to the shallow creek as fox hops across stones behind the lantern",
+        "scale_anchor_desc": "Fox paws fit neatly on mossy stepping stones",
+        "state_change": "Fox moves from hesitant posture to eager stride",
+        "reference_asset_ids": ["asset_ref_01"]
+      }
+    ]
+  },
+  "put_response": {
+    "project_id": "proj_01JDESK001",
+    "storyboard_revision": 1,
+    "state_revision": 2,
+    "topic": "A small paper lantern spirit guides a lost fox home through misty bamboo hills",
+    "category": "animated-short",
+    "total_duration_seconds": 40,
+    "dependency_explanation": "Five sequential 8-second scenes preserving lantern spirit and red fox continuity.",
+    "assets": [
+      {
+        "id": "char-fox",
+        "name": "Young Red Fox",
+        "kind": "character",
+        "prompt": "Stylized 3D animated young red fox with cream chest fur and emerald scarf",
+        "uses_character_ref": true,
+        "reference_asset_ids": ["asset_ref_01"]
+      }
+    ],
+    "scenes": [
+      {
+        "id": "scene-1",
+        "name": "Misty Awakening",
+        "role": "hook",
+        "duration_seconds": 8,
+        "editorial_trim_notes": "Open on wide bamboo mist, cut on lantern glow",
+        "start_prompt": "Wide shot of misty bamboo forest at dusk, small red fox shivering beside mossy stones",
+        "end_prompt": "Warm amber paper lantern floating down beside the surprised red fox",
+        "video_prompt": "Slow dolly in through drifting mist as warm amber lantern descends beside the young fox",
+        "scale_anchor_desc": "Lantern is half the height of the fox",
+        "state_change": "Forest shifts from cold blue dusk to warm amber light",
+        "reference_asset_ids": ["asset_ref_01"]
+      },
+      {
+        "id": "scene-2",
+        "name": "Stepping Stones",
+        "role": "setup",
+        "duration_seconds": 8,
+        "editorial_trim_notes": "Match lantern elevation from scene-1",
+        "start_prompt": "Red fox cautiously stepping onto wet river stones following the floating lantern",
+        "end_prompt": "Fox mid-stream looking across at glowing fireflies along the bank",
+        "video_prompt": "Tracking shot parallel to the shallow creek as fox hops across stones behind the lantern",
+        "scale_anchor_desc": "Fox paws fit neatly on mossy stepping stones",
+        "state_change": "Fox moves from hesitant posture to eager stride",
+        "reference_asset_ids": ["asset_ref_01"]
+      }
+    ],
+    "updated_at": "2026-12-08T10:02:00.000Z"
+  },
+  "conflict_409": {
+    "code": "revision_conflict",
+    "message": "Expected storyboard revision 0 does not match current revision 1",
+    "retryable": false,
+    "details": {
+      "expected_revision": 0,
+      "current_revision": 1
+    },
+    "request_id": "req_01JDESK_REV_409"
+  }
+}

@@ -1,0 +1,145 @@
+#!/usr/bin/env node
+import { pathToFileURL } from "node:url";
+import {
+  CliError,
+  extractSubcommand,
+  formatErrorPayload,
+  printJsonOutput,
+} from "./commands/context.js";
+import { runExportCommand } from "./commands/export.js";
+import { runGroupCommand } from "./commands/group.js";
+import { runInitCommand } from "./commands/init.js";
+import { runPlanCommand } from "./commands/plan.js";
+import { runResumeCommand } from "./commands/resume.js";
+import { runRetryCommand } from "./commands/retry.js";
+import { runStatusCommand } from "./commands/status.js";
+import { runCapabilitiesCommand, runConfigCommand } from "./commands/utility.js";
+
+function splitCommandAndArgs(argv: string[]): {
+  command: string | null;
+  commandArgs: string[];
+  compact: boolean;
+  help: boolean;
+} {
+  const compact = argv.includes("--compact");
+  const help = argv.includes("--help") || argv.includes("-h");
+  const { subcommand, rest } = extractSubcommand(argv);
+  return { command: subcommand, commandArgs: rest, compact, help };
+}
+
+function getTopLevelHelp(): Record<string, unknown> {
+  return {
+    name: "muse-desk",
+    description:
+      "JSON-first local Desk CLI for Muse Relay Studio production workflows.",
+    globalFlags: [
+      "--workspace, -w <dir>",
+      "--relay-url <url>",
+      "--gateway <http|mock>",
+      "--mock-state <path>",
+      "--config, -c <path>",
+      "--compact",
+      "--help, -h",
+    ],
+    commands: {
+      init: "Initialize local workspace and create remote project (--title, --topic, --brief, --duration, --aspect-ratio, --style, --ref, --group, --no-remote, --overwrite)",
+      plan: "Inspect capabilities, upload refs, write storyboard/*, and sync PUT /storyboard (--scenes-file, --force)",
+      status: "Show workspace manifest status, optionally --sync with Relay snapshot",
+      resume: "Recover crashed intents, sync Relay snapshot, dispatch/poll remaining scene jobs, download & verify assets (--sync-only, --poll-interval-ms, --timeout-ms)",
+      retry: "Retry a failed/cancelled scene node with a new idempotency key (--scene, --node, --poll-interval-ms, --timeout-ms, --no-wait)",
+      group: "Manage project groups: create | link | info | update | send | messages",
+      export: "Assemble timeline with FFmpeg, mix audio & subtitles, verify with ffprobe, write qa-report.json, and upload final.mp4 (--fps, --skip-upload)",
+      capabilities: "Query Relay Gateway /capabilities",
+      config: "Inspect or update Desk configuration: show | set",
+    },
+  };
+}
+
+export async function runCli(argv: string[]): Promise<number> {
+  const { command, commandArgs, compact, help } = splitCommandAndArgs(argv);
+
+  if (!command) {
+    if (help) {
+      printJsonOutput({ ok: true, command: "help", ...getTopLevelHelp() }, compact);
+      return 0;
+    }
+    printJsonOutput(
+      formatErrorPayload(
+        "help",
+        new CliError(
+          "missing_command",
+          "No command specified. Pass --help for available commands.",
+          { details: getTopLevelHelp() },
+        ),
+      ),
+      compact,
+    );
+    return 1;
+  }
+
+  let commandLabel = command;
+  try {
+    let data: Record<string, unknown>;
+    switch (command) {
+      case "init":
+        data = await runInitCommand(commandArgs);
+        break;
+      case "plan":
+        data = await runPlanCommand(commandArgs);
+        break;
+      case "status":
+        data = await runStatusCommand(commandArgs);
+        break;
+      case "resume":
+        data = await runResumeCommand(commandArgs);
+        break;
+      case "retry":
+        data = await runRetryCommand(commandArgs);
+        break;
+      case "group": {
+        const res = await runGroupCommand(commandArgs);
+        commandLabel = `group ${res.subcommand}`;
+        data = res.data;
+        break;
+      }
+      case "export":
+        data = await runExportCommand(commandArgs);
+        break;
+      case "capabilities":
+        data = await runCapabilitiesCommand(commandArgs);
+        break;
+      case "config": {
+        const res = await runConfigCommand(commandArgs);
+        commandLabel = `config ${res.subcommand}`;
+        data = res.data;
+        break;
+      }
+      default:
+        throw new CliError(
+          "unknown_command",
+          `Unknown command '${command}'. Run with --help to list commands.`,
+        );
+    }
+
+    printJsonOutput({ ok: true, command: commandLabel, ...data }, compact);
+    return 0;
+  } catch (err) {
+    printJsonOutput(formatErrorPayload(commandLabel, err), compact);
+    return 1;
+  }
+}
+
+const isDirectRun =
+  process.argv[1] !== undefined &&
+  import.meta.url === pathToFileURL(process.argv[1]).href;
+
+if (isDirectRun) {
+  runCli(process.argv.slice(2))
+    .then((code) => {
+      process.exitCode = code;
+    })
+    .catch((err) => {
+      printJsonOutput(formatErrorPayload("cli", err), false);
+      process.exitCode = 1;
+    });
+}

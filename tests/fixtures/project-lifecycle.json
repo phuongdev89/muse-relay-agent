@@ -1,0 +1,45 @@
+{
+  "create_request": {
+    "name": "Lantern Valley 40s Short",
+    "description": "40-second animated short across 5 scenes of 8s each",
+    "topic": "A small paper lantern spirit guides a lost fox home through misty bamboo hills",
+    "aspect_ratio": "16:9",
+    "orchestrator": "desk"
+  },
+  "created_project": {
+    "id": "proj_01JDESK001",
+    "name": "Lantern Valley 40s Short",
+    "description": "40-second animated short across 5 scenes of 8s each",
+    "topic": "A small paper lantern spirit guides a lost fox home through misty bamboo hills",
+    "aspect_ratio": "16:9",
+    "orchestrator": "desk",
+    "status": "active",
+    "state_revision": 1,
+    "storyboard_revision": 0,
+    "web_url": "https://relay.example.local/studio/projects/proj_01JDESK001",
+    "group_id": null,
+    "scenes": [],
+    "created_at": "2026-12-08T10:00:00.000Z",
+    "updated_at": "2026-12-08T10:00:00.000Z"
+  },
+  "patch_orchestrator_request": {
+    "orchestrator": "cinema_manager",
+    "expected_revision": 1
+  },
+  "patched_project": {
+    "id": "proj_01JDESK001",
+    "name": "Lantern Valley 40s Short",
+    "description": "40-second animated short across 5 scenes of 8s each",
+    "topic": "A small paper lantern spirit guides a lost fox home through misty bamboo hills",
+    "aspect_ratio": "16:9",
+    "orchestrator": "cinema_manager",
+    "status": "active",
+    "state_revision": 2,
+    "storyboard_revision": 0,
+    "web_url": "https://relay.example.local/studio/projects/proj_01JDESK001",
+    "group_id": null,
+    "scenes": [],
+    "created_at": "2026-12-08T10:00:00.000Z",
+    "updated_at": "2026-12-08T10:05:00.000Z"
+  }
+}

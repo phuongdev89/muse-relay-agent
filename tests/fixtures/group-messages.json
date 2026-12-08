@@ -1,0 +1,117 @@
+{
+  "group": {
+    "id": "grp_01JDESK_01",
+    "project_id": "proj_01JDESK001",
+    "name": "Lantern Valley Production Room",
+    "system_prompt": "Coordinate scene continuity for Lantern Valley. Address one agent per mention with @Name; omit mentions when replying directly to the owner.",
+    "members": [
+      {
+        "id": "owner-01",
+        "name": "Owner",
+        "kind": "owner",
+        "role": "Producer"
+      },
+      {
+        "id": "agent-visual-01",
+        "name": "Visual Agent",
+        "kind": "agent",
+        "role": "Keyframe Artist"
+      },
+      {
+        "id": "agent-motion-01",
+        "name": "Motion Agent",
+        "kind": "agent",
+        "role": "Animation Specialist"
+      }
+    ],
+    "created_at": "2026-12-08T10:01:00.000Z",
+    "updated_at": "2026-12-08T10:01:00.000Z"
+  },
+  "mention_message_response": {
+    "message": {
+      "id": "msg_01",
+      "group_id": "grp_01JDESK_01",
+      "project_id": "proj_01JDESK001",
+      "sender_kind": "owner",
+      "sender_name": "Owner",
+      "content": "@Visual Agent please verify warm amber lighting consistency across scene-1 and scene-2.",
+      "mentions": ["Visual Agent"],
+      "dispatched_to": ["agent-visual-01"],
+      "reference_asset_ids": [],
+      "created_at": "2026-12-08T10:01:30.000Z"
+    },
+    "woken_agents": ["agent-visual-01"],
+    "replies": [
+      {
+        "id": "msg_02",
+        "group_id": "grp_01JDESK_01",
+        "project_id": "proj_01JDESK001",
+        "sender_kind": "agent",
+        "sender_name": "Visual Agent",
+        "content": "Lighting palette locked to #FFB347 amber lantern glow across scene-1 and scene-2 keyframes.",
+        "mentions": [],
+        "dispatched_to": [],
+        "reference_asset_ids": [],
+        "created_at": "2026-12-08T10:01:32.000Z"
+      }
+    ]
+  },
+  "history_only_message_response": {
+    "message": {
+      "id": "msg_03",
+      "group_id": "grp_01JDESK_01",
+      "project_id": "proj_01JDESK001",
+      "sender_kind": "owner",
+      "sender_name": "Owner",
+      "content": "Note for timeline log: target runtime is 40s (5 scenes x 8s).",
+      "mentions": [],
+      "dispatched_to": [],
+      "reference_asset_ids": [],
+      "created_at": "2026-12-08T10:01:45.000Z"
+    },
+    "woken_agents": [],
+    "replies": []
+  },
+  "paginated_history": {
+    "items": [
+      {
+        "id": "msg_01",
+        "group_id": "grp_01JDESK_01",
+        "project_id": "proj_01JDESK001",
+        "sender_kind": "owner",
+        "sender_name": "Owner",
+        "content": "@Visual Agent please verify warm amber lighting consistency across scene-1 and scene-2.",
+        "mentions": ["Visual Agent"],
+        "dispatched_to": ["agent-visual-01"],
+        "reference_asset_ids": [],
+        "created_at": "2026-12-08T10:01:30.000Z"
+      },
+      {
+        "id": "msg_02",
+        "group_id": "grp_01JDESK_01",
+        "project_id": "proj_01JDESK001",
+        "sender_kind": "agent",
+        "sender_name": "Visual Agent",
+        "content": "Lighting palette locked to #FFB347 amber lantern glow across scene-1 and scene-2 keyframes.",
+        "mentions": [],
+        "dispatched_to": [],
+        "reference_asset_ids": [],
+        "created_at": "2026-12-08T10:01:32.000Z"
+      },
+      {
+        "id": "msg_03",
+        "group_id": "grp_01JDESK_01",
+        "project_id": "proj_01JDESK001",
+        "sender_kind": "owner",
+        "sender_name": "Owner",
+        "content": "Note for timeline log: target runtime is 40s (5 scenes x 8s).",
+        "mentions": [],
+        "dispatched_to": [],
+        "reference_asset_ids": [],
+        "created_at": "2026-12-08T10:01:45.000Z"
+      }
+    ],
+    "next_cursor": null,
+    "has_more": false
+  }
+}
