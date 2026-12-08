@@ -31,6 +31,10 @@ Use this skill whenever the user asks to plan, produce, resume, troubleshoot, or
 
 ---
 
+## Creative Production Roles
+
+Use the [bundled Agency Agents roster](references/production-roles.md) to select guidance as production progresses. Read Visual Storyteller when planning shots, Image Prompt Engineer when preparing image prompts, and Short-Video Editing Coach when reviewing a rough cut before final export. Add roles for the requested platform, brand, and delivery requirements. No separate role installation is needed.
+
 ## Step-by-Step Workflow (Bootstrap → Export)
 
 ### Step 0: Auto-Bootstrap & Credential Gate (Always Run First)
