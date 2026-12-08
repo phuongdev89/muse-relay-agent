@@ -15,7 +15,7 @@ rm -rf "${OUT_DIR}"
 mkdir -p "${OUT_DIR}"
 
 WORKSPACE="${OUT_DIR}/workspace"
-CONFIG_PATH="${OUT_DIR}/config.json"
+CONFIG_PATH="${OUT_DIR}/config.yaml"
 MOCK_STATE="${OUT_DIR}/mock-state.json"
 REF_IMAGE="${OUT_DIR}/fox-ref.png"
 

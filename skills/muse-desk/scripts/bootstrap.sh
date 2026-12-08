@@ -3,7 +3,7 @@ set -euo pipefail
 
 # Self-contained bootstrap script for the muse-desk Agent Skill.
 # Ensures Node >= 22, ffmpeg/ffprobe, muse-relay-agent CLI (`desk` / `muse-desk`),
-# default config.json, 0600 credentials.json scaffold, and workspace root exist.
+# single-file 0600 config.yaml (or .env/env credential), and workspace root exist.
 # Always emits a single JSON object to stdout.
 
 DEFAULT_HTTPS_REPO="https://github.com/phuongdev89/muse-relay-agent.git"
@@ -19,6 +19,8 @@ RELAY_URL_ARG=""
 GATEWAY_ARG=""
 WORKSPACE_DIR_ARG=""
 CONFIG_ARG="${MUSE_DESK_CONFIG:-}"
+ENV_FILE_ARG="${MUSE_DESK_ENV_FILE:-}"
+TOKEN_ARG=""
 
 cleanup() {
   rm -f "$LOG_FILE" 2>/dev/null || true
@@ -91,8 +93,16 @@ while [ "$#" -gt 0 ]; do
       CONFIG_ARG="${2:-}"
       shift 2
       ;;
+    --env-file)
+      ENV_FILE_ARG="${2:-}"
+      shift 2
+      ;;
+    --token)
+      TOKEN_ARG="${2:-}"
+      shift 2
+      ;;
     --help|-h)
-      printf '{"ok":true,"command":"bootstrap","usage":"bootstrap.sh [--update] [--relay-url <url>] [--gateway <http|mock>] [--workspace-dir <dir>] [--config <path>]"}\n'
+      printf '{"ok":true,"command":"bootstrap","usage":"bootstrap.sh [--update] [--relay-url <url>] [--gateway <http|mock>] [--workspace-dir <dir>] [--config <path>] [--env-file <path>] [--token <token>]"}\n'
       exit 0
       ;;
     *)
@@ -365,22 +375,38 @@ fi
 
 DESK_BIN="$BIN_DIR/desk"
 
-# 7. Initialize config.json, defaultWorkspaceDir, and 0600 credentials.json scaffold
+# 7. Initialize single 0600 config.yaml (or existing legacy config) and defaultWorkspaceDir
 if [ -n "$CONFIG_ARG" ]; then
   CONFIG_PATH="$CONFIG_ARG"
-else
+elif [ -f "$HOME/.config/muse-desk/config.yaml" ]; then
+  CONFIG_PATH="$HOME/.config/muse-desk/config.yaml"
+elif [ -f "$HOME/.config/muse-desk/config.yml" ]; then
+  CONFIG_PATH="$HOME/.config/muse-desk/config.yml"
+elif [ -f "$HOME/.config/muse-desk/config.json" ]; then
   CONFIG_PATH="$HOME/.config/muse-desk/config.json"
+else
+  CONFIG_PATH="$HOME/.config/muse-desk/config.yaml"
 fi
+
 CONFIG_DIR="$(dirname "$CONFIG_PATH")"
 mkdir -p "$CONFIG_DIR"
 chmod 700 "$CONFIG_DIR" 2>/dev/null || true
 
-CONFIG_ARGS=("--config" "$CONFIG_PATH" "config" "set")
-SHOULD_WRITE_CONFIG=false
-
+CONFIG_CREATED=false
 if [ ! -f "$CONFIG_PATH" ]; then
+  CONFIG_CREATED=true
+fi
+
+CONFIG_ARGS=("--config" "$CONFIG_PATH")
+if [ -n "$ENV_FILE_ARG" ]; then
+  CONFIG_ARGS+=("--env-file" "$ENV_FILE_ARG")
+fi
+CONFIG_ARGS+=("config" "set")
+
+SHOULD_WRITE_CONFIG=false
+if [ "$CONFIG_CREATED" = "true" ]; then
   SHOULD_WRITE_CONFIG=true
-  CONFIG_ARGS+=("--credential-source" "file")
+  CONFIG_ARGS+=("--credential-source" "auto")
 fi
 if [ -n "$RELAY_URL_ARG" ]; then
   SHOULD_WRITE_CONFIG=true
@@ -394,13 +420,22 @@ if [ -n "$WORKSPACE_DIR_ARG" ]; then
   SHOULD_WRITE_CONFIG=true
   CONFIG_ARGS+=("--workspace-dir" "$WORKSPACE_DIR_ARG")
 fi
+if [ -n "$TOKEN_ARG" ]; then
+  SHOULD_WRITE_CONFIG=true
+  CONFIG_ARGS+=("--token" "$TOKEN_ARG")
+fi
 
 if [ "$SHOULD_WRITE_CONFIG" = "true" ]; then
   "$DESK_BIN" "${CONFIG_ARGS[@]}" >/dev/null
 fi
 
-# Inspect active config via `desk config show` and ensure workspace root + 0600 credentials.json exist
-CONFIG_JSON="$("$DESK_BIN" --config "$CONFIG_PATH" config show)"
+SHOW_ARGS=("--config" "$CONFIG_PATH")
+if [ -n "$ENV_FILE_ARG" ]; then
+  SHOW_ARGS+=("--env-file" "$ENV_FILE_ARG")
+fi
+SHOW_ARGS+=("config" "show")
+
+CONFIG_JSON="$("$DESK_BIN" "${SHOW_ARGS[@]}")"
 if [ -z "$CONFIG_JSON" ]; then
   emit_node_error \
     "cli_invocation_failed" \
@@ -410,6 +445,7 @@ if [ -z "$CONFIG_JSON" ]; then
 fi
 
 CONFIG_JSON="$CONFIG_JSON" \
+CONFIG_CREATED="$CONFIG_CREATED" \
 REPO_DIR="$REPO_DIR" \
 DESK_BIN="$DESK_BIN" \
 BIN_DIR="$BIN_DIR" \
@@ -424,55 +460,23 @@ node -e '
   const cfg = show.config;
   const configPath = show.configPath;
 
-  // Ensure default workspace root exists
   if (cfg.defaultWorkspaceDir) {
     fs.mkdirSync(cfg.defaultWorkspaceDir, { recursive: true });
   }
 
-  // Ensure 0600 credentials.json scaffold exists when credentialSource is "file"
-  let credentialsCreated = false;
-  if (cfg.credentialSource === "file" && cfg.credentialsFile) {
-    const credDir = path.dirname(cfg.credentialsFile);
-    fs.mkdirSync(credDir, { recursive: true, mode: 0o700 });
-    if (!fs.existsSync(cfg.credentialsFile)) {
-      fs.writeFileSync(
-        cfg.credentialsFile,
-        JSON.stringify({ token: "", updatedAt: "" }, null, 2) + "\n",
-        { encoding: "utf8", mode: 0o600 }
-      );
-      if (process.platform !== "win32") {
-        fs.chmodSync(cfg.credentialsFile, 0o600);
-      }
-      credentialsCreated = true;
-    }
-  }
-
-  // Check token presence without ever printing the token
-  let hasEnvToken = Boolean(process.env.MUSE_DESK_TOKEN && process.env.MUSE_DESK_TOKEN.trim());
-  let hasFileToken = false;
-  let credentialsPermissionsOk = true;
-  if (cfg.credentialsFile && fs.existsSync(cfg.credentialsFile)) {
+  let configPermissionsOk = true;
+  if (configPath && fs.existsSync(configPath) && process.platform !== "win32") {
     try {
-      const st = fs.statSync(cfg.credentialsFile);
-      if (process.platform !== "win32" && (st.mode & 0o077) !== 0) {
-        credentialsPermissionsOk = false;
+      const st = fs.statSync(configPath);
+      if ((st.mode & 0o077) !== 0) {
+        configPermissionsOk = false;
       }
-      const raw = JSON.parse(fs.readFileSync(cfg.credentialsFile, "utf8"));
-      hasFileToken = typeof raw.token === "string" && raw.token.trim().length > 0;
     } catch {
-      hasFileToken = false;
+      configPermissionsOk = false;
     }
   }
 
-  let hasToken = false;
-  if (cfg.credentialSource === "env") {
-    hasToken = hasEnvToken;
-  } else if (cfg.credentialSource === "file") {
-    hasToken = hasEnvToken || (hasFileToken && credentialsPermissionsOk);
-  } else {
-    hasToken = hasEnvToken;
-  }
-
+  const hasToken = Boolean(show.hasToken);
   const needsCredential = cfg.gatewayMode === "http" && !hasToken;
   const needsRelayUrl = cfg.gatewayMode === "http" && cfg.relayUrl === "http://localhost:8787";
   const originalPathDirs = (process.env.ORIGINAL_PATH || "").split(path.delimiter).filter(Boolean);
@@ -489,9 +493,8 @@ node -e '
     updatedNow: process.env.UPDATED_NOW === "true",
     pathReady,
     configPath,
-    credentialsPath: cfg.credentialsFile,
-    credentialsCreated,
-    credentialsPermissionsOk,
+    configCreated: process.env.CONFIG_CREATED === "true",
+    configPermissionsOk,
     defaultWorkspaceDir: cfg.defaultWorkspaceDir,
     gatewayMode: cfg.gatewayMode,
     relayUrl: cfg.relayUrl,

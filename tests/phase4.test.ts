@@ -896,3 +896,61 @@ test("Relay seam alignment: plan 409 revision_conflict, Step 2b job replay witho
     await rm(tmp, { recursive: true, force: true });
   }
 });
+
+test("CLI config set/show supports single 0600 config.yaml (--token) and --env-file with secret redaction", async () => {
+  const tmp = await makeTempDir("desk-p4-yaml-");
+  try {
+    const yamlPath = path.join(tmp, "config.yaml");
+    const envPath = path.join(tmp, ".env");
+
+    const setRes = await runCliJson([
+      "--config",
+      yamlPath,
+      "config",
+      "set",
+      "--relay-url",
+      "https://relay.example.com",
+      "--gateway",
+      "http",
+      "--token",
+      "sk-desk-cli-yaml-secret-token-123456",
+    ]);
+    assert.equal(setRes.exitCode, 0);
+    assert.equal(setRes.json.hasToken, true);
+    assert.equal(setRes.json.configPath, yamlPath);
+    assert.doesNotMatch(JSON.stringify(setRes.json), /sk-desk-cli-yaml-secret-token-123456/);
+
+    const showRes = await runCliJson(["--config", yamlPath, "config", "show"]);
+    assert.equal(showRes.exitCode, 0);
+    assert.equal(showRes.json.hasToken, true);
+    assert.doesNotMatch(JSON.stringify(showRes.json), /sk-desk-cli-yaml-secret-token-123456/);
+
+    const rawYaml = await readFile(yamlPath, "utf8");
+    assert.match(rawYaml, /^relayUrl: https:\/\/relay\.example\.com$/m);
+    assert.match(rawYaml, /^token: sk-desk-cli-yaml-secret-token-123456$/m);
+
+    // .env file works on its own without writing token into a fresh config.yaml
+    const cleanYamlPath = path.join(tmp, "clean-config.yaml");
+    await writeFile(
+      envPath,
+      "MUSE_DESK_RELAY_URL=https://relay.env.example\nMUSE_DESK_TOKEN=sk-desk-env-only-token-9999\n",
+      "utf8",
+    );
+    const setWithEnv = await runCliJson([
+      "--config",
+      cleanYamlPath,
+      "--env-file",
+      envPath,
+      "config",
+      "set",
+      "--gateway",
+      "http",
+    ]);
+    assert.equal(setWithEnv.exitCode, 0);
+    assert.equal(setWithEnv.json.hasToken, true);
+    const cleanRaw = await readFile(cleanYamlPath, "utf8");
+    assert.doesNotMatch(cleanRaw, /sk-desk-env-only-token-9999/);
+  } finally {
+    await rm(tmp, { recursive: true, force: true });
+  }
+});

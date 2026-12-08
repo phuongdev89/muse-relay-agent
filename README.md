@@ -77,20 +77,23 @@ node dist/cli.js export --workspace /tmp/desk-demo/workspace --fps 24
 
 ### Option B: HTTP Gateway Mode (Real Muse Relay)
 
-Point `muse-desk` at your Muse Relay Gateway and supply your Desk bearer token via environment variable (or a `0600` credentials file—see [docs/configuration.md](docs/configuration.md)):
+Point `muse-desk` at your Muse Relay Gateway and supply your Desk bearer token in **one** place—either environment / `.env` (`MUSE_DESK_TOKEN`) or inside `~/.config/muse-desk/config.yaml` (`0600` permissions; see [docs/configuration.md](docs/configuration.md)):
 
 ```bash
-export MUSE_DESK_TOKEN="<your-desk-bearer-token>"
-
+# Single-file YAML setup (writes ~/.config/muse-desk/config.yaml with 0600 permissions)
 node dist/cli.js config set \
   --gateway http \
   --relay-url https://relay.example.com \
-  --credential-source env
+  --token "<your-desk-bearer-token>"
+
+# Or use .env / shell env:
+# export MUSE_DESK_RELAY_URL="https://relay.example.com"
+# export MUSE_DESK_TOKEN="<your-desk-bearer-token>"
 
 node dist/cli.js capabilities
 ```
 
-Never paste tokens or secrets into agent chat, `project.json`, or `config.json`.
+Never paste tokens or secrets into agent chat or `project.json`.
 
 ---
 
@@ -110,7 +113,7 @@ The skill package at [`skills/muse-desk/`](skills/muse-desk/SKILL.md) uses stand
      ln -sfn "$(pwd)/skills/muse-desk" ~/.gemini/config/skills/muse-desk
      ```
 2. **Give the desktop agent a brief** (for example: *"Create a 40-second animated short using the `muse-desk` skill in `./my-video`"*).
-   - On first run, **Step 0 (`scripts/bootstrap.sh`)** automatically clones and builds `muse-relay-agent` (into `~/.local/share/muse-relay-agent` if `desk` is not already installed), links `desk` / `muse-desk` into `~/.local/bin`, creates `~/muse-desk-workspaces`, writes `~/.config/muse-desk/config.json`, scaffolds a `0600` `~/.config/muse-desk/credentials.json`, and asks only for your bearer token / Relay URL (or confirmation to use `mock` mode).
+   - On first run, **Step 0 (`scripts/bootstrap.sh`)** automatically clones and builds `muse-relay-agent` (into `~/.local/share/muse-relay-agent` if `desk` is not already installed), links `desk` / `muse-desk` into `~/.local/bin`, creates `~/muse-desk-workspaces`, writes a single `0600` `~/.config/muse-desk/config.yaml` (if absent), and checks whether `token` is set via `config.yaml`, `.env`, or `MUSE_DESK_TOKEN`.
 
 ---
 
@@ -122,7 +125,7 @@ muse-relay-agent/
 │   └── desk-v1.openapi.yaml      # Canonical /api/desk/v1 OpenAPI 3.1 contract
 ├── docs/
 │   ├── cli-reference.md          # Complete CLI commands, flags, and JSON schemas
-│   └── configuration.md          # Config files, env vars, credentials, and security
+│   └── configuration.md          # Single-file YAML, .env, env vars, and security
 ├── examples/
 │   ├── README.md                 # Acceptance sample guide
 │   ├── brief-40s.md              # 40-second Lantern Valley acceptance brief
@@ -132,7 +135,7 @@ muse-relay-agent/
 │   └── muse-desk/
 │       ├── SKILL.md              # Agent Skill for Codex & Antigravity
 │       ├── scripts/
-│       │   └── bootstrap.sh      # Auto-clone/build, link CLI, init config & 0600 credentials
+│       │   └── bootstrap.sh      # Auto-clone/build, link CLI, init single 0600 config.yaml
 │       └── references/
 │           └── cli-workflow.md   # Payloads, error handling, and recovery playbook
 ├── src/

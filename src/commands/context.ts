@@ -37,6 +37,7 @@ export class CliError extends Error {
 export interface GlobalCliFlags {
   workspaceDir: string;
   configPath: string;
+  envFile?: string;
   relayUrl?: string;
   gatewayMode?: GatewayMode;
   mockStatePath?: string;
@@ -65,6 +66,7 @@ export const GLOBAL_OPTIONS: ParseArgsOptionConfig = {
   gateway: { type: "string" },
   "mock-state": { type: "string" },
   config: { type: "string", short: "c" },
+  "env-file": { type: "string" },
   compact: { type: "boolean" },
   help: { type: "boolean", short: "h" },
 };
@@ -138,8 +140,9 @@ export async function buildCommandRuntime(
   values: Record<string, unknown>,
 ): Promise<CommandRuntime> {
   const configOverride = asString(values.config);
+  const envFileOverride = asString(values["env-file"]);
   const configPath = resolveConfigPath(configOverride);
-  const loaded = await loadConfig(configPath);
+  const loaded = await loadConfig(configPath, { envFile: envFileOverride });
 
   const relayOverride = asString(values["relay-url"]);
   const gatewayRaw = asString(values.gateway);
@@ -157,6 +160,8 @@ export async function buildCommandRuntime(
     ...(relayOverride ? { relayUrl: relayOverride.replace(/\/+$/, "") } : {}),
     ...(gatewayRaw ? { gatewayMode: gatewayRaw as GatewayMode } : {}),
     ...(mockStateOverride ? { mockStatePath: path.resolve(mockStateOverride) } : {}),
+    ...(envFileOverride ? { envFile: path.resolve(envFileOverride) } : {}),
+    configPath,
   };
 
   const workspaceRaw = asString(values.workspace);
@@ -169,6 +174,7 @@ export async function buildCommandRuntime(
     flags: {
       workspaceDir,
       configPath,
+      ...(envFileOverride ? { envFile: path.resolve(envFileOverride) } : {}),
       relayUrl: relayOverride,
       gatewayMode: gatewayRaw as GatewayMode | undefined,
       mockStatePath: mockStateOverride,

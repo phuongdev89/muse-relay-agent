@@ -1,7 +1,9 @@
 import path from "node:path";
 import {
   type CredentialSource,
+  type DeskConfig,
   type GatewayMode,
+  resolveToken,
   saveConfig,
 } from "../config.js";
 import { withTransientRetry } from "../workflow/payloads.js";
@@ -13,6 +15,28 @@ import {
   parseCommandArgs,
 } from "./context.js";
 
+const VALID_CREDENTIAL_SOURCES = new Set<CredentialSource>([
+  "auto",
+  "env",
+  "yaml",
+  "keychain-ref",
+  "file",
+]);
+
+async function checkHasToken(config: DeskConfig): Promise<boolean> {
+  try {
+    const token = await resolveToken(config);
+    return Boolean(token && token.trim().length > 0);
+  } catch {
+    return false;
+  }
+}
+
+function sanitizeConfigForDisplay(config: DeskConfig): Omit<DeskConfig, "configPath"> {
+  const { configPath: _ignored, ...rest } = config;
+  return rest;
+}
+
 export async function runCapabilitiesCommand(
   argv: string[],
 ): Promise<Record<string, unknown>> {
@@ -20,7 +44,7 @@ export async function runCapabilitiesCommand(
   const runtime = await buildCommandRuntime(parsed.values);
   if (runtime.flags.help) {
     return {
-      usage: "desk capabilities [--relay-url <url>] [--gateway <http|mock>]",
+      usage: "desk capabilities [--relay-url <url>] [--gateway <http|mock>] [--env-file <path>]",
     };
   }
 
@@ -40,8 +64,8 @@ export async function runConfigCommand(argv: string[]): Promise<{
       data: {
         usage: "desk config <show|set> [options]",
         subcommands: [
-          "config show [--config <path>]",
-          "config set [--config <path>] [--relay-url <url>] [--gateway <http|mock>] [--mock-state <path>] [--workspace-dir <dir>] [--credential-source <env|file|keychain-ref>] [--credentials-file <path>]",
+          "config show [--config <path>] [--env-file <path>]",
+          "config set [--config <path>] [--env-file <path>] [--relay-url <url>] [--gateway <http|mock>] [--token <token>] [--mock-state <path>] [--workspace-dir <dir>] [--credential-source <auto|env|yaml|keychain-ref>]",
         ],
       },
     };
@@ -50,11 +74,13 @@ export async function runConfigCommand(argv: string[]): Promise<{
   if (sub === "show") {
     const parsed = parseCommandArgs(rest, {});
     const runtime = await buildCommandRuntime(parsed.values);
+    const hasToken = await checkHasToken(runtime.config);
     return {
       subcommand: "show",
       data: {
         configPath: runtime.flags.configPath,
-        config: runtime.config,
+        hasToken,
+        config: sanitizeConfigForDisplay(runtime.config),
       },
     };
   }
@@ -65,6 +91,7 @@ export async function runConfigCommand(argv: string[]): Promise<{
       "credential-source": { type: "string" },
       "credentials-file": { type: "string" },
       "keychain-ref": { type: "string" },
+      token: { type: "string" },
     });
     const runtime = await buildCommandRuntime(parsed.values);
     if (runtime.flags.help) {
@@ -72,29 +99,29 @@ export async function runConfigCommand(argv: string[]): Promise<{
         subcommand: "set",
         data: {
           usage:
-            "desk config set [--config <path>] [--relay-url <url>] [--gateway <http|mock>] [--mock-state <path>] [--workspace-dir <dir>] [--credential-source <env|file|keychain-ref>] [--credentials-file <path>]",
+            "desk config set [--config <path>] [--env-file <path>] [--relay-url <url>] [--gateway <http|mock>] [--token <token>] [--mock-state <path>] [--workspace-dir <dir>] [--credential-source <auto|env|yaml|keychain-ref>]",
         },
       };
     }
 
     const credSrc = asString(parsed.values["credential-source"]);
-    if (
-      credSrc &&
-      credSrc !== "env" &&
-      credSrc !== "file" &&
-      credSrc !== "keychain-ref"
-    ) {
+    if (credSrc && !VALID_CREDENTIAL_SOURCES.has(credSrc as CredentialSource)) {
       throw new CliError(
         "invalid_arguments",
-        `Invalid --credential-source '${credSrc}'; expected env, file, or keychain-ref.`,
+        `Invalid --credential-source '${credSrc}'; expected auto, env, yaml, or keychain-ref.`,
       );
     }
 
     const wsDir = asString(parsed.values["workspace-dir"]);
     const credsFile = asString(parsed.values["credentials-file"]);
     const keychainRef = asString(parsed.values["keychain-ref"]);
+    const tokenArg = parsed.values.token;
+    const token =
+      typeof tokenArg === "string"
+        ? tokenArg.trim() || undefined
+        : runtime.config.token;
 
-    const nextConfig = {
+    const nextConfig: DeskConfig = {
       ...runtime.config,
       ...(credSrc ? { credentialSource: credSrc as CredentialSource } : {}),
       ...(wsDir ? { defaultWorkspaceDir: path.resolve(wsDir) } : {}),
@@ -103,14 +130,21 @@ export async function runConfigCommand(argv: string[]): Promise<{
       ...(runtime.flags.gatewayMode
         ? { gatewayMode: runtime.flags.gatewayMode as GatewayMode }
         : {}),
+      configPath: runtime.flags.configPath,
     };
+    if (typeof tokenArg === "string") {
+      if (token) nextConfig.token = token;
+      else delete nextConfig.token;
+    }
 
     const savedPath = await saveConfig(nextConfig, runtime.flags.configPath);
+    const hasToken = await checkHasToken(nextConfig);
     return {
       subcommand: "set",
       data: {
         configPath: savedPath,
-        config: nextConfig,
+        hasToken,
+        config: sanitizeConfigForDisplay(nextConfig),
       },
     };
   }

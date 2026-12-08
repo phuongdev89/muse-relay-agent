@@ -39,6 +39,7 @@ function getTopLevelHelp(): Record<string, unknown> {
       "--gateway <http|mock>",
       "--mock-state <path>",
       "--config, -c <path>",
+      "--env-file <path>",
       "--compact",
       "--help, -h",
     ],

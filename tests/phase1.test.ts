@@ -83,6 +83,61 @@ test("config, 0600 credentials, and secret redaction", async () => {
   }
 });
 
+test("single-file config.yaml (0600) and .env credential resolution", async () => {
+  const tmp = await makeTempDir("desk-yaml-env-");
+  try {
+    const yamlPath = path.join(tmp, "config.yaml");
+    const envPath = path.join(tmp, ".env");
+
+    await saveConfig(
+      {
+        ...getDefaultConfig(),
+        relayUrl: "https://relay.yaml.local",
+        gatewayMode: "http",
+        credentialSource: "auto",
+        token: "sk-desk-yaml-single-file-token-1234",
+        mockStatePath: path.join(tmp, "mock.json"),
+      },
+      yamlPath,
+    );
+
+    const yamlStat = await stat(yamlPath);
+    if (process.platform !== "win32") {
+      assert.equal(yamlStat.mode & 0o777, 0o600);
+    }
+
+    const loadedYaml = await loadConfig(yamlPath);
+    assert.equal(loadedYaml.relayUrl, "https://relay.yaml.local");
+    assert.equal(loadedYaml.credentialSource, "auto");
+    assert.equal(await resolveToken(loadedYaml), "sk-desk-yaml-single-file-token-1234");
+
+    // Insecure 0644 on config.yaml containing token must fail closed on POSIX
+    if (process.platform !== "win32") {
+      await chmod(yamlPath, 0o644);
+      await assert.rejects(() => resolveToken(loadedYaml), /insecure permissions/i);
+      await chmod(yamlPath, 0o600);
+    }
+
+    // Single .env file overrides relayUrl & token without modifying config.yaml
+    await writeFile(
+      envPath,
+      [
+        "# Desk env config",
+        "MUSE_DESK_RELAY_URL=https://relay.dotenv.local",
+        'MUSE_DESK_TOKEN="sk-desk-dotenv-token-5678"',
+        "MUSE_DESK_GATEWAY_MODE=http",
+      ].join("\n"),
+      { encoding: "utf8", mode: 0o600 },
+    );
+
+    const loadedWithEnv = await loadConfig(yamlPath, { envFile: envPath });
+    assert.equal(loadedWithEnv.relayUrl, "https://relay.dotenv.local");
+    assert.equal(await resolveToken(loadedWithEnv), "sk-desk-dotenv-token-5678");
+  } finally {
+    await rm(tmp, { recursive: true, force: true });
+  }
+});
+
 test("atomic workspace manifest, path guards, intents, and asset verification", async () => {
   const tmp = await makeTempDir("desk-ws-");
   try {

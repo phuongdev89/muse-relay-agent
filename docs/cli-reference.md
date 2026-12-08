@@ -47,7 +47,8 @@ Global flags may appear before or after the command name:
 | `--relay-url <url>` | — | Override `relayUrl` from config for this invocation. |
 | `--gateway <http\|mock>` | — | Override `gatewayMode` (`http` or `mock`) for this invocation. |
 | `--mock-state <path>` | — | Override `mockStatePath` when using `--gateway mock`. |
-| `--config <path>` | `-c` | Path to `config.json` (overrides `MUSE_DESK_CONFIG`). |
+| `--config <path>` | `-c` | Path to `config.yaml` (or `.json`; overrides `MUSE_DESK_CONFIG`). |
+| `--env-file <path>` | — | Path to a `.env` file (overrides `MUSE_DESK_ENV_FILE`). |
 | `--compact` | — | Print minified single-line JSON instead of pretty-printed JSON. |
 | `--help` | `-h` | Show top-level help or usage string for a specific command. |
 
@@ -57,13 +58,13 @@ Global flags may appear before or after the command name:
 
 ### `config`
 
-Inspect or update Desk configuration.
+Inspect or update Desk configuration (`~/.config/muse-desk/config.yaml`, written with `0600` permissions).
 
 ```bash
-desk config show [--config <path>]
-desk config set [--config <path>] [--relay-url <url>] [--gateway <http|mock>] \
-  [--mock-state <path>] [--workspace-dir <dir>] \
-  [--credential-source <env|file|keychain-ref>] [--credentials-file <path>] \
+desk config show [--config <path>] [--env-file <path>]
+desk config set [--config <path>] [--env-file <path>] [--relay-url <url>] \
+  [--gateway <http|mock>] [--token <token>] [--mock-state <path>] \
+  [--workspace-dir <dir>] [--credential-source <auto|env|yaml|keychain-ref>] \
   [--keychain-ref <ref>]
 ```
 
@@ -73,11 +74,12 @@ desk config set [--config <path>] [--relay-url <url>] [--gateway <http|mock>] \
 {
   "ok": true,
   "command": "config show",
-  "configPath": "/home/user/.config/muse-desk/config.json",
+  "configPath": "/home/user/.config/muse-desk/config.yaml",
+  "hasToken": true,
   "config": {
     "relayUrl": "http://localhost:8787",
-    "credentialSource": "env",
-    "credentialsFile": "/home/user/.config/muse-desk/credentials.json",
+    "credentialSource": "auto",
+    "token": "sk-***[REDACTED:51]",
     "defaultWorkspaceDir": "/home/user/muse-desk-workspaces",
     "gatewayMode": "mock",
     "mockStatePath": "/home/user/.config/muse-desk/mock-gateway-state.json"
