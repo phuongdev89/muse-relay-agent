@@ -373,12 +373,30 @@ export interface GatewayAsset {
 }
 
 export type CharacterReferenceRequest =
-  | { asset_id: string }
-  | { prompt: string; agent_id?: string };
+  | { asset_id: string; prompt?: string }
+  | { prompt: string; prompt_only: true }
+  | { prompt: string; agent_id?: string; count?: number };
 
 export interface CharacterReferenceResponse {
-  asset_id: string;
+  asset_id?: string;
+  prompt?: string;
   state_revision: number;
+}
+
+export interface ProjectConfigRequest {
+  aspect_ratio?: "16:9" | "9:16" | "1:1";
+  image_count?: number;
+  video_count?: number;
+  video_duration?: number;
+}
+
+export interface ProjectConfigResponse {
+  aspect_ratio?: string;
+  image_count?: number;
+  video_count?: number;
+  video_duration?: number;
+  state_revision: number;
+  updated_at: string;
 }
 
 export interface UploadAssetRequest {

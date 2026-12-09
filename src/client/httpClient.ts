@@ -347,6 +347,26 @@ export class HttpDeskGatewayClient implements DeskGatewayClient {
     );
   }
 
+  async clearCharacterReference(
+    projectId: string,
+    assetId?: string,
+  ): Promise<{ candidates: unknown[]; state_revision: number; updated_at: string }> {
+    const query = assetId ? `?asset_id=${encodeURIComponent(assetId)}` : "";
+    return this.requestJson(
+      "DELETE", `/projects/${encodeURIComponent(projectId)}/character-reference${query}`,
+    );
+  }
+
+  async updateConfig(
+    projectId: string,
+    request: { aspect_ratio?: string; image_count?: number; video_count?: number; video_duration?: number },
+  ): Promise<{ aspect_ratio?: string; image_count?: number; video_count?: number; video_duration?: number; state_revision: number; updated_at: string }> {
+    return this.requestJson(
+      "PATCH", `/projects/${encodeURIComponent(projectId)}/config`,
+      { body: request },
+    );
+  }
+
   async putStoryboard(
     projectId: string,
     request: PutStoryboardRequest,

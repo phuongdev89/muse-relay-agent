@@ -37,22 +37,28 @@ export async function runCharacterReferenceCommand(argv: string[]): Promise<Reco
     file: { type: "string" },
     asset: { type: "string" },
     prompt: { type: "string" },
+    "prompt-only": { type: "boolean" },
+    clear: { type: "boolean" },
+    count: { type: "string" },
     "agent-id": { type: "string" },
     "timeout-ms": { type: "string" },
   });
   const runtime = await buildCommandRuntime(parsed.values);
   if (runtime.flags.help) {
     return {
-      usage: "desk character-reference --workspace <dir> (--file <path> | --asset <assetId> | --prompt <text> [--agent-id <id>] [--timeout-ms <ms>])",
+      usage: "desk character-reference --workspace <dir> (--file <path> | --asset <assetId> | --prompt <text> [--prompt-only] [--count <n>] [--agent-id <id>] [--timeout-ms <ms>] | --clear [--asset <assetId>])",
     };
   }
   const file = asString(parsed.values.file);
   const assetId = asString(parsed.values.asset);
   const prompt = asString(parsed.values.prompt);
+  const promptOnly = parsed.values["prompt-only"] === true;
+  const clear = parsed.values.clear === true;
+  const count = asNumber(parsed.values.count, "count");
   const agentId = asString(parsed.values["agent-id"]);
   const timeoutMs = asNumber(parsed.values["timeout-ms"], "timeout-ms");
-  if ([file, assetId, prompt].filter(Boolean).length !== 1 || (!prompt && (agentId || timeoutMs !== undefined))) {
-    throw new CliError("invalid_arguments", "Pass exactly one of --file, --asset, or --prompt. Options --agent-id and --timeout-ms apply to --prompt.");
+  if (!clear && ((file && assetId) || (!file && !assetId && !prompt) || (promptOnly && (!prompt || file || assetId || agentId || timeoutMs !== undefined)) || (!prompt && (agentId || timeoutMs !== undefined)))) {
+    throw new CliError("invalid_arguments", "Pass --file, --asset, --prompt, --file/--asset with --prompt, or --clear [--asset <id>]. Use --prompt-only with --prompt alone to update the prompt without generating.");
   }
   if (timeoutMs !== undefined && (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 3_600_000)) {
     throw new CliError("invalid_arguments", "--timeout-ms must be a positive integer up to 3600000.");
@@ -69,6 +75,10 @@ export async function runCharacterReferenceCommand(argv: string[]): Promise<Reco
   const capabilities = await withTransientRetry(() => client.getCapabilities());
   if (!setReference || !capabilities.supports_character_reference) {
     throw new CliError("character_reference_unsupported", "This Gateway does not support the canvas character reference node. Update Relay before running this command.");
+  }
+  if (clear) {
+    const cleared = await withTransientRetry(() => client.clearCharacterReference!(projectId, assetId));
+    return { ok: true, project_id: projectId, ...cleared };
   }
 
   let uploadedId = assetId;
@@ -94,21 +104,34 @@ export async function runCharacterReferenceCommand(argv: string[]): Promise<Reco
   }
 
   const result = uploadedId
-    ? await withTransientRetry(() => setReference(projectId, { asset_id: uploadedId! }))
-    : await setReference(projectId, {
-      prompt: prompt!,
-      ...(agentId ? { agent_id: agentId } : {}),
-    }, timeoutMs ?? 600_000).catch((error: unknown) => {
-      if (error instanceof GatewayError && [0, 504, 524].includes(error.status)) {
-        throw new CliError(
-          "character_reference_outcome_unknown",
-          "Connection lost while generating the reference. Inspect the existing canvas before requesting generation again.",
-        );
-      }
-      throw error;
-    });
+    ? await withTransientRetry(() => setReference(projectId, { asset_id: uploadedId!, ...(prompt ? { prompt } : {}) }))
+    : promptOnly
+      ? await withTransientRetry(() => setReference(projectId, { prompt: prompt!, prompt_only: true }))
+      : await setReference(projectId, {
+        prompt: prompt!,
+        ...(count !== undefined ? { count } : {}),
+        ...(agentId ? { agent_id: agentId } : {}),
+      }, timeoutMs ?? 600_000).catch((error: unknown) => {
+        if (error instanceof GatewayError && [0, 504, 524].includes(error.status)) {
+          throw new CliError(
+            "character_reference_outcome_unknown",
+            "Connection lost while generating the reference. Inspect the existing canvas before requesting generation again.",
+          );
+        }
+        throw error;
+      });
 
-  const asset = await withTransientRetry(() => client.getAsset(projectId, result.asset_id));
+  if (!result.asset_id) {
+    return {
+      ok: true,
+      project_id: projectId,
+      prompt: result.prompt ?? prompt,
+      state_revision: result.state_revision,
+    };
+  }
+
+  const resolvedAssetId = result.asset_id;
+  const asset = await withTransientRetry(() => client.getAsset(projectId, resolvedAssetId));
   const imageExtension = IMAGE_EXTENSION_BY_TYPE.get(asset.content_type);
   if (!imageExtension) {
     throw new CliError("invalid_image_type", "The attached asset must be PNG, JPEG, or WebP.");

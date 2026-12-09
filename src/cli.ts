@@ -8,6 +8,7 @@ import {
   printJsonOutput,
 } from "./commands/context.js";
 import { runCharacterReferenceCommand } from "./commands/characterReference.js";
+import { runProjectConfigCommand } from "./commands/projectConfig.js";
 import { runExportCommand } from "./commands/export.js";
 import { runGroupCommand } from "./commands/group.js";
 import { runInitCommand } from "./commands/init.js";
@@ -51,7 +52,8 @@ function getTopLevelHelp(): Record<string, unknown> {
       revise: "Update prompts for one scene in an existing project (--scene, --start-prompt, --end-prompt, --video-prompt)",
       status: "Show workspace manifest status, optionally --sync with Relay snapshot",
       resume: "Recover crashed intents, sync Relay snapshot, dispatch/poll remaining scene jobs, download & verify assets (--sync-only, --poll-interval-ms, --timeout-ms)",
-      "character-reference": "Generate or attach an image in the project canvas reference node (--prompt, --file, or --asset)",
+      "character-reference": "Generate, attach, update prompt, or clear images in the canvas reference node",
+      "project-config": "Update canvas config node settings (--aspect-ratio, --image-count, --video-duration)",
       "select-frame": "Approve one reviewed keyframe candidate (--job, --asset)",
       retry: "Retry a failed/cancelled scene node with a new idempotency key (--scene, --node, --poll-interval-ms, --timeout-ms, --no-wait)",
       group: "Manage project groups: create | link | info | update | send | messages",
@@ -105,6 +107,9 @@ export async function runCli(argv: string[]): Promise<number> {
         break;
       case "character-reference":
         data = await runCharacterReferenceCommand(commandArgs);
+        break;
+      case "project-config":
+        data = await runProjectConfigCommand(commandArgs);
         break;
       case "select-frame":
         data = await runSelectFrameCommand(commandArgs);

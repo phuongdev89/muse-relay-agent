@@ -260,9 +260,19 @@ desk plan --workspace <dir> [--scenes-file <json>] [--force]
 Add an image to the reference node on the canvas for an existing project. Use a file from disk, a same-project asset ID, or a prompt for the configured image agent. The command stores a verified copy under `refs/` for future scene plans. Relay must advertise `supports_character_reference`.
 
 ```bash
-desk character-reference --workspace <dir> --file ./character.png
-desk character-reference --workspace <dir> --asset <assetId>
+desk character-reference --workspace <dir> --file ./character.png [--prompt "Character description"]
+desk character-reference --workspace <dir> --asset <assetId> [--prompt "Character description"]
 desk character-reference --workspace <dir> --prompt "Character sheet with front and side views" [--agent-id <id>] [--timeout-ms <ms>]
+desk character-reference --workspace <dir> --prompt "Updated character prompt" --prompt-only
+desk character-reference --workspace <dir> --clear [--asset <assetId>]
+```
+
+### `project-config`
+
+Update the project canvas configuration node (`aspectRatio`, `genCountPerNode`, `videoDuration`).
+
+```bash
+desk project-config --workspace <dir> [--aspect-ratio <16:9|9:16|1:1>] [--image-count <n>] [--video-count <n>] [--video-duration <sec>]
 ```
 
 The project reference node holds up to two images. Successful output includes `projectId`, `assetId`, `relativePath`, and `stateRevision`. If the connection drops during generation, inspect the existing project before requesting another image.

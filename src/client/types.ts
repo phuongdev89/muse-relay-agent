@@ -103,6 +103,14 @@ export interface DeskGatewayClient {
     request: CharacterReferenceRequest,
     timeoutMs?: number,
   ): Promise<CharacterReferenceResponse>;
+  clearCharacterReference?(
+    projectId: string,
+    assetId?: string,
+  ): Promise<{ candidates: unknown[]; state_revision: number; updated_at: string }>;
+  updateConfig?(
+    projectId: string,
+    request: { aspect_ratio?: string; image_count?: number; video_count?: number; video_duration?: number },
+  ): Promise<{ aspect_ratio?: string; image_count?: number; video_count?: number; video_duration?: number; state_revision: number; updated_at: string }>;
 
   putStoryboard(
     projectId: string,
