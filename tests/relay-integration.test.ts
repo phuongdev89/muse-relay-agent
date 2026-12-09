@@ -941,13 +941,39 @@ test(
         studio_type: "start_end_frames",
         muse_recipients: reviewAgents.map((worker) => worker.recipient),
       }, "parallel-review-project");
-      await client.putStoryboard(reviewProject.id, {
+      const reviewStoryboard = {
         expected_revision: reviewProject.state_revision,
         scenes: [{
-          id: "scene-1", index: 0, name: "Review One", role: "hook", duration_seconds: 5,
+          id: "scene-1", index: 0, name: "Review One", role: "hook" as const, duration_seconds: 5,
           start_prompt: "Same keyframe for every worker", end_prompt: "End", video_prompt: "Video",
         }],
+      };
+      const initialReviewPlan = await client.putStoryboard(reviewProject.id, reviewStoryboard);
+      const readReviewEdges = async () => {
+        const response = await fetch(`${baseUrl}/api/desk/v1/projects/${reviewProject.id}`, {
+          headers: { Authorization: `Bearer ${deskToken}` },
+        });
+        assert.equal(response.status, 200);
+        const { project } = await response.json();
+        return [project.state.imageEdges, project.state.storyboard.imageEdges].map(
+          (edges: Array<{ from: string; to: string }>) => edges.map(({ from, to }) => [from, to]),
+        );
+      };
+      const expectedReviewEdges = [[["start_0", "end_0"]], [["start_0", "end_0"]]];
+      assert.deepEqual(await readReviewEdges(), expectedReviewEdges);
+      const legacyDb = new Database(dbPath);
+      try {
+        legacyDb.prepare(`UPDATE relay_tool_projects
+          SET state_json = json_set(state_json, '$.imageEdges', json('[]'), '$.storyboard.imageEdges', json('[]'))
+          WHERE id = ?`).run(reviewProject.id);
+      } finally {
+        legacyDb.close();
+      }
+      await client.putStoryboard(reviewProject.id, {
+        ...reviewStoryboard,
+        expected_revision: initialReviewPlan.storyboard_revision,
       });
+      assert.deepEqual(await readReviewEdges(), expectedReviewEdges);
       const reviewJob = await client.createJob(reviewProject.id, {
         scene_id: "scene-1", job_type: "image", node_type: "start",
         prompt: "Same keyframe for every worker", count: 4, review_candidates: true,

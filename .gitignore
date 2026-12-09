@@ -2,7 +2,11 @@ node_modules/
 dist/
 *.tsbuildinfo
 .env
+.env.*
+!.env.example
 *.log
-.idea
+.idea/
+.DS_Store
+Thumbs.db
 /productions/
-.scratch
+.scratch/

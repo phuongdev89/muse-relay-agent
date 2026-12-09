@@ -86,6 +86,12 @@ If `$DESK_BIN capabilities` fails due to connection refused on `http://localhost
 
 ---
 
+### Step 1A: Delegate Reference Image Production
+
+For productions with recurring characters or environments, reuse a suitable reference the owner provided or an already approved project reference. When a new character sheet is needed, Desk writes the visual brief and assigns image generation to a Relay production image agent through the Desk image-job workflow. Keep image generation with the production team, including when Desk has access to its own image tools.
+
+Use a separate reference workspace and a one-scene Start–End Frames storyboard. Put the character sheet instructions in that scene's `start_prompt`, including the required views, proportions, colors, wardrobe and props. Use `desk init` and `desk plan --scenes-file`, then run `desk resume --keyframes-only --review-candidates` to generate candidates for the Start image. Review the candidates, run `desk select-frame` for the approved image, and stop the reference workspace there. Pass the approved file to the actual production's `desk init --ref <file>`. If the Gateway lacks candidate review, dispatch just that Start job with `desk retry --workspace <reference-workspace> --scene <scene-id> --node start` and review the downloaded image before reuse. If no production image agent can take the job, report that blocker to the owner.
+
 ### Step 2: Initialize Workspace (`desk init`)
 
 Create the local workspace (`refs/`, `storyboard/`, `assets/`, `audio/`, `edit/`, `exports/`, `project.json`) and register the remote project (`orchestrator: "desk"`):
@@ -105,7 +111,7 @@ desk init \
 Set `MUSE_DESK_AGENT_NAME` and `MUSE_DESK_AGENT_MODEL` in the environment for `desk init` using the actual host and model of the agent running this production. For example, use `MUSE_DESK_AGENT_NAME=Antigravity MUSE_DESK_AGENT_MODEL="Gemini Hydrogen 4 Low"` only when this is the current agent and model. Omit each value that the runtime cannot confirm.
 
 Useful flags:
-- `--ref <file>`: repeat for multiple reference images; files are copied into `refs/` with workspace-relative paths saved in `project.json`. **Mandatory for multi-scene projects with recurring characters or environments (≥ 2 scenes):** provide at least 1 canonical reference image in `refs/` before `init` (or generate/select a sample keyframe first and pass `--ref`) so `reference_asset_ids` is never `[]`.
+- `--ref <file>`: repeat for multiple reference images; files are copied into `refs/` with workspace-relative paths saved in `project.json`. **Mandatory for multi-scene projects with recurring characters or environments (≥ 2 scenes):** pass the approved canonical reference with `--ref` so it is available for scene jobs. Follow Step 1A when a new reference is needed.
 - `--recipient <uuid>`: repeat to assign Relay production agent recipient UUIDs (`muse_recipients`) at project creation.
 - `--openai-agent-id <uuid>`: optional Relay OpenAI collaborator agent UUID (`openai_agent_id`).
 - `--group` or `--group "Room Name"`: optionally create and link a collaboration group during initialization.
