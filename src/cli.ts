@@ -7,10 +7,11 @@ import {
   formatErrorPayload,
   printJsonOutput,
 } from "./commands/context.js";
+import { runCharacterReferenceCommand } from "./commands/characterReference.js";
 import { runExportCommand } from "./commands/export.js";
 import { runGroupCommand } from "./commands/group.js";
 import { runInitCommand } from "./commands/init.js";
-import { runPlanCommand } from "./commands/plan.js";
+import { runPlanCommand, runReviseCommand } from "./commands/plan.js";
 import { runSelectFrameCommand } from "./commands/selectFrame.js";
 import { runResumeCommand } from "./commands/resume.js";
 import { runRetryCommand } from "./commands/retry.js";
@@ -45,10 +46,12 @@ function getTopLevelHelp(): Record<string, unknown> {
       "--help, -h",
     ],
     commands: {
-      init: "Initialize local workspace and create remote project (--title, --topic, --brief, --duration, --aspect-ratio, --style, --ref, --group, --no-remote, --overwrite)",
+      init: "Initialize a local workspace for a new project (--title) or attach to an existing Relay project (--project-id)",
       plan: "Inspect capabilities, upload refs, write storyboard/*, and sync PUT /storyboard (--scenes-file, --force)",
+      revise: "Update prompts for one scene in an existing project (--scene, --start-prompt, --end-prompt, --video-prompt)",
       status: "Show workspace manifest status, optionally --sync with Relay snapshot",
       resume: "Recover crashed intents, sync Relay snapshot, dispatch/poll remaining scene jobs, download & verify assets (--sync-only, --poll-interval-ms, --timeout-ms)",
+      "character-reference": "Generate or attach an image in the project canvas reference node (--prompt, --file, or --asset)",
       "select-frame": "Approve one reviewed keyframe candidate (--job, --asset)",
       retry: "Retry a failed/cancelled scene node with a new idempotency key (--scene, --node, --poll-interval-ms, --timeout-ms, --no-wait)",
       group: "Manage project groups: create | link | info | update | send | messages",
@@ -91,11 +94,17 @@ export async function runCli(argv: string[]): Promise<number> {
       case "plan":
         data = await runPlanCommand(commandArgs);
         break;
+      case "revise":
+        data = await runReviseCommand(commandArgs);
+        break;
       case "status":
         data = await runStatusCommand(commandArgs);
         break;
       case "resume":
         data = await runResumeCommand(commandArgs);
+        break;
+      case "character-reference":
+        data = await runCharacterReferenceCommand(commandArgs);
         break;
       case "select-frame":
         data = await runSelectFrameCommand(commandArgs);

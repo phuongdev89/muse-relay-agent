@@ -1,6 +1,8 @@
 import type {
   AssetKind,
   AssetListResponse,
+  CharacterReferenceRequest,
+  CharacterReferenceResponse,
   CreateGroupRequest,
   CreateJobRequest,
   CreateProjectRequest,
@@ -95,6 +97,12 @@ export interface DeskGatewayClient {
     projectId: string,
     request: UpdateProjectRequest,
   ): Promise<GatewayProject>;
+
+  setCharacterReference?(
+    projectId: string,
+    request: CharacterReferenceRequest,
+    timeoutMs?: number,
+  ): Promise<CharacterReferenceResponse>;
 
   putStoryboard(
     projectId: string,

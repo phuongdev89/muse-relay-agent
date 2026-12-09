@@ -3,6 +3,8 @@ import { createIdempotencyKey } from "../manifest.js";
 import type {
   AssetKind,
   AssetListResponse,
+  CharacterReferenceRequest,
+  CharacterReferenceResponse,
   CreateGroupRequest,
   CreateJobRequest,
   CreateProjectRequest,
@@ -58,6 +60,7 @@ const VALID_SCENE_ROLES = new Set<SceneRole>(["hook", "setup", "body", "reward"]
 
 interface RelayCapabilitiesResponse {
   supports_frame_candidate_review?: boolean;
+  supports_character_reference?: boolean;
   can_create_projects?: boolean;
   projects?: ProjectGrantSummary[];
   media?: Array<"image" | "video">;
@@ -241,6 +244,7 @@ export class HttpDeskGatewayClient implements DeskGatewayClient {
       api_version: "1.0.0",
       can_create_projects: Boolean(raw.can_create_projects),
       supports_frame_candidate_review: raw.supports_frame_candidate_review === true,
+      supports_character_reference: raw.supports_character_reference === true,
       project_grants: Array.isArray(raw.projects) ? raw.projects : [],
       orchestrators: ["desk", "cinema_manager"],
       available_agents: availableAgents,
@@ -330,6 +334,17 @@ export class HttpDeskGatewayClient implements DeskGatewayClient {
       { body: wireBody },
     );
     return mapRelayProject(res.project, this.originBase);
+  }
+
+  async setCharacterReference(
+    projectId: string,
+    request: CharacterReferenceRequest,
+    timeoutMs?: number,
+  ): Promise<CharacterReferenceResponse> {
+    return this.requestJson(
+      "POST", `/projects/${encodeURIComponent(projectId)}/character-reference`,
+      { body: request, timeoutMs },
+    );
   }
 
   async putStoryboard(
@@ -721,11 +736,12 @@ export class HttpDeskGatewayClient implements DeskGatewayClient {
   private async requestJson<T>(
     method: string,
     route: string,
-    options?: { body?: unknown; idempotencyKey?: string },
+    options?: { body?: unknown; idempotencyKey?: string; timeoutMs?: number },
   ): Promise<T> {
     const response = await this.executeFetch(method, route, {
       body: options?.body,
       idempotencyKey: options?.idempotencyKey,
+      timeoutMs: options?.timeoutMs,
       accept: "application/json",
     });
     return parseJsonResponse<T>(response, method, route);
@@ -740,6 +756,7 @@ export class HttpDeskGatewayClient implements DeskGatewayClient {
       headers?: Record<string, string>;
       idempotencyKey?: string;
       accept: string;
+      timeoutMs?: number;
     },
   ): Promise<Response> {
     const url = `${this.apiBase}${route}`;
@@ -774,7 +791,7 @@ export class HttpDeskGatewayClient implements DeskGatewayClient {
         method,
         headers,
         body: requestBody,
-        signal: AbortSignal.timeout(this.timeoutMs),
+        signal: AbortSignal.timeout(options.timeoutMs ?? this.timeoutMs),
       });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -918,7 +935,7 @@ function mapRelayProject(project: RelayProject, originBase: string): GatewayProj
         : {}),
     status: project.status === "done" ? "done" : "active",
     state_revision: project.state_revision,
-    storyboard_revision: project.state_revision,
+    storyboard_revision: scenes.length > 0 ? project.state_revision : 0,
     web_url: `${originBase}/studio/projects/${encodeURIComponent(project.id)}`,
     group_id: null,
     ...(project.openai_agent_id
@@ -982,7 +999,7 @@ function mapStoryboardSceneToRelay(scene: StoryboardScene): RelayScene {
     videoPrompt: scene.video_prompt,
     scaleAnchorDesc: scene.scale_anchor_desc ?? "",
     stateChange: scene.state_change ?? "",
-    ...(Array.isArray(scene.reference_asset_ids) && scene.reference_asset_ids.length > 0
+    ...(Array.isArray(scene.reference_asset_ids)
       ? { referenceAssetIds: scene.reference_asset_ids }
       : {}),
   };

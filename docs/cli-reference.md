@@ -172,6 +172,14 @@ desk init --workspace <dir> --title <title> \
 | `--no-remote` | `false` | Initialize locally only; `resume` will replay the `create_project` intent later. |
 | `--overwrite` | `false` | Allow overwriting an existing `project.json`. |
 
+To work on an existing Relay project from a new workspace, attach to its ID.
+
+```bash
+desk init --workspace <dir> --project-id <id>
+```
+
+Attach reads the existing project, its storyboard and jobs, and downloads verified copies of project reference images. The Desk credential must already have access to the project. The response includes `attached: true` and `remoteCreated: false`. Running it again in the same workspace refreshes the local copy. A workspace linked to a different project is an error. Use the project creation flags in a separate invocation.
+
 **Output:**
 
 ```json
@@ -246,6 +254,26 @@ desk plan --workspace <dir> [--scenes-file <json>] [--force]
 ```
 
 ---
+
+### `character-reference`
+
+Add an image to the reference node on the canvas for an existing project. Use a file from disk, a same-project asset ID, or a prompt for the configured image agent. The command stores a verified copy under `refs/` for future scene plans. Relay must advertise `supports_character_reference`.
+
+```bash
+desk character-reference --workspace <dir> --file ./character.png
+desk character-reference --workspace <dir> --asset <assetId>
+desk character-reference --workspace <dir> --prompt "Character sheet with front and side views" [--agent-id <id>] [--timeout-ms <ms>]
+```
+
+The project reference node holds up to two images. Successful output includes `projectId`, `assetId`, `relativePath`, and `stateRevision`. If the connection drops during generation, inspect the existing project before requesting another image.
+
+### `revise`
+
+Update one scene's prompts in an existing project. Pass only the flags for the prompts being changed. Desk saves the storyboard using the current Relay revision and preserves the other scenes. Existing generated media is preserved, and this command does not dispatch generation.
+
+```bash
+desk revise --workspace <dir> --scene <sceneId> [--start-prompt <text>] [--end-prompt <text>] [--video-prompt <text>]
+```
 
 ### `status`
 

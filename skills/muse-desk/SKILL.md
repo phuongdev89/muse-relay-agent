@@ -22,7 +22,8 @@ Use this skill whenever the user asks to plan, produce, resume, troubleshoot, or
 2. **Check capabilities before locking durations.** Never assume `8s` clips or start/end keyframes are supported. Always run `desk capabilities` (and let `desk plan` validate against `/capabilities`) before finalizing scene durations.
 3. **Never store or paste credentials in chat or workspace files.** Bearer tokens belong only in `MUSE_DESK_TOKEN` (shell or `.env`), the single `0600` `~/.config/muse-desk/config.yaml` (`token:`), or a keychain reference (`keychain-ref`). Never write tokens into `project.json`, `storyboard/*`, or agent messages.
 4. **Keep Relay as the job & asset authority; keep `project.json` as the local manifest.** Do not hand-edit `project.json` to mark jobs succeeded or assets downloaded—let `desk resume`, `desk retry`, and `desk status --sync` reconcile state atomically.
-5. **Neutral "agent" terminology & group discipline.**
+5. **Reuse the existing Relay project for revisions.** Find its local workspace and confirm the existing `projectId` and canvas URL. Sync with `desk status --sync` before editing. If there is no local workspace, use `desk init --workspace <dir> --project-id <uuid>` to open that exact project. Never create another Relay project or overwrite its workspace for an edit unless the owner explicitly asks for a separate production.
+6. **Neutral "agent" terminology & group discipline.**
    - Always refer to participating workers neutrally as **agents** (e.g., `"Visual Agent"`, `"Motion Agent"`). Non-neutral participant or topology terms in prose, group names, system prompts, or messages are rejected by the CLI with `forbidden_terminology`.
    - Use `--mention <agentName>` to wake **at most one** target agent per message.
    - Omit `--mention` when posting a history-only status note (`wokenAgents: []`).
@@ -79,18 +80,13 @@ Parse the JSON response from `capabilities`:
 - `capabilities.video.supported_durations_seconds`: allowed clip durations (for example `[4, 5, 6, 8]`). For a 40s target when `8` is supported, split into `5 × 8s`. If target duration is not evenly divisible, plan the smallest reachable total above target and trim during `export`.
 - `capabilities.video.max_reference_assets` and `capabilities.image.max_reference_assets`: cap how many reference files you attach per scene/node.
 - `capabilities.video.supports_start_end_frames`: when `true`, each scene runs `start` → `end` → `video`; when `false`, scenes dispatch `video` directly.
+- `capabilities.supports_character_reference`: the Gateway supports adding images to the canvas reference node.
 - `capabilities.groups_enabled`: whether group collaboration rooms are available.
 - `capabilities.available_agents`: list of `{ id, name, capabilities, live }` agents available for group rooms.
 
 If `$DESK_BIN capabilities` fails due to connection refused on `http://localhost:8787` (`needsRelayUrl: true`), ask the user for the real Muse Relay Gateway URL (update via `$DESK_BIN config set --relay-url <url>`) or confirm whether to run in local `mock` mode (`$DESK_BIN config set --gateway mock`).
 
 ---
-
-### Step 1A: Delegate Reference Image Production
-
-For productions with recurring characters or environments, reuse a suitable reference the owner provided or an already approved project reference. When a new character sheet is needed, Desk writes the visual brief and assigns image generation to a Relay production image agent through the Desk image-job workflow. Keep image generation with the production team, including when Desk has access to its own image tools.
-
-Use a separate reference workspace and a one-scene Start–End Frames storyboard. Put the character sheet instructions in that scene's `start_prompt`, including the required views, proportions, colors, wardrobe and props. Use `desk init` and `desk plan --scenes-file`, then run `desk resume --keyframes-only --review-candidates` to generate candidates for the Start image. Review the candidates, run `desk select-frame` for the approved image, and stop the reference workspace there. Pass the approved file to the actual production's `desk init --ref <file>`. If the Gateway lacks candidate review, dispatch just that Start job with `desk retry --workspace <reference-workspace> --scene <scene-id> --node start` and review the downloaded image before reuse. If no production image agent can take the job, report that blocker to the owner.
 
 ### Step 2: Initialize Workspace (`desk init`)
 
@@ -111,7 +107,7 @@ desk init \
 Set `MUSE_DESK_AGENT_NAME` and `MUSE_DESK_AGENT_MODEL` in the environment for `desk init` using the actual host and model of the agent running this production. For example, use `MUSE_DESK_AGENT_NAME=Antigravity MUSE_DESK_AGENT_MODEL="Gemini Hydrogen 4 Low"` only when this is the current agent and model. Omit each value that the runtime cannot confirm.
 
 Useful flags:
-- `--ref <file>`: repeat for multiple reference images; files are copied into `refs/` with workspace-relative paths saved in `project.json`. **Mandatory for multi-scene projects with recurring characters or environments (≥ 2 scenes):** pass the approved canonical reference with `--ref` so it is available for scene jobs. Follow Step 1A when a new reference is needed.
+- `--ref <file>`: repeat for multiple reference images; files are copied into `refs/` with workspace-relative paths saved in `project.json`. **Mandatory for multi-scene projects with recurring characters or environments (≥ 2 scenes):** provide a reference before producing the scene images. Reuse approved material or follow Step 2A to request a new reference from an image agent.
 - `--recipient <uuid>`: repeat to assign Relay production agent recipient UUIDs (`muse_recipients`) at project creation.
 - `--openai-agent-id <uuid>`: optional Relay OpenAI collaborator agent UUID (`openai_agent_id`).
 - `--group` or `--group "Room Name"`: optionally create and link a collaboration group during initialization.
@@ -122,11 +118,28 @@ Confirm `"ok": true`, `"projectId"`, and `"webUrl"` from stdout.
 
 ---
 
+### Step 2A: Add Reference Images to the Project Canvas
+
+Use the existing production workspace. If the owner provided an image, attach it directly to that project's reference node:
+
+```bash
+desk character-reference --workspace ./my-project --file ./fox-ref.png
+```
+
+When a new reference is needed, Desk writes the visual brief and delegates generation to the configured image agent:
+
+```bash
+desk character-reference --workspace ./my-project \
+  --prompt "Single fox character sheet with front, side, and back views, russet fur, white muzzle, and a green scarf."
+```
+
+Use `--asset <assetId>` for an approved image already uploaded to the same project. Review the returned image in its canvas node before using it in production. Desk can hold two canvas references. A generation request can finish after a network timeout, so inspect the canvas before sending another request. When the Gateway lacks canvas reference support, tell the owner that the Gateway needs an update.
+
 ### Step 3: Plan & Sync Storyboard (`desk plan`)
 
 Lock screen direction (`screen_direction`: `left-to-right` | `right-to-left` | `vertical-up`) and relative character positions (`chaser` always behind along the motion axis, `runner` always ahead) consistently across `storyboard/storyboard.json`, `storyboard/characters.md`, `start_prompt`, `end_prompt`, and `video_prompt` to prevent 180°-rule axis breaks.
 
-Run `desk plan` to inspect capabilities, upload `refs/*` (deduplicated by SHA-256), generate `storyboard/script.md`, `storyboard/characters.md`, and `storyboard/storyboard.json`, and sync `PUT /projects/{id}/storyboard`:
+Run `desk plan` to inspect capabilities, upload `refs/*` (deduplicated by SHA-256), attach references to available canvas slots when the Gateway supports it, generate `storyboard/script.md`, `storyboard/characters.md`, and `storyboard/storyboard.json`, and sync `PUT /projects/{id}/storyboard`:
 
 ```bash
 desk plan --workspace ./my-project
@@ -138,7 +151,7 @@ To supply custom scenes, continuity anchors, and prompts authored from the user'
 desk plan --workspace ./my-project --scenes-file ./scenes.json
 ```
 
-If updating an already-synced storyboard, pass `--force` (uses optimistic revision locking via `expected_revision`).
+For a revision, preserve the same project and workspace. Sync with `desk status --workspace ./my-project --sync`. To update prompts for a single scene, run `desk revise --workspace ./my-project --scene scene-2 --start-prompt "<updated prompt>"`. Pass only the prompt flags the requested change needs. This advances the storyboard revision without starting generation. For other edits, modify only the requested scenes in a copy of the existing storyboard and retain their IDs, order, durations, and reference lists unless the owner asks for those to change. Run `desk plan --workspace ./my-project --scenes-file ./scenes.json --force`. If the reference list or order changed, review the affected video prompt and pass `--confirm-prompt`. On a revision conflict, sync and reapply the requested edit to the current storyboard.
 
 Before moving to execution, inspect the generated files in `storyboard/`:
 - `storyboard/storyboard.json`: verify `scenes[].id`, `duration_seconds`, `role` (`hook`, `setup`, `body`, `reward`), and `reference_asset_ids` match `capabilities`.
@@ -196,7 +209,7 @@ Approve exactly one suitable candidate for the node using its `jobId` and `asset
 desk select-frame --workspace ./my-project --job <jobId> --asset <assetId>
 ```
 
-Repeat Phase 5A until all Start and End keyframes are approved. Desk uses the approved Start as a reference for End. If every candidate fails QA, update the prompt with `desk plan --force` as needed, then regenerate that node with `desk retry --workspace ./my-project --scene <id> --node <start|end> --review-candidates` and review the new candidates. If fewer than four agents participated, report the actual worker count to the owner.
+Repeat Phase 5A until all Start and End keyframes are approved. Desk uses the approved Start as a reference for End. If every candidate fails QA, update the rejected node’s prompt in the existing storyboard and save it with `desk plan --scenes-file <updated-storyboard> --force`, then regenerate that node with `desk retry --workspace ./my-project --scene <id> --node <start|end> --review-candidates` and review the new candidates. If fewer than four agents participated, report the actual worker count to the owner.
 
 For Ingredients projects, follow the existing reference-image workflow without `--review-candidates`.
 

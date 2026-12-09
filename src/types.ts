@@ -191,6 +191,7 @@ export interface ProjectGrantSummary {
 
 export interface GatewayCapabilities {
   supports_frame_candidate_review?: boolean;
+  supports_character_reference?: boolean;
   api_version: string;
   can_create_projects?: boolean;
   project_grants?: ProjectGrantSummary[];
@@ -369,6 +370,15 @@ export interface GatewayAsset {
   content_url: string;
   metadata?: Record<string, unknown>;
   created_at: string;
+}
+
+export type CharacterReferenceRequest =
+  | { asset_id: string }
+  | { prompt: string; agent_id?: string };
+
+export interface CharacterReferenceResponse {
+  asset_id: string;
+  state_revision: number;
 }
 
 export interface UploadAssetRequest {

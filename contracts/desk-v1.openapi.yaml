@@ -143,6 +143,66 @@ paths:
         default:
           $ref: "#/components/responses/ErrorDefault"
 
+  /projects/{id}/character-reference:
+    parameters:
+      - $ref: "#/components/parameters/ProjectId"
+    post:
+      operationId: setCharacterReference
+      summary: Attach an image to the canvas reference node
+      description: Generate an image through the configured image agent or attach an existing project image. Reattaching the same image under its asset ID is safe to retry. A generation request may continue after the client disconnects.
+      tags: [Projects]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              oneOf:
+                - type: object
+                  additionalProperties: false
+                  required: [asset_id]
+                  properties:
+                    asset_id:
+                      type: string
+                      format: uuid
+                - type: object
+                  additionalProperties: false
+                  required: [prompt]
+                  properties:
+                    prompt:
+                      type: string
+                      minLength: 1
+                      maxLength: 4000
+                    agent_id:
+                      type: string
+                      format: uuid
+      responses:
+        "200":
+          description: Image attached to the canvas reference node
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [asset_id, state_revision]
+                properties:
+                  asset_id:
+                    type: string
+                    format: uuid
+                  state_revision:
+                    type: integer
+                    minimum: 0
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        default:
+          $ref: "#/components/responses/ErrorDefault"
+
   /projects/{id}/storyboard:
     parameters:
       - $ref: "#/components/parameters/ProjectId"
@@ -869,6 +929,9 @@ components:
         api_version:
           type: string
           example: "1.0.0"
+        supports_character_reference:
+          type: boolean
+          description: The Gateway supports generating and attaching canvas reference images.
         supports_frame_candidate_review:
           type: boolean
         orchestrators:

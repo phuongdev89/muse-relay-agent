@@ -94,7 +94,7 @@ export async function ensureWorkspaceDirs(workspaceDir: string): Promise<void> {
 export async function initWorkspace(
   workspaceDir: string,
   brief: ProjectBrief,
-  options?: { orchestrator?: OrchestratorMode; overwrite?: boolean },
+  options?: { orchestrator?: OrchestratorMode; overwrite?: boolean; project?: GatewayProject },
 ): Promise<ProjectManifest> {
   await ensureWorkspaceDirs(workspaceDir);
   const manifestPath = getManifestPath(workspaceDir);
@@ -138,8 +138,9 @@ export async function initWorkspace(
     updatedAt: now,
   };
 
-  await writeManifest(workspaceDir, manifest);
-  return manifest;
+  const initialized = options?.project ? mergeProjectSnapshot(manifest, options.project) : manifest;
+  await writeManifest(workspaceDir, initialized);
+  return initialized;
 }
 
 /** Validates relative path invariants across a `ProjectManifest`. */
@@ -344,10 +345,12 @@ export async function reconcileProjectSnapshot(
   workspaceDir: string,
   project: GatewayProject,
 ): Promise<ProjectManifest> {
-  const manifest = await readManifest(workspaceDir);
-  if (project.studio_type) {
-    manifest.brief.studioType = project.studio_type;
-  }
+  const updated = mergeProjectSnapshot(await readManifest(workspaceDir), project);
+  await writeManifest(workspaceDir, updated);
+  return updated;
+}
+
+function mergeProjectSnapshot(manifest: ProjectManifest, project: GatewayProject): ProjectManifest {
   const existingById = new Map(manifest.scenes.map((s) => [s.id, s]));
 
   const mergedScenes: ManifestScene[] =
@@ -375,8 +378,9 @@ export async function reconcileProjectSnapshot(
         })
       : manifest.scenes;
 
-  const updated: ProjectManifest = {
+  return {
     ...manifest,
+    brief: project.studio_type ? { ...manifest.brief, studioType: project.studio_type } : manifest.brief,
     projectId: project.id,
     webUrl: project.web_url,
     orchestrator: project.orchestrator,
@@ -385,9 +389,6 @@ export async function reconcileProjectSnapshot(
     groupId: project.group_id ?? manifest.groupId,
     scenes: mergedScenes,
   };
-
-  await writeManifest(workspaceDir, updated);
-  return updated;
 }
 
 /** Reconciles a `PutStoryboardResponse` into `project.json`. */

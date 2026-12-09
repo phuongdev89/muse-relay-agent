@@ -2,6 +2,7 @@ import { copyFile, mkdir, stat } from "node:fs/promises";
 import path from "node:path";
 import {
   createIdempotencyKey,
+  getManifestPath,
   initWorkspace,
   readManifest,
   reconcileProjectSnapshot,
@@ -14,8 +15,11 @@ import type { GroupMember, ProjectBrief } from "../types.js";
 import {
   buildCreateProjectPayload,
   intentStatusForError,
+  listAllAssets,
   withTransientRetry,
 } from "../workflow/payloads.js";
+import { downloadVerifyAndRegisterAsset } from "../workflow/mediaVerify.js";
+import { syncProjectSnapshot } from "../workflow/recovery.js";
 import {
   asNumber,
   asString,
@@ -59,6 +63,7 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 
 export async function runInitCommand(argv: string[]): Promise<Record<string, unknown>> {
   const parsed = parseCommandArgs(normalizeInitArgs(argv), {
+    "project-id": { type: "string" },
     title: { type: "string" },
     topic: { type: "string" },
     brief: { type: "string" },
@@ -79,8 +84,24 @@ export async function runInitCommand(argv: string[]): Promise<Record<string, unk
   if (runtime.flags.help) {
     return {
       usage:
-        "desk init --workspace <dir> --title <title> [--topic <topic>] [--brief <summary>] [--duration 40] [--aspect-ratio 16:9] [--style <style>] [--ref <file>...] [--recipient <uuid>...] [--openai-agent-id <uuid>] [--group [name]] [--no-remote] [--overwrite]",
+        "desk init --workspace <dir> --title <title> [--topic <topic>] [--brief <summary>] [--duration 40] [--aspect-ratio 16:9] [--style <style>] [--ref <file>...] [--recipient <uuid>...] [--openai-agent-id <uuid>] [--group [name]] [--no-remote] [--overwrite]\n" +
+        "desk init --workspace <dir> --project-id <id>",
     };
+  }
+
+  if (parsed.values["project-id"] !== undefined) {
+    const projectId = asString(parsed.values["project-id"]);
+    if (!projectId || !/^[a-z0-9_-]{1,128}$/i.test(projectId)) {
+      throw new CliError("invalid_arguments", "Invalid --project-id.");
+    }
+    for (const flag of ["title", "topic", "brief", "duration", "aspect-ratio", "studio-type",
+      "style", "ref", "recipient", "openai-agent-id", "group", "group-name", "no-remote", "overwrite"]) {
+      if (parsed.values[flag] !== undefined) {
+        throw new CliError("invalid_arguments", `--project-id cannot be combined with --${flag}.`);
+      }
+    }
+
+    return attachExistingProject(runtime, projectId);
   }
 
   const studioTypeRaw = asString(parsed.values["studio-type"]) ?? "start_end_frames";
@@ -341,5 +362,71 @@ export async function runInitCommand(argv: string[]): Promise<Record<string, unk
     group: createdGroup,
     referenceFiles: manifest.brief.referenceFiles,
     remoteCreated: !noRemote,
+  };
+}
+
+async function attachExistingProject(
+  runtime: Awaited<ReturnType<typeof buildCommandRuntime>>,
+  projectId: string,
+): Promise<Record<string, unknown>> {
+  const workspaceDir = runtime.flags.workspaceDir;
+  const existing = await stat(getManifestPath(workspaceDir)).catch((err: NodeJS.ErrnoException) => {
+    if (err.code !== "ENOENT") throw err;
+    return null;
+  });
+  if (existing && (await readManifest(workspaceDir)).projectId !== projectId) {
+    throw new CliError(
+      "workspace_exists",
+      `Workspace already has a different project at ${getManifestPath(workspaceDir)}.`,
+    );
+  }
+
+  const client = await runtime.getClient();
+  const project = await withTransientRetry(() => client.getProject(projectId));
+  if (project.id !== projectId) {
+    throw new CliError("project_id_mismatch", "Gateway returned a different project ID.");
+  }
+  if (!existing) {
+    await initWorkspace(workspaceDir, {
+      title: project.name,
+      topic: project.topic || project.name,
+      summary: project.description || project.topic || project.name,
+      targetDurationSeconds: project.scenes.reduce((sum, scene) => sum + scene.duration_seconds, 0) || 40,
+      aspectRatio: project.aspect_ratio,
+      ...(project.openai_agent_id ? { openaiAgentId: project.openai_agent_id } : {}),
+      ...(project.muse_recipients ? { museRecipients: project.muse_recipients } : {}),
+      referenceFiles: [],
+      createdAt: project.created_at,
+    }, { project });
+  }
+
+  // Adoption only reads the remote project. Existing production can resume separately.
+  const referenceAssets = await listAllAssets(client, projectId, { kind: "reference" });
+  await syncProjectSnapshot({ workspaceDir, client, downloadSucceededAssets: false });
+  const newRefs: string[] = [];
+  for (const asset of referenceAssets) {
+    if (!asset.content_type.startsWith("image/")) continue;
+    const { relativePath } = await downloadVerifyAndRegisterAsset({
+      workspaceDir, client, projectId, assetId: asset.id, sceneId: null, jobId: null,
+      remoteAsset: asset,
+    });
+    newRefs.push(relativePath);
+  }
+
+  const manifest = await readManifest(workspaceDir);
+  manifest.brief.referenceFiles = [...new Set([...manifest.brief.referenceFiles, ...newRefs])];
+  await writeManifest(workspaceDir, manifest);
+
+  return {
+    workspaceDir,
+    projectId: manifest.projectId,
+    webUrl: manifest.webUrl,
+    orchestrator: manifest.orchestrator,
+    stateRevision: manifest.stateRevision,
+    storyboardRevision: manifest.storyboardRevision,
+    groupId: manifest.groupId,
+    referenceFiles: manifest.brief.referenceFiles,
+    remoteCreated: false,
+    attached: true,
   };
 }

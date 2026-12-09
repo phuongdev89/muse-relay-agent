@@ -29,6 +29,8 @@ import {
   updateIntentStatus,
   verifyMediaFile,
 } from "../src/index.js";
+import { runCharacterReferenceCommand } from "../src/commands/characterReference.js";
+import { runReviseCommand } from "../src/commands/plan.js";
 import type { GroupMessageCursor } from "../src/types.js";
 
 const RELAY_ROOT = path.resolve(import.meta.dirname, "../../muse-relay");
@@ -303,6 +305,7 @@ test(
       const caps = await client.getCapabilities();
       assert.equal(caps.can_create_projects, true);
       assert.equal(caps.supports_frame_candidate_review, true);
+      assert.equal(caps.supports_character_reference, true);
       assert.equal(caps.image.enabled, true);
       assert.equal(caps.video.enabled, true);
       assert.equal(caps.groups_enabled, true);
@@ -365,7 +368,7 @@ test(
       assert.equal(planRes.uploadedReferenceAssetIds.length, 1);
       assert.equal(planRes.storyboard.storyboard_revision, 1);
       assert.equal(planRes.manifest.storyboardRevision, 1);
-      assert.equal(planRes.manifest.stateRevision, 1);
+      assert.equal(planRes.manifest.stateRevision, 2);
       assert.equal(planRes.manifest.scenes.length, 1);
       assert.equal(planRes.manifest.scenes[0]?.durationSeconds, 8);
 
@@ -400,7 +403,7 @@ test(
       );
 
       const remoteAfterConflict = await client.getProject(createdProject.id);
-      assert.equal(remoteAfterConflict.state_revision, 1);
+      assert.equal(remoteAfterConflict.state_revision, planRes.manifest.stateRevision);
       assert.equal(remoteAfterConflict.scenes[0]?.id, "scene-1");
 
       // -----------------------------------------------------------------------
@@ -1011,6 +1014,65 @@ test(
         client.selectFrame(reviewProject.id, reviewJob.id, completeReview.asset_ids[0]!),
         /frame_already_selected/,
       );
+
+      // A new reference is attached to the same project and remains available to Desk.
+      const referenceWs = path.join(tempDir, "reference-workspace");
+      const envFile = path.join(tempDir, ".desk-test-env");
+      await writeFile(envFile, `MUSE_DESK_TOKEN=${deskToken}\n`, { mode: 0o600 });
+      const referenceProject = await client.createProject({
+        name: "Reference and revision test",
+        studio_type: "start_end_frames",
+        muse_recipients: [recipient],
+      }, "desk-reference-test");
+      await initWorkspace(referenceWs, {
+        title: "Reference Test", summary: "Two scenes", topic: "A paper lantern",
+        targetDurationSeconds: 16, aspectRatio: "16:9", referenceFiles: [], createdAt: new Date().toISOString(),
+      });
+      await reconcileProjectSnapshot(referenceWs, referenceProject);
+      const deskArgs = ["--workspace", referenceWs, "--relay-url", baseUrl, "--env-file", envFile, "--gateway", "http"];
+      const attachedReference = await runCharacterReferenceCommand([...deskArgs, "--file", path.join(ws, "refs/hero.png")]);
+      assert.equal(attachedReference.projectId, referenceProject.id);
+      assert.equal((await readManifest(referenceWs)).storyboardRevision, 0);
+
+      const referencePrompt = "Character reference sheet with front and side views of a paper lantern";
+      await Promise.all([
+        runCharacterReferenceCommand([...deskArgs, "--prompt", referencePrompt, "--timeout-ms", "15000"]).then(async (generated) => {
+          assert.notEqual(generated.assetId, attachedReference.assetId);
+          assert.equal(generated.projectId, referenceProject.id);
+          assert.equal(existsSync(path.resolve(referenceWs, String(generated.relativePath))), true);
+          const getResponse = await fetch(`${baseUrl}/api/desk/v1/projects/${referenceProject.id}`, {
+            headers: { Authorization: `Bearer ${deskToken}` },
+          });
+          assert.equal(getResponse.status, 200);
+          const { project } = await getResponse.json();
+          assert.equal(project.state.characterImages.length, 2);
+          assert.equal(project.state.characterPrompt, referencePrompt);
+        }),
+        (async () => {
+          const claim = await claimAgentMessage(baseUrl, agentToken, 10);
+          assert.ok(claim, "image worker should receive the reference prompt");
+          assert.equal(claim.action, "image");
+          assert.ok(claim.params.prompt?.includes(referencePrompt));
+          const bytes = await synthesizeMockPng({ width: 320, height: 180, color: "#6a3dcc", useFfmpeg: true });
+          const uploaded = await uploadAgentResultFile(baseUrl, agentToken, claim, "character.png", "image/png", bytes);
+          await submitAgentResult(baseUrl, agentToken, {
+            message_id: claim.id, claim_id: claim.claim_id, status: "done", output: { file_paths: [uploaded.gw_path] },
+          });
+        })(),
+      ]);
+      const referenceRevision = (await client.getProject(referenceProject.id)).state_revision;
+      const repeated = await runCharacterReferenceCommand([...deskArgs, "--asset", String(attachedReference.assetId)]);
+      assert.equal(repeated.assetId, attachedReference.assetId);
+      assert.equal(repeated.stateRevision, referenceRevision);
+      const referencePlan = await planProject({ workspaceDir: referenceWs, client });
+      assert.equal(referencePlan.manifest.scenes.length, 2);
+      const originalReferenceScenes = (await client.getProject(referenceProject.id)).scenes;
+      const revised = await runReviseCommand([...deskArgs, "--scene", "scene-2", "--end-prompt", "Lantern resting on moss"]);
+      assert.equal(revised.projectId, referenceProject.id);
+      assert.deepEqual((await client.getProject(referenceProject.id)).scenes, [
+        originalReferenceScenes[0],
+        { ...originalReferenceScenes[1], end_prompt: "Lantern resting on moss" },
+      ]);
 
       // Also verify raw-byte uploadAsset directly with explicit Idempotency-Key & X-Asset-Kind: export
       const directKey = createIdempotencyKey("direct-export-check");

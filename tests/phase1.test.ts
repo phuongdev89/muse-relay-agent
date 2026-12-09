@@ -29,6 +29,9 @@ import {
   saveFileToken,
 } from "../src/index.js";
 
+import { runInitCommand } from "../src/commands/init.js";
+import { synthesizeMockPng } from "../src/client/mockMedia.js";
+
 const execFileAsync = promisify(execFile);
 
 async function makeTempDir(prefix: string): Promise<string> {
@@ -191,6 +194,70 @@ test("atomic workspace manifest, path guards, intents, and asset verification", 
     });
     assert.equal(afterAsset.assets.asset_01?.verified, true);
     assert.equal(afterAsset.assets.asset_01?.relativePath, relAsset);
+  } finally {
+    await rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test("init --project-id recovers an existing project without changing the Gateway", async () => {
+  const tmp = await makeTempDir("desk-adopt-");
+  try {
+    const workspace = path.join(tmp, "adopted");
+    const mockStatePath = path.join(tmp, "gateway.json");
+    const client = new MockDeskGatewayClient({ statePath: mockStatePath });
+    const project = await client.createProject({
+      name: "Existing production",
+      topic: "One short scene",
+      aspect_ratio: "16:9",
+      studio_type: "ingredients",
+    });
+    const png = await synthesizeMockPng({ useFfmpeg: false });
+    const asset = await client.uploadAsset(project.id, {
+      kind: "reference",
+      filename: "hero.png",
+      content_type: "image/png",
+      content_base64: png.toString("base64"),
+    });
+    const storyboard = await client.putStoryboard(project.id, {
+      expected_revision: project.state_revision,
+      topic: project.topic,
+      total_duration_seconds: 8,
+      scenes: [{
+        id: "scene-1",
+        name: "Original",
+        role: "hook",
+        index: 0,
+        duration_seconds: 8,
+        start_prompt: "Original start",
+        end_prompt: "Original end",
+        video_prompt: "Original video",
+        reference_asset_ids: [asset.id],
+      }],
+    });
+
+    const before = await readFile(mockStatePath, "utf8");
+    const args = ["--gateway", "mock", "--mock-state", mockStatePath, "--workspace", workspace, "--project-id", project.id];
+    const result = await runInitCommand(args);
+    assert.equal(result.remoteCreated, false);
+    assert.equal(result.attached, true);
+    const manifest = await readManifest(workspace);
+    assert.equal(manifest.projectId, project.id);
+    assert.equal(manifest.stateRevision, storyboard.state_revision);
+    assert.equal(manifest.brief.targetDurationSeconds, 8);
+    assert.equal(manifest.scenes[0]?.startPrompt, "Original start");
+    assert.deepEqual(manifest.scenes[0]?.referenceAssetIds, [asset.id]);
+    assert.equal(manifest.assets[asset.id]?.verified, true);
+    assert.deepEqual(await readFile(path.join(workspace, manifest.brief.referenceFiles[0]!)), png);
+    assert.deepEqual(manifest.pendingIntents, []);
+
+    const repeated = await runInitCommand(args);
+    assert.deepEqual(repeated.referenceFiles, result.referenceFiles);
+    await assert.rejects(
+      () => runInitCommand([...args.slice(0, -1), "proj_different"]),
+      /different project/,
+    );
+    await assert.rejects(() => runInitCommand([...args, "--overwrite"]), /cannot be combined/);
+    assert.equal(await readFile(mockStatePath, "utf8"), before);
   } finally {
     await rm(tmp, { recursive: true, force: true });
   }

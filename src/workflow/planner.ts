@@ -13,6 +13,7 @@ import {
   resolveWorkspacePath,
   toWorkspaceRelativePath,
   updateIntentStatus,
+  writeManifest,
 } from "../manifest.js";
 import type {
   GatewayCapabilities,
@@ -189,7 +190,7 @@ export async function planProject(
       "Workspace has no remote projectId yet. Run `init` (without --no-remote) or `resume` first.",
     );
   }
-  if (manifest.storyboardRevision > 0 && !options.force) {
+  if (manifest.scenes.length > 0 && manifest.storyboardRevision > 0 && !options.force) {
     throw new Error(
       `Storyboard is already synced at revision ${manifest.storyboardRevision}. Pass --force to plan a new revision.`,
     );
@@ -326,14 +327,79 @@ export async function planProject(
     throw surfaceErr;
   }
 
-  const updatedManifest = await reconcileStoryboard(workspaceDir, response);
+  let updatedManifest = await reconcileStoryboard(workspaceDir, response);
+  const setReference = client.setCharacterReference?.bind(client);
+  if (manifest.scenes.length === 0 && capabilities.supports_character_reference && setReference) {
+    for (const assetId of uploadedReferenceAssetIds.slice(0, 2)) {
+      try {
+        const attached = await withTransientRetry(() =>
+          setReference(response.project_id, { asset_id: assetId }),
+        );
+        if (attached.state_revision === updatedManifest.stateRevision + 1) {
+          updatedManifest = { ...updatedManifest, stateRevision: attached.state_revision };
+          await writeManifest(workspaceDir, updatedManifest);
+        }
+      } catch (error) {
+        // Keep the images already selected on the canvas when its slots are full.
+        if (!(error instanceof GatewayError && error.code === "character_reference_limit")) throw error;
+        break;
+      }
+    }
+  }
   return {
     manifest: updatedManifest,
     capabilities,
-    storyboard: response,
+    storyboard: { ...response, state_revision: updatedManifest.stateRevision },
     uploadedReferenceAssetIds,
     storyboardFiles,
   };
+}
+
+export async function reviseScenePrompts(
+  workspaceDir: string,
+  client: DeskGatewayClient,
+  sceneId: string,
+  prompts: Partial<Pick<StoryboardScene, "start_prompt" | "end_prompt" | "video_prompt">>,
+): Promise<{
+  manifest: ProjectManifest;
+  scene: StoryboardScene;
+  storyboardFiles: PlanProjectResult["storyboardFiles"];
+}> {
+  const manifest = await readManifest(workspaceDir);
+  const projectId = manifest.projectId;
+  if (!projectId) throw new Error("Workspace has no Relay project. Open the existing project before revising its scenes.");
+  const snapshot = await withTransientRetry(() => client.getProject(projectId));
+  const currentScene = snapshot.scenes.find((scene) => scene.id === sceneId);
+  if (!currentScene) throw new Error(`Scene '${sceneId}' was not found in this project's storyboard.`);
+  const scene = { ...currentScene, ...prompts };
+  const scenes = snapshot.scenes.map((current) => current.id === sceneId ? scene : current);
+  const totalDurationSeconds = scenes.reduce((seconds, current) => seconds + current.duration_seconds, 0);
+
+  const priorArtifacts = await readFile(resolveWorkspacePath(workspaceDir, "storyboard/storyboard.json"), "utf8")
+    .then((json) => JSON.parse(json) as {
+      assets?: StoryboardAssetRef[];
+      dependencyExplanation?: string;
+    })
+    .catch((error: NodeJS.ErrnoException) => {
+      if (error.code === "ENOENT") return undefined;
+      throw error;
+    });
+  const capabilities = await withTransientRetry(() => client.getCapabilities());
+  const response = await client.putStoryboard(projectId, {
+    expected_revision: snapshot.state_revision,
+    topic: snapshot.topic,
+    total_duration_seconds: totalDurationSeconds,
+    scenes,
+  });
+  const updatedManifest = await reconcileStoryboard(workspaceDir, response);
+  const storyboardFiles = await writeStoryboardArtifacts(workspaceDir, updatedManifest, {
+    capabilities,
+    totalDurationSeconds,
+    dependencyExplanation: priorArtifacts?.dependencyExplanation ?? "",
+    assets: priorArtifacts?.assets ?? [],
+    scenes: response.scenes,
+  });
+  return { manifest: updatedManifest, scene, storyboardFiles };
 }
 
 async function discoverReferenceFiles(
