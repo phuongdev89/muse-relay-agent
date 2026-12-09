@@ -449,3 +449,511 @@ test("exportProject supports per-scene sceneTrims and scenePlaybackRates with au
     await rm(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
   }
 });
+
+test("buildCreateJobPayload selects frames (max 2, no character sheet) vs ingredients (max 5) and classifyAndFixInvalidParams handles bounded retry", async () => {
+  const { buildCreateJobPayload } = await import("../src/workflow/payloads.js");
+  const { classifyAndFixInvalidParams } = await import("../src/workflow/orchestrator.js");
+
+  const baseManifest = {
+    schemaVersion: 1 as const,
+    projectId: "proj_1",
+    orchestrator: "desk" as const,
+    stateRevision: 1,
+    brief: {
+      title: "Mode Test",
+      topic: "Cat",
+      summary: "Test",
+      targetDurationSeconds: 5,
+      aspectRatio: "16:9" as const,
+      referenceFiles: ["refs/char.png"],
+      createdAt: new Date().toISOString(),
+    },
+    referenceAssetIds: ["char-sheet-id"],
+    scenes: [],
+    jobs: {},
+    assets: {
+      "start-id": {
+        assetId: "start-id",
+        projectId: "proj_1",
+        sceneId: "scene-1",
+        jobId: "j1",
+        kind: "output" as const,
+        relativePath: "assets/scene-1/start.png",
+        contentType: "image/png",
+        sizeBytes: 10,
+        sha256: "abc",
+        verified: true,
+        createdAt: new Date().toISOString(),
+      },
+      "end-id": {
+        assetId: "end-id",
+        projectId: "proj_1",
+        sceneId: "scene-1",
+        jobId: "j2",
+        kind: "output" as const,
+        relativePath: "assets/scene-1/end.png",
+        contentType: "image/png",
+        sizeBytes: 10,
+        sha256: "def",
+        verified: true,
+        createdAt: new Date().toISOString(),
+      },
+    },
+    intents: {},
+    exports: [],
+    updatedAt: new Date().toISOString(),
+  };
+
+  // 1. Start-End Frames: must NOT include char-sheet-id (3rd image)
+  const framesPayload = buildCreateJobPayload(
+    baseManifest,
+    {
+      id: "scene-1",
+      index: 0,
+      name: "S1",
+      role: "hook",
+      durationSeconds: 5,
+      startPrompt: "s",
+      endPrompt: "e",
+      videoPrompt: "v",
+      referenceAssetIds: ["char-sheet-id"],
+      status: "planned",
+      startImagePath: "assets/scene-1/start.png",
+      endImagePath: "assets/scene-1/end.png",
+    },
+    "video",
+  );
+  assert.equal(framesPayload.video_mode, "frames");
+  assert.deepEqual(framesPayload.reference_asset_ids, ["start-id", "end-id"]);
+
+  // 2. Ingredients: no start/end frames -> video_mode: "ingredients", max 5 refs
+  const ingPayload = buildCreateJobPayload(
+    { ...baseManifest, brief: { ...baseManifest.brief, studioType: "ingredients" } },
+    {
+      id: "scene-2",
+      index: 1,
+      name: "S2",
+      role: "body",
+      durationSeconds: 5,
+      startPrompt: "s",
+      endPrompt: "e",
+      videoPrompt: "v",
+      referenceAssetIds: ["r1", "r2", "r3", "r4", "r5", "r6"],
+      status: "planned",
+    },
+    "video",
+    { video: { max_reference_assets: 6 } } as unknown as Parameters<typeof buildCreateJobPayload>[3],
+  );
+  assert.equal(ingPayload.video_mode, "ingredients");
+  assert.deepEqual(ingPayload.reference_asset_ids, ["r1", "r2", "r3", "r4", "r5"]);
+
+  // 3. invalid_params classification
+  const fixable = classifyAndFixInvalidParams(
+    { ...ingPayload, reference_asset_ids: ["start-id", "end-id", "char-sheet-id"] },
+    "reference_file_paths max 2 for video in frames mode",
+    ["start-id", "end-id"],
+  );
+  assert.equal(fixable.fixable, true);
+  assert.equal(fixable.patch?.video_mode, "frames");
+  assert.deepEqual(fixable.patch?.reference_asset_ids, ["start-id", "end-id"]);
+
+  const noFrames = classifyAndFixInvalidParams(
+    ingPayload,
+    "reference_file_paths max 2 for video in frames mode",
+    [],
+  );
+  assert.equal(noFrames.fixable, false);
+
+  const unfixable = classifyAndFixInvalidParams(ingPayload, "invalid duration_seconds");
+  assert.equal(unfixable.fixable, false);
+
+  // 4. Only End frame exists in start_end_frames -> must throw (no fallback to ingredients)
+  assert.throws(
+    () =>
+      buildCreateJobPayload(
+        baseManifest,
+        {
+          id: "scene-1",
+          index: 0,
+          name: "S1",
+          role: "hook",
+          durationSeconds: 5,
+          startPrompt: "s",
+          endPrompt: "e",
+          videoPrompt: "v",
+          referenceAssetIds: ["char-sheet-id"],
+          status: "planned",
+          endImagePath: "assets/scene-1/end.png",
+        },
+        "video",
+        { video: { max_reference_assets: 6 } } as unknown as Parameters<typeof buildCreateJobPayload>[3],
+      ),
+    /both verified Start and End frames are required/,
+  );
+});
+
+test("orchestrateProject via HttpDeskGatewayClient retries fixable invalid_params once and keeps unfixable failed", async () => {
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "desk-inv-retry-"));
+  try {
+    const postedBodies: Array<Record<string, unknown>> = [];
+    let getJobCount = 0;
+
+    const fetchMock: typeof fetch = async (input, init) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : undefined;
+
+      if (url.endsWith("/capabilities") && method === "GET") {
+        return new Response(
+          JSON.stringify({ can_create_projects: true, media: ["image", "video"], muses: [] }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.endsWith("/projects/proj_1") && method === "GET") {
+        return new Response(
+          JSON.stringify({
+            project: {
+              id: "proj_1",
+              name: "Invalid Params Retry",
+              state_revision: 1,
+              orchestrator: "desk",
+              status: "active",
+              created_at: new Date().toISOString(),
+              updated_at: new Date().toISOString(),
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.endsWith("/projects/proj_1/jobs") && method === "GET") {
+        return new Response(JSON.stringify({ jobs: [] }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (url.endsWith("/projects/proj_1/assets") && method === "GET") {
+        return new Response(JSON.stringify({ assets: [] }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (url.endsWith("/projects/proj_1/jobs") && method === "POST") {
+        postedBodies.push(body ?? {});
+        const jobId = `job_${postedBodies.length}`;
+        return new Response(JSON.stringify({ job_id: jobId }), {
+          status: 202,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (url.includes("/projects/proj_1/jobs/job_1") && method === "GET") {
+        getJobCount += 1;
+        return new Response(
+          JSON.stringify({
+            job: {
+              id: "job_1",
+              project_id: "proj_1",
+              scene_id: "scene-1",
+              kind: "video",
+              node_type: "video",
+              status: "failed",
+              cancellation_requested: false,
+              result_asset_ids: [],
+              error: {
+                code: "invalid_params",
+                message: "reference_file_paths max 2 for video in frames mode",
+                retryable: false,
+              },
+              created_at: new Date().toISOString(),
+              updated_at: new Date().toISOString(),
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.includes("/projects/proj_1/jobs/job_2") && method === "GET") {
+        return new Response(
+          JSON.stringify({
+            job: {
+              id: "job_2",
+              project_id: "proj_1",
+              scene_id: "scene-1",
+              kind: "video",
+              node_type: "video",
+              status: "failed",
+              cancellation_requested: false,
+              result_asset_ids: [],
+              error: {
+                code: "invalid_params",
+                message: "invalid duration_seconds",
+                retryable: false,
+              },
+              created_at: new Date().toISOString(),
+              updated_at: new Date().toISOString(),
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      throw new Error(`Unexpected fetch: ${method} ${url}`);
+    };
+
+    const client = new HttpDeskGatewayClient({
+      baseUrl: "http://127.0.0.1:9999",
+      token: "test-token",
+      fetchImpl: fetchMock,
+    });
+
+    const manifest = await initWorkspace(tmpDir, {
+      title: "Invalid Params Retry",
+      topic: "Retry",
+      summary: "Test",
+      targetDurationSeconds: 5,
+      aspectRatio: "16:9",
+      referenceFiles: [],
+      createdAt: new Date().toISOString(),
+    });
+    manifest.projectId = "proj_1";
+    manifest.assets = {
+      "start-id": {
+        assetId: "start-id",
+        projectId: "proj_1",
+        sceneId: "scene-1",
+        jobId: "j0",
+        kind: "output",
+        relativePath: "assets/scene-1/start.png",
+        contentType: "image/png",
+        sizeBytes: 10,
+        sha256: "abc",
+        verified: true,
+        createdAt: new Date().toISOString(),
+      },
+      "end-id": {
+        assetId: "end-id",
+        projectId: "proj_1",
+        sceneId: "scene-1",
+        jobId: "j0b",
+        kind: "output",
+        relativePath: "assets/scene-1/end.png",
+        contentType: "image/png",
+        sizeBytes: 10,
+        sha256: "def",
+        verified: true,
+        createdAt: new Date().toISOString(),
+      },
+    };
+    manifest.scenes = [
+      {
+        id: "scene-1",
+        index: 0,
+        name: "S1",
+        role: "hook",
+        durationSeconds: 5,
+        startPrompt: "s",
+        endPrompt: "e",
+        videoPrompt: "v",
+        referenceAssetIds: ["r1", "r2", "r3"],
+        startImagePath: "assets/scene-1/start.png",
+        endImagePath: "assets/scene-1/end.png",
+        status: "planned",
+      },
+    ];
+    const { writeFile } = await import("node:fs/promises");
+    await writeFile(path.join(tmpDir, "project.json"), JSON.stringify(manifest, null, 2));
+
+    const res = await resumeProject({
+      workspaceDir: tmpDir,
+      client,
+      pollIntervalMs: 10,
+      timeoutMs: 5_000,
+      keyframes: false,
+    });
+
+    assert.ok(getJobCount >= 1);
+    assert.equal(postedBodies.length, 1, "must not retry when fixedPayload equals basePayload");
+    assert.equal(postedBodies[0]?.video_mode, "frames");
+    assert.deepEqual(postedBodies[0]?.reference_asset_ids, ["start-id", "end-id"]);
+    assert.equal(res.failedJobs.length, 1);
+    assert.equal(res.failedJobs[0]?.jobId, "job_1");
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+  }
+});
+
+test("Ingredients selects ordered 4/10 refs from any scene node, and Start-End blocks video when End is missing", async () => {
+  const { buildCreateJobPayload } = await import("../src/workflow/payloads.js");
+
+  const tenRefs = Array.from({ length: 10 }, (_, i) => `ref-${i + 1}`);
+  const selectedFour = [tenRefs[3]!, tenRefs[0]!, tenRefs[8]!, tenRefs[2]!]; // ordered 4/10
+
+  const manifest = {
+    schemaVersion: 1 as const,
+    projectId: "proj_studio",
+    orchestrator: "desk" as const,
+    stateRevision: 2,
+    brief: {
+      title: "Studio Ref Test",
+      topic: "Cat",
+      summary: "Test",
+      targetDurationSeconds: 5,
+      aspectRatio: "16:9" as const,
+      studioType: "ingredients" as const,
+      referenceFiles: [],
+      createdAt: new Date().toISOString(),
+    },
+    referenceAssetIds: tenRefs,
+    scenes: [],
+    jobs: {},
+    assets: {
+      "start-id": {
+        assetId: "start-id",
+        projectId: "proj_studio",
+        sceneId: "scene-1",
+        jobId: "j1",
+        kind: "output" as const,
+        relativePath: "assets/scene-1/start.png",
+        contentType: "image/png",
+        sizeBytes: 10,
+        sha256: "abc",
+        verified: true,
+        createdAt: new Date().toISOString(),
+      },
+      "other-scene-node-id": {
+        assetId: "other-scene-node-id",
+        projectId: "proj_studio",
+        sceneId: "scene-2",
+        jobId: "j2",
+        kind: "output" as const,
+        relativePath: "assets/scene-2/start.png",
+        contentType: "image/png",
+        sizeBytes: 10,
+        sha256: "def",
+        verified: true,
+        createdAt: new Date().toISOString(),
+      },
+    },
+    intents: {},
+    exports: [],
+    updatedAt: new Date().toISOString(),
+  };
+
+  // 1. Selecting 4/10 ordered refs + replacing one with another scene's node
+  const replacedFour = [selectedFour[0]!, "other-scene-node-id", selectedFour[2]!, selectedFour[3]!];
+  const ingPayload = buildCreateJobPayload(
+    manifest,
+    {
+      id: "scene-1",
+      index: 0,
+      name: "S1",
+      role: "hook",
+      durationSeconds: 5,
+      startPrompt: "s",
+      endPrompt: "e",
+      videoPrompt: "v",
+      referenceAssetIds: replacedFour,
+      status: "planned",
+    },
+    "video",
+    { video: { max_reference_assets: 6 } } as unknown as Parameters<typeof buildCreateJobPayload>[3],
+  );
+  assert.equal(ingPayload.video_mode, "ingredients");
+  assert.deepEqual(ingPayload.reference_asset_ids, replacedFour);
+
+  // 2. Start-End Frames with missing End -> must throw (block dispatch)
+  const startEndManifest = {
+    ...manifest,
+    brief: { ...manifest.brief, studioType: "start_end_frames" as const },
+  };
+  assert.throws(
+    () =>
+      buildCreateJobPayload(
+        startEndManifest,
+        {
+          id: "scene-1",
+          index: 0,
+          name: "S1",
+          role: "hook",
+          durationSeconds: 5,
+          startPrompt: "s",
+          endPrompt: "e",
+          videoPrompt: "v",
+          referenceAssetIds: ["ref-1"],
+          startImagePath: "assets/scene-1/start.png",
+          status: "planned",
+        },
+        "video",
+      ),
+    /both verified Start and End frames are required/,
+  );
+});
+
+test("planProject with force=true requires confirmPrompt when reference_asset_ids list or order changes", async () => {
+  const { planProject } = await import("../src/workflow/planner.js");
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "desk-confirm-prompt-"));
+  try {
+    const client = new MockDeskGatewayClient({ statePath: path.join(tmpDir, "mock-state.json") });
+    const manifest = await initWorkspace(tmpDir, {
+      title: "Confirm Prompt Test",
+      topic: "Cat",
+      summary: "Test",
+      targetDurationSeconds: 5,
+      aspectRatio: "16:9",
+      referenceFiles: [],
+      createdAt: new Date().toISOString(),
+    });
+    const remote = await client.createProject({ name: "Confirm Prompt Test", topic: "Cat" }, "proj-cp-1");
+    manifest.projectId = remote.id;
+    const { writeFile } = await import("node:fs/promises");
+    await writeFile(path.join(tmpDir, "project.json"), JSON.stringify(manifest, null, 2));
+
+    const scenesPath1 = path.join(tmpDir, "scenes1.json");
+    const scenesPath2 = path.join(tmpDir, "scenes2.json");
+    await writeFile(
+      scenesPath1,
+      JSON.stringify([
+        {
+          id: "scene-1",
+          name: "S1",
+          role: "hook",
+          duration_seconds: 5,
+          start_prompt: "s1",
+          end_prompt: "e1",
+          video_prompt: "v1",
+          reference_asset_ids: ["r1", "r2"],
+        },
+      ]),
+    );
+    await writeFile(
+      scenesPath2,
+      JSON.stringify([
+        {
+          id: "scene-1",
+          name: "S1",
+          role: "hook",
+          duration_seconds: 5,
+          start_prompt: "s1",
+          end_prompt: "e1",
+          video_prompt: "v1 updated",
+          reference_asset_ids: ["r2", "r1"],
+        },
+      ]),
+    );
+
+    await planProject({ workspaceDir: tmpDir, client, scenesFile: scenesPath1 });
+
+    await assert.rejects(
+      () => planProject({ workspaceDir: tmpDir, client, force: true, scenesFile: scenesPath2 }),
+      /prompt_confirmation_required/,
+    );
+
+    const okRes = await planProject({
+      workspaceDir: tmpDir,
+      client,
+      force: true,
+      confirmPrompt: true,
+      scenesFile: scenesPath2,
+    });
+    assert.equal(okRes.manifest.scenes[0]?.videoPrompt, "v1 updated");
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+  }
+});

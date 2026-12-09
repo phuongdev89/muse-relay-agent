@@ -5,13 +5,14 @@ export async function runPlanCommand(argv: string[]): Promise<Record<string, unk
   const parsed = parseCommandArgs(argv, {
     "scenes-file": { type: "string" },
     force: { type: "boolean" },
+    "confirm-prompt": { type: "boolean" },
   });
 
   const runtime = await buildCommandRuntime(parsed.values);
   if (runtime.flags.help) {
     return {
       usage:
-        "desk plan --workspace <dir> [--scenes-file <json>] [--force]",
+        "desk plan --workspace <dir> [--scenes-file <json>] [--force] [--confirm-prompt]",
     };
   }
 
@@ -21,6 +22,7 @@ export async function runPlanCommand(argv: string[]): Promise<Record<string, unk
     client,
     scenesFile: asString(parsed.values["scenes-file"]),
     force: Boolean(parsed.values.force),
+    confirmPrompt: Boolean(parsed.values["confirm-prompt"]),
   });
 
   return {

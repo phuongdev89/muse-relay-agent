@@ -21,6 +21,7 @@ import {
   dispatchAndPollSceneJobs,
   dispatchSingleNodeJob,
   getRequiredNodes,
+  isNodeLocallyVerified,
   syncSceneStatuses,
 } from "./orchestrator.js";
 import {
@@ -108,6 +109,7 @@ export async function syncProjectSnapshot(
           jobId: job.id,
           nodeType: job.node_type,
           remoteAsset: remoteById.get(assetId),
+          candidate: job.review_candidates ?? manifest.jobs[job.id]?.reviewCandidates,
         });
         assetsDownloaded.push(relativePath);
         manifest = await readManifest(workspaceDir);
@@ -138,6 +140,7 @@ export interface ResumeProjectOptions {
   timeoutMs?: number;
   keyframes?: boolean;
   keyframesOnly?: boolean;
+  reviewCandidates?: boolean;
 }
 
 export interface ResumeProjectResult {
@@ -243,12 +246,18 @@ export async function resumeProject(
         continue;
       }
 
-      const payload = buildCreateJobPayload(
-        manifest,
-        scene,
-        nodeType,
-        capabilities,
+      let payload = buildCreateJobPayload(
+        manifest, scene, nodeType, capabilities, intent.reviewCandidates,
       );
+      if (nodeType === "end" && computePayloadFingerprint(payload) !== intent.payloadHash) {
+        // Older End intents were submitted without the Start frame reference.
+        const legacyPayload = buildCreateJobPayload(
+          manifest, { ...scene, startImagePath: undefined }, nodeType, capabilities, intent.reviewCandidates,
+        );
+        if (computePayloadFingerprint(legacyPayload) === intent.payloadHash) {
+          payload = legacyPayload;
+        }
+      }
       const replayedJob = await withTransientRetry(() =>
         client.createJob(projectId, payload, intent.idempotencyKey),
       );
@@ -359,6 +368,7 @@ export async function resumeProject(
 
   // Step 4: Continue orchestrating remaining/active scene jobs
   const orchestrated = await dispatchAndPollSceneJobs({
+    reviewCandidates: options.reviewCandidates,
     workspaceDir,
     client,
     capabilities,
@@ -390,6 +400,7 @@ export interface RetrySceneOptions {
   sceneId: string;
   nodeType?: NodeType;
   wait?: boolean;
+  reviewCandidates?: boolean;
   pollIntervalMs?: number;
   timeoutMs?: number;
 }
@@ -472,6 +483,13 @@ export async function retryScene(
   manifest = await readManifest(workspaceDir);
   const refreshedScene = manifest.scenes.find((s) => s.id === sceneId)!;
 
+  if (targetNode === "end" && manifest.brief.studioType !== "ingredients" &&
+      !isNodeLocallyVerified(manifest, refreshedScene, "start")) {
+    throw new Error(
+      `Cannot retry End for '${sceneId}' while its Start frame has no verified asset.`,
+    );
+  }
+
   // Enforce prerequisite keyframes if retrying `video`
   if (targetNode === "video" && capabilities.video.supports_start_end_frames) {
     const missingPrereqs = requiredNodes
@@ -498,6 +516,7 @@ export async function retryScene(
     nodeType: targetNode,
     capabilities,
     idempotencyKey: newKey,
+    reviewCandidates: options.reviewCandidates,
   });
 
   const downloadedAssets: string[] = [];
@@ -530,6 +549,7 @@ export async function retryScene(
           sceneId,
           jobId: currentJob.id,
           nodeType: targetNode,
+          candidate: currentJob.review_candidates,
         });
         downloadedAssets.push(relativePath);
       }

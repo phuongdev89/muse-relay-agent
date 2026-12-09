@@ -64,6 +64,7 @@ export async function runInitCommand(argv: string[]): Promise<Record<string, unk
     brief: { type: "string" },
     duration: { type: "string" },
     "aspect-ratio": { type: "string" },
+    "studio-type": { type: "string" },
     style: { type: "string" },
     ref: { type: "string", multiple: true },
     recipient: { type: "string", multiple: true },
@@ -82,6 +83,13 @@ export async function runInitCommand(argv: string[]): Promise<Record<string, unk
     };
   }
 
+  const studioTypeRaw = asString(parsed.values["studio-type"]) ?? "start_end_frames";
+  if (studioTypeRaw !== "start_end_frames" && studioTypeRaw !== "ingredients") {
+    throw new CliError(
+      "invalid_studio_type",
+      `Unsupported --studio-type '${studioTypeRaw}'. Expected 'start_end_frames' or 'ingredients'.`,
+    );
+  }
   const title = asString(parsed.values.title);
   const topic = asString(parsed.values.topic) ?? title;
   const summary = asString(parsed.values.brief) ?? topic;
@@ -199,6 +207,7 @@ export async function runInitCommand(argv: string[]): Promise<Record<string, unk
     summary,
     targetDurationSeconds: durationSeconds,
     aspectRatio,
+    studioType: studioTypeRaw,
     ...(style ? { style } : {}),
     ...(openaiAgentId ? { openaiAgentId } : {}),
     ...(museRecipients.length > 0 ? { museRecipients } : {}),

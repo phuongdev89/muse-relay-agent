@@ -111,6 +111,8 @@ export interface DeskGatewayClient {
 
   getJob(projectId: string, jobId: string): Promise<GatewayJob>;
 
+  selectFrame?(projectId: string, jobId: string, assetId: string): Promise<void>;
+
   cancelJob(projectId: string, jobId: string): Promise<GatewayJob>;
 
   listAssets(

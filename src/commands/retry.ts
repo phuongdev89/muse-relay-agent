@@ -15,13 +15,14 @@ export async function runRetryCommand(argv: string[]): Promise<Record<string, un
     "poll-interval-ms": { type: "string" },
     "timeout-ms": { type: "string" },
     "no-wait": { type: "boolean" },
+    "review-candidates": { type: "boolean" },
   });
 
   const runtime = await buildCommandRuntime(parsed.values);
   if (runtime.flags.help) {
     return {
       usage:
-        "desk retry --workspace <dir> --scene <sceneId> [--node <start|end|video>] [--poll-interval-ms <ms>] [--timeout-ms <ms>] [--no-wait]",
+        "desk retry --workspace <dir> --scene <sceneId> [--node <start|end|video>] [--poll-interval-ms <ms>] [--timeout-ms <ms>] [--no-wait] [--review-candidates]",
     };
   }
 
@@ -45,6 +46,7 @@ export async function runRetryCommand(argv: string[]): Promise<Record<string, un
     sceneId,
     nodeType: nodeRaw as NodeType | undefined,
     wait: !parsed.values["no-wait"],
+    reviewCandidates: Boolean(parsed.values["review-candidates"]),
     pollIntervalMs: asNumber(parsed.values["poll-interval-ms"], "poll-interval-ms"),
     timeoutMs: asNumber(parsed.values["timeout-ms"], "timeout-ms"),
   });

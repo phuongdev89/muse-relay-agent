@@ -161,6 +161,7 @@ export class MockDeskGatewayClient implements DeskGatewayClient {
     return {
       api_version: "1.0.0",
       orchestrators: ["desk", "cinema_manager"],
+      supports_frame_candidate_review: true,
       image: {
         enabled: true,
         supported_aspect_ratios: ["16:9", "9:16", "1:1", "4:5", "3:4"],
@@ -436,6 +437,7 @@ export class MockDeskGatewayClient implements DeskGatewayClient {
       status: "queued",
       idempotency_key: idempotencyKey,
       asset_ids: [],
+      ...(request.review_candidates ? { review_candidates: true, worker_count: request.count ?? 1 } : {}),
       error_code: null,
       error_message: null,
       retryable: false,
@@ -509,6 +511,13 @@ export class MockDeskGatewayClient implements DeskGatewayClient {
     }
 
     return structuredClone(job);
+  }
+
+  async selectFrame(projectId: string, jobId: string, assetId: string): Promise<void> {
+    const job = await this.getJob(projectId, jobId);
+    if (job.status !== "succeeded" || !job.review_candidates || !job.asset_ids.includes(assetId)) {
+      throw new GatewayError(404, { code: "frame_candidate_not_found", message: "Frame candidate not found", retryable: false });
+    }
   }
 
   async cancelJob(projectId: string, jobId: string): Promise<GatewayJob> {
@@ -917,39 +926,43 @@ export class MockDeskGatewayClient implements DeskGatewayClient {
 
     // Generate synthetic media asset and attach to job
     const isVideo = job.job_type === "video";
-    const color = pickMockSceneColor(job.scene_id);
-    const bytes = isVideo
-      ? await synthesizeMockMp4({
-          durationSeconds: meta.durationSeconds,
-          color,
-          useFfmpeg: this.useFfmpeg,
-        })
-      : await synthesizeMockPng({ color, useFfmpeg: this.useFfmpeg });
+    const assetIds: string[] = [];
+    for (let index = 0; index < (job.worker_count ?? 1); index += 1) {
+      const color = pickMockSceneColor(job.review_candidates ? `${job.scene_id}-${index}` : job.scene_id);
+      const bytes = isVideo
+        ? await synthesizeMockMp4({
+            durationSeconds: meta.durationSeconds,
+            color,
+            useFfmpeg: this.useFfmpeg,
+          })
+        : await synthesizeMockPng({ color, useFfmpeg: this.useFfmpeg });
 
-    const assetId = `asset_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
-    await this.writeBlob(assetId, bytes);
+      const assetId = `asset_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
+      await this.writeBlob(assetId, bytes);
 
-    const sha256 = createHash("sha256").update(bytes).digest("hex");
-    const ext = isVideo ? "mp4" : "png";
-    const contentType = isVideo ? "video/mp4" : "image/png";
-    const asset: GatewayAsset = {
-      id: assetId,
-      project_id: job.project_id,
-      scene_id: job.scene_id,
-      job_id: job.id,
-      kind: isVideo ? "video" : "image",
-      filename: `${job.scene_id}-${job.node_type}.${ext}`,
-      content_type: contentType,
-      size_bytes: bytes.byteLength,
-      sha256,
-      is_export: false,
-      content_url: `/api/desk/v1/projects/${job.project_id}/assets/${assetId}/content`,
-      metadata: isVideo ? { duration_seconds: meta.durationSeconds } : undefined,
-      created_at: now,
-    };
+      const sha256 = createHash("sha256").update(bytes).digest("hex");
+      const ext = isVideo ? "mp4" : "png";
+      const contentType = isVideo ? "video/mp4" : "image/png";
+      const asset: GatewayAsset = {
+        id: assetId,
+        project_id: job.project_id,
+        scene_id: job.scene_id,
+        job_id: job.id,
+        kind: isVideo ? "video" : "image",
+        filename: `${job.scene_id}-${job.node_type}.${ext}`,
+        content_type: contentType,
+        size_bytes: bytes.byteLength,
+        sha256,
+        is_export: false,
+        content_url: `/api/desk/v1/projects/${job.project_id}/assets/${assetId}/content`,
+        metadata: isVideo ? { duration_seconds: meta.durationSeconds } : undefined,
+        created_at: now,
+      };
 
-    entry.assets[assetId] = asset;
-    job.asset_ids = [assetId];
+      entry.assets[assetId] = asset;
+      assetIds.push(assetId);
+    }
+    job.asset_ids = assetIds;
     job.status = "succeeded";
     job.completed_at = now;
     job.updated_at = now;

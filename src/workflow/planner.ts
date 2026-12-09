@@ -158,6 +158,7 @@ export interface PlanProjectOptions {
   client: DeskGatewayClient;
   scenesFile?: string;
   force?: boolean;
+  confirmPrompt?: boolean;
 }
 
 export interface PlanProjectResult {
@@ -258,6 +259,20 @@ export async function planProject(
     assets,
     scenes,
   });
+
+  if (options.force && manifest.scenes.length > 0 && !options.confirmPrompt) {
+    const prevById = new Map(manifest.scenes.map((s) => [s.id, s.referenceAssetIds]));
+    const refsChanged = scenes.some((s) => {
+      const prev = prevById.get(s.id) ?? [];
+      const next = s.reference_asset_ids ?? [];
+      return JSON.stringify(prev) !== JSON.stringify(next);
+    });
+    if (refsChanged) {
+      throw new Error(
+        "prompt_confirmation_required: Reference list or order changed; re-confirm video_prompt and pass --confirm-prompt.",
+      );
+    }
+  }
 
   const putPayload: PutStoryboardRequest = {
     expected_revision: manifest.stateRevision,
@@ -590,10 +605,9 @@ async function loadCustomScenesFile(
     return {
       ...scene,
       id: scene.id || `scene-${idx + 1}`,
-      reference_asset_ids:
-        scene.reference_asset_ids && scene.reference_asset_ids.length > 0
-          ? scene.reference_asset_ids.slice(0, capabilities.video.max_reference_assets)
-          : defaultRefIds,
+      reference_asset_ids: Array.isArray(scene.reference_asset_ids)
+        ? scene.reference_asset_ids.slice(0, capabilities.video.max_reference_assets)
+        : defaultRefIds,
     };
   });
 

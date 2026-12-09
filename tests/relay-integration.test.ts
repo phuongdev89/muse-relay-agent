@@ -293,6 +293,8 @@ test(
         baseUrl,
         token: deskToken,
         timeoutMs: 15_000,
+        agentName: "Antigravity",
+        agentModel: "Gemini Hydrogen 4 Low",
       });
 
       // -----------------------------------------------------------------------
@@ -300,6 +302,7 @@ test(
       // -----------------------------------------------------------------------
       const caps = await client.getCapabilities();
       assert.equal(caps.can_create_projects, true);
+      assert.equal(caps.supports_frame_candidate_review, true);
       assert.equal(caps.image.enabled, true);
       assert.equal(caps.video.enabled, true);
       assert.equal(caps.groups_enabled, true);
@@ -334,6 +337,17 @@ test(
       const createdProject = await client.createProject(createPayload, createProjKey);
       assert.ok(createdProject.id);
       assert.equal(createdProject.orchestrator, "desk");
+      assert.equal(createdProject.desk_operator?.agent_name, "Antigravity");
+      assert.equal(createdProject.desk_operator?.model, "Gemini Hydrogen 4 Low");
+      const updatedOperator = await new HttpDeskGatewayClient({
+        baseUrl,
+        token: deskToken,
+        agentName: "Codex",
+        agentModel: "GPT",
+      }).updateProject(createdProject.id, {});
+      assert.equal(updatedOperator.state_revision, createdProject.state_revision);
+      assert.equal(updatedOperator.desk_operator?.agent_name, "Codex");
+      assert.equal(updatedOperator.desk_operator?.model, "GPT");
       assert.deepEqual(createdProject.muse_recipients, [recipient]);
       assert.equal(createdProject.state_revision, 0);
 
@@ -536,6 +550,7 @@ test(
       // -----------------------------------------------------------------------
       // 5. Intentional Retry After Failure (with background agent worker)
       // -----------------------------------------------------------------------
+      let endReferencePaths: string[] | undefined;
       let failNextVideo = true;
       let workerRunning = true;
       const workerLoop = (async () => {
@@ -551,6 +566,7 @@ test(
           if (!claimed) continue;
 
           if (claimed.action === "image") {
+            endReferencePaths = claimed.params.reference_file_paths;
             const img = await synthesizeMockPng({
               width: 320,
               height: 180,
@@ -624,6 +640,7 @@ test(
           pollIntervalMs: 100,
           timeoutMs: 30_000,
         });
+        assert.equal(endReferencePaths?.[0], uploadedStart.gw_path);
         assert.equal(afterFailure.failedJobs.length, 1);
         const failedVideoJob = afterFailure.failedJobs[0]!;
         assert.equal(failedVideoJob.nodeType, "video");
@@ -763,6 +780,211 @@ test(
 
       const localFinalBytes = await readFile(exported.absolutePath);
       const localFinalSha = createHash("sha256").update(localFinalBytes).digest("hex");
+
+      // Verify video_mode (frames 2 refs, ingredients 5 refs) & invalid_params propagation
+      const refIds5: string[] = [];
+      for (let i = 1; i <= 5; i += 1) {
+        const up = await client.uploadAsset(
+          createdProject.id,
+          {
+            filename: `vmode-ref-${i}.png`,
+            kind: "reference",
+            content_type: "image/png",
+            sha256: createHash("sha256").update(`vmode-ref-${i}`).digest("hex"),
+            content_base64: Buffer.from(`vmode-ref-${i}`).toString("base64"),
+          },
+          `upload-vmode-e2e-${i}`,
+        );
+        refIds5.push(up.id);
+      }
+      const framesJob = await client.createJob(
+        createdProject.id,
+        {
+          scene_id: "scene-1",
+          job_type: "video",
+          node_type: "video",
+          prompt: "frames e2e",
+          duration_seconds: 5,
+          video_mode: "frames",
+          aspect_ratio: "16:9",
+          reference_asset_ids: [refIds5[0]!, refIds5[1]!],
+        },
+        "job-vmode-frames-e2e",
+      );
+      const claimedFrames = await claimAgentMessage(baseUrl, agentToken);
+      assert.equal(claimedFrames.params.video_mode, "frames");
+      const framePaths = claimedFrames.params.reference_file_paths as string[];
+      assert.equal(framePaths.length, 2);
+      assert.ok(framePaths[0]!.includes("vmode-ref-1.png"));
+      assert.ok(framePaths[1]!.includes("vmode-ref-2.png"));
+
+      await submitAgentResult(baseUrl, agentToken, {
+        message_id: claimedFrames.id,
+        claim_id: claimedFrames.claim_id,
+        nonce: claimedFrames.nonce,
+        status: "failed",
+        error: "invalid_params: reference_file_paths max 2 for video",
+      });
+      const polledFrames = await client.getJob(createdProject.id, framesJob.id);
+      assert.equal(polledFrames.status, "failed");
+      assert.equal(polledFrames.error_code, "invalid_params");
+      assert.ok(polledFrames.error_message?.includes("reference_file_paths max 2 for video"));
+
+      await assert.rejects(
+        () =>
+          client.createJob(
+            createdProject.id,
+            {
+              scene_id: "scene-1",
+              job_type: "video",
+              node_type: "video",
+              prompt: "ingredients e2e",
+              duration_seconds: 5,
+              video_mode: "ingredients",
+              aspect_ratio: "16:9",
+              reference_asset_ids: refIds5,
+            },
+            "job-vmode-ing-e2e",
+          ),
+        /video_mode_mismatch_tool/,
+      );
+
+      // Verify Ingredients 4/10 ordered refs + prompt update via PUT /storyboard with expected_revision, then POST job WITHOUT reference_asset_ids
+      const ingProject = await client.createProject(
+        { name: "Ingredients E2E", topic: "Test", studio_type: "ingredients" },
+        "proj-ing-e2e-1",
+      );
+      assert.equal(ingProject.studio_type, "ingredients");
+      const ingRefIds: string[] = [];
+      for (let i = 1; i <= 10; i += 1) {
+        const up = await client.uploadAsset(
+          ingProject.id,
+          {
+            filename: `vmode-ref-${i}.png`,
+            kind: "reference",
+            content_type: "image/png",
+            sha256: createHash("sha256").update(`ing-ref-${i}`).digest("hex"),
+            content_base64: Buffer.from(`ing-ref-${i}`).toString("base64"),
+          },
+          `upload-ing-e2e-${i}`,
+        );
+        ingRefIds.push(up.id);
+      }
+      const selected4 = [ingRefIds[3]!, ingRefIds[0]!, ingRefIds[9]!, ingRefIds[2]!];
+      const updatedSb = await client.putStoryboard(ingProject.id, {
+        expected_revision: ingProject.state_revision,
+        topic: ingProject.topic,
+        scenes: [
+          {
+            id: "scene-1",
+            index: 0,
+            name: "S1",
+            role: "hook",
+            duration_seconds: 5,
+            start_prompt: "s1",
+            end_prompt: "e1",
+            video_prompt: "updated after visual QA",
+            reference_asset_ids: selected4,
+          },
+        ],
+      });
+      assert.equal(updatedSb.scenes[0]?.video_prompt, "updated after visual QA");
+      assert.deepEqual(updatedSb.scenes[0]?.reference_asset_ids, selected4);
+      const readBackIng = await client.getProject(ingProject.id);
+      assert.equal(readBackIng.scenes[0]?.video_prompt, "updated after visual QA");
+      assert.deepEqual(readBackIng.scenes[0]?.reference_asset_ids, selected4);
+
+      await client.createJob(
+        ingProject.id,
+        {
+          scene_id: "scene-1",
+          job_type: "video",
+          node_type: "video",
+          prompt: "updated after visual QA",
+          duration_seconds: 5,
+          video_mode: "ingredients",
+          aspect_ratio: "16:9",
+        },
+        "job-vmode-ing-4of10-e2e",
+      );
+      const claimedIng4 = await claimAgentMessage(baseUrl, agentToken);
+      assert.equal(claimedIng4.params.video_mode, "ingredients");
+      const ing4Paths = claimedIng4.params.reference_file_paths as string[];
+      assert.equal(ing4Paths.length, 4);
+      assert.ok(ing4Paths[0]!.includes("vmode-ref-4.png"));
+      assert.ok(ing4Paths[1]!.includes("vmode-ref-1.png"));
+      assert.ok(ing4Paths[2]!.includes("vmode-ref-10.png"));
+      assert.ok(ing4Paths[3]!.includes("vmode-ref-3.png"));
+
+      // Four distinct workers receive the same keyframe prompt. Selection waits for explicit QA.
+      const reviewAgents = [{ token: agentToken, recipient }];
+      const reviewDb = new Database(dbPath);
+      try {
+        const insertAgent = reviewDb.prepare(
+          `INSERT INTO relay_muses (id, owner_id, recipient, name, token_hash,
+             cap_image, setup_done, last_claim_at) VALUES (?, ?, ?, ?, ?, 1, 1, ?)`,
+        );
+        for (let index = 1; index < 4; index += 1) {
+          const token = randomUUID();
+          const worker = { token, recipient: randomUUID() };
+          insertAgent.run(
+            randomUUID(), owner.id, worker.recipient, `Visual worker ${index}`,
+            createHash("sha256").update(token).digest("hex"), new Date().toISOString(),
+          );
+          reviewAgents.push(worker);
+        }
+      } finally {
+        reviewDb.close();
+      }
+      const reviewProject = await client.createProject({
+        name: "Parallel Review Test",
+        studio_type: "start_end_frames",
+        muse_recipients: reviewAgents.map((worker) => worker.recipient),
+      }, "parallel-review-project");
+      await client.putStoryboard(reviewProject.id, {
+        expected_revision: reviewProject.state_revision,
+        scenes: [{
+          id: "scene-1", index: 0, name: "Review One", role: "hook", duration_seconds: 5,
+          start_prompt: "Same keyframe for every worker", end_prompt: "End", video_prompt: "Video",
+        }],
+      });
+      const reviewJob = await client.createJob(reviewProject.id, {
+        scene_id: "scene-1", job_type: "image", node_type: "start",
+        prompt: "Same keyframe for every worker", count: 4, review_candidates: true,
+      }, "parallel-review-job");
+      const claims = await Promise.all(reviewAgents.map((worker) => claimAgentMessage(baseUrl, worker.token)));
+      assert.equal(new Set(claims.map((claim) => claim.id)).size, 4);
+      assert.equal(new Set(claims.map((claim) => claim.params.prompt)).size, 1);
+      for (const [index, claim] of claims.entries()) {
+        assert.equal(claim.action, "image");
+        const token = reviewAgents[index]!.token;
+        const image = await synthesizeMockPng({
+          width: 320, height: 180, useFfmpeg: true,
+          color: ["#0f766e", "#1d4ed8", "#b45309", "#6d28d9"][index],
+        });
+        const uploaded = await uploadAgentResultFile(
+          baseUrl, token, claim, `candidate-${index}.png`, "image/png", image,
+        );
+        await submitAgentResult(baseUrl, token, {
+          message_id: claim.id, claim_id: claim.claim_id,
+          status: "done", output: { file_paths: [uploaded.gw_path] },
+        });
+      }
+      let completeReview = await client.getJob(reviewProject.id, reviewJob.id);
+      for (let i = 0; i < 35 && completeReview.status !== "succeeded"; i += 1) {
+        await delay(100);
+        completeReview = await client.getJob(reviewProject.id, reviewJob.id);
+      }
+      assert.equal(completeReview.status, "succeeded");
+      assert.equal(completeReview.worker_count, 4);
+      assert.equal(completeReview.asset_ids.length, 4);
+      const assetToSelect = completeReview.asset_ids[1]!;
+      await client.selectFrame(reviewProject.id, reviewJob.id, assetToSelect);
+      await client.selectFrame(reviewProject.id, reviewJob.id, assetToSelect);
+      await assert.rejects(
+        client.selectFrame(reviewProject.id, reviewJob.id, completeReview.asset_ids[0]!),
+        /frame_already_selected/,
+      );
 
       // Also verify raw-byte uploadAsset directly with explicit Idempotency-Key & X-Asset-Kind: export
       const directKey = createIdempotencyKey("direct-export-check");

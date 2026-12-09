@@ -18,12 +18,15 @@ export type GroupMemberKind = "owner" | "agent";
 // Local Workspace Manifest Types (`project.json`)
 // ---------------------------------------------------------------------------
 
+export type StudioType = "start_end_frames" | "ingredients";
+
 export interface ProjectBrief {
   title: string;
   topic: string;
   summary: string;
   targetDurationSeconds: number;
   aspectRatio: string;
+  studioType?: StudioType;
   style?: string;
   openaiAgentId?: string;
   museRecipients?: string[];
@@ -79,6 +82,7 @@ export interface PendingIntent {
   sceneId?: string;
   nodeType?: NodeType;
   resolvedId?: string;
+  reviewCandidates?: boolean;
   status: PendingIntentStatus;
   error?: string;
   createdAt: string;
@@ -106,6 +110,8 @@ export interface ManifestJob {
   status: JobStatus;
   cancelRequested: boolean;
   assetIds: string[];
+  reviewCandidates?: boolean;
+  workerCount?: number;
   errorCode: string | null;
   errorMessage: string | null;
   retryable: boolean;
@@ -153,6 +159,7 @@ export interface ProjectManifest {
   projectId: string | null;
   webUrl: string | null;
   orchestrator: OrchestratorMode;
+  studio_type?: StudioType;
   stateRevision: number;
   storyboardRevision: number;
   groupId: string | null;
@@ -183,6 +190,7 @@ export interface ProjectGrantSummary {
 }
 
 export interface GatewayCapabilities {
+  supports_frame_candidate_review?: boolean;
   api_version: string;
   can_create_projects?: boolean;
   project_grants?: ProjectGrantSummary[];
@@ -239,6 +247,7 @@ export interface CreateProjectRequest {
   topic: string;
   aspect_ratio?: string;
   orchestrator?: OrchestratorMode;
+  studio_type?: StudioType;
   openai_agent_id?: string;
   muse_recipients?: string[];
   brief?: Record<string, unknown>;
@@ -249,6 +258,7 @@ export interface UpdateProjectRequest {
   description?: string;
   status?: ProjectStatus;
   orchestrator?: OrchestratorMode;
+  studio_type?: StudioType;
   openai_agent_id?: string;
   muse_recipients?: string[];
   expected_revision?: number;
@@ -261,6 +271,13 @@ export interface GatewayProject {
   topic: string;
   aspect_ratio: string;
   orchestrator: OrchestratorMode;
+  desk_operator?: {
+    credential_id: string | null;
+    credential_name: string | null;
+    agent_name: string | null;
+    model: string | null;
+  } | null;
+  studio_type?: StudioType;
   status: ProjectStatus;
   state_revision: number;
   storyboard_revision: number;
@@ -302,9 +319,12 @@ export interface CreateJobRequest {
   node_type: NodeType;
   prompt: string;
   duration_seconds?: number;
+  video_mode?: "frames" | "ingredients";
   aspect_ratio?: string;
   reference_asset_ids?: string[];
   preferred_agent?: string;
+  count?: number;
+  review_candidates?: boolean;
 }
 
 export interface GatewayJob {
@@ -316,6 +336,8 @@ export interface GatewayJob {
   status: JobStatus;
   idempotency_key: string;
   asset_ids: string[];
+  review_candidates?: boolean;
+  worker_count?: number;
   error_code: string | null;
   error_message: string | null;
   retryable: boolean;

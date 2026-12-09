@@ -10,11 +10,11 @@ DEFAULT_HTTPS_REPO="https://github.com/phuongdev89/muse-relay-agent.git"
 DEFAULT_SSH_REPO="git@github.com:phuongdev89/muse-relay-agent.git"
 DEFAULT_GH_SLUG="phuongdev89/muse-relay-agent"
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 SKILL_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 LOG_FILE="${MUSE_DESK_BOOTSTRAP_LOG:-${TMPDIR:-/tmp}/muse-desk-bootstrap-$$.log}"
 
-UPDATE_REPO=false
+FORCE_REBUILD=false
 RELAY_URL_ARG=""
 GATEWAY_ARG=""
 WORKSPACE_DIR_ARG=""
@@ -74,7 +74,7 @@ emit_basic_error() {
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --update)
-      UPDATE_REPO=true
+      FORCE_REBUILD=true
       shift
       ;;
     --relay-url)
@@ -214,7 +214,7 @@ elif is_muse_repo_dir "$MUSE_DESK_HOME"; then
 fi
 
 # 3b. If a pre-installed `desk` already exists on PATH and we still don't have REPO_DIR, resolve its repo
-if [ -z "$REPO_DIR" ] && command -v desk >/dev/null 2>&1; then
+if [ -z "$REPO_DIR" ] && [ -z "${MUSE_DESK_REPO_URL:-}" ] && command -v desk >/dev/null 2>&1; then
   EXISTING_DESK="$(command -v desk)"
   if [ -x "$EXISTING_DESK" ]; then
     RESOLVED_CLI="$(node -e '
@@ -293,15 +293,57 @@ if [ -z "$REPO_DIR" ]; then
   INSTALLED_NOW=true
 fi
 
-# 4. Optional update
-if [ "$UPDATE_REPO" = "true" ] && [ -d "$REPO_DIR/.git" ]; then
-  if (cd "$REPO_DIR" && GIT_TERMINAL_PROMPT=0 git pull --ff-only >>"$LOG_FILE" 2>&1); then
-    UPDATED_NOW=true
+# 4. Check the checkout's upstream before running production commands.
+UPDATE_STATUS="unavailable"
+DESK_COMMIT=""
+DESK_COMMIT_DATE=""
+DESK_RELEASE_TAG=""
+DESK_RELEASE_DATE=""
+DESK_WORKTREE_DIRTY=false
+if command -v git >/dev/null 2>&1 && [ -e "$REPO_DIR/.git" ]; then
+  desk_git() {
+    GIT_TERMINAL_PROMPT=0 git -C "$REPO_DIR" "$@"
+  }
+
+  BRANCH="$(desk_git symbolic-ref --quiet --short HEAD 2>/dev/null || true)"
+  REMOTE="$(desk_git config --get "branch.$BRANCH.remote" || true)"
+  if [ -n "$REMOTE" ] && desk_git fetch --prune --tags "$REMOTE" >>"$LOG_FILE" 2>&1; then
+    UPSTREAM="$(desk_git rev-parse --verify '@{upstream}' 2>/dev/null || true)"
+    if [ -n "$UPSTREAM" ]; then
+      if [ "$(desk_git rev-parse HEAD)" = "$UPSTREAM" ]; then
+        UPDATE_STATUS="current"
+      elif desk_git merge-base --is-ancestor "$UPSTREAM" HEAD; then
+        UPDATE_STATUS="ahead"
+      elif desk_git merge --ff-only "$UPSTREAM" >>"$LOG_FILE" 2>&1; then
+        UPDATED_NOW=true
+        UPDATE_STATUS="updated"
+      else
+        emit_node_error "update_blocked" \
+          "Desk has upstream changes, but Git could not fast-forward the checkout." \
+          '{"installHints":{"git":"Check tracked edits and branch divergence in the Desk checkout, then run bootstrap again."}}'
+        exit 1
+      fi
+    fi
+  fi
+  DESK_COMMIT="$(desk_git rev-parse HEAD)"
+  DESK_COMMIT_DATE="$(desk_git show -s --format=%cI HEAD)"
+  DESK_RELEASE_TAG="$(desk_git tag --points-at HEAD --list 'v[0-9]*' --list '[0-9]*' --sort=-version:refname | sed -n '1p')"
+  if [ -n "$DESK_RELEASE_TAG" ]; then
+    DESK_RELEASE_DATE="$(desk_git for-each-ref --format='%(taggerdate:iso-strict)' "refs/tags/$DESK_RELEASE_TAG")"
+  fi
+  if [ -n "$(desk_git status --porcelain --untracked-files=no)" ]; then
+    DESK_WORKTREE_DIRTY=true
   fi
 fi
 
-# 5. Install npm dependencies and build if needed
-if [ ! -d "$REPO_DIR/node_modules" ] || [ "$INSTALLED_NOW" = "true" ] || [ "$UPDATED_NOW" = "true" ]; then
+# 5. Install npm dependencies and rebuild when the source revision changes.
+BUILD_REVISION_FILE="$REPO_DIR/dist/.desk-build-revision"
+BUILT_COMMIT=""
+if [ -f "$BUILD_REVISION_FILE" ]; then
+  IFS= read -r BUILT_COMMIT < "$BUILD_REVISION_FILE" || true
+fi
+if [ ! -d "$REPO_DIR/node_modules" ] || [ "$INSTALLED_NOW" = "true" ] || [ "$UPDATED_NOW" = "true" ] ||
+   { [ -n "$BUILT_COMMIT" ] && [ "$BUILT_COMMIT" != "$DESK_COMMIT" ]; }; then
   if [ -f "$REPO_DIR/package-lock.json" ]; then
     if ! (cd "$REPO_DIR" && npm ci --prefer-offline --no-audit --no-fund >>"$LOG_FILE" 2>&1); then
       if ! (cd "$REPO_DIR" && npm install --no-audit --no-fund >>"$LOG_FILE" 2>&1); then
@@ -339,7 +381,9 @@ if [ ! -d "$REPO_DIR/node_modules" ] || [ "$INSTALLED_NOW" = "true" ] || [ "$UPD
   fi
 fi
 
-if [ ! -f "$REPO_DIR/dist/cli.js" ] || [ "$INSTALLED_NOW" = "true" ] || [ "$UPDATED_NOW" = "true" ]; then
+if [ ! -f "$REPO_DIR/dist/cli.js" ] || [ "$BUILT_COMMIT" != "$DESK_COMMIT" ] ||
+   [ "$FORCE_REBUILD" = "true" ] ||
+   [ -n "$(find "$REPO_DIR/src" "$REPO_DIR/package.json" "$REPO_DIR/tsconfig.json" -type f -newer "$REPO_DIR/dist/cli.js" -print -quit 2>/dev/null)" ]; then
   if ! (cd "$REPO_DIR" && npm run build >>"$LOG_FILE" 2>&1); then
     LOG_TAIL="$(tail -n 25 "$LOG_FILE" 2>/dev/null || true)"
     LOG_TAIL="$LOG_TAIL" REPO_DIR="$REPO_DIR" node -e '
@@ -355,6 +399,7 @@ if [ ! -f "$REPO_DIR/dist/cli.js" ] || [ "$INSTALLED_NOW" = "true" ] || [ "$UPDA
     '
     exit 1
   fi
+  printf '%s\n' "$DESK_COMMIT" > "$BUILD_REVISION_FILE"
 fi
 
 chmod +x "$REPO_DIR/dist/cli.js"
@@ -472,10 +517,17 @@ BIN_DIR="$BIN_DIR" \
 ORIGINAL_PATH="$ORIGINAL_PATH" \
 INSTALLED_NOW="$INSTALLED_NOW" \
 UPDATED_NOW="$UPDATED_NOW" \
+UPDATE_STATUS="$UPDATE_STATUS" \
+DESK_COMMIT="$DESK_COMMIT" \
+DESK_COMMIT_DATE="$DESK_COMMIT_DATE" \
+DESK_RELEASE_TAG="$DESK_RELEASE_TAG" \
+DESK_RELEASE_DATE="$DESK_RELEASE_DATE" \
+DESK_WORKTREE_DIRTY="$DESK_WORKTREE_DIRTY" \
 node -e '
   const fs = require("fs");
   const path = require("path");
 
+  const pkg = JSON.parse(fs.readFileSync(path.join(process.env.REPO_DIR, "package.json"), "utf8"));
   const show = JSON.parse(process.env.CONFIG_JSON);
   const cfg = show.config;
   const configPath = show.configPath;
@@ -500,7 +552,7 @@ node -e '
   const needsCredential = cfg.gatewayMode === "http" && !hasToken;
   const needsRelayUrl = cfg.gatewayMode === "http" && cfg.relayUrl === "http://localhost:8787";
   const normDir = (d) => {
-    let s = d.replace(/\\+$/, "");
+    let s = d;
     if (process.platform === "win32") {
       const m = /^\/([a-zA-Z])\/(.*)$/.exec(s);
       if (m) s = `${m[1].toUpperCase()}:/${m[2]}`;
@@ -527,6 +579,13 @@ node -e '
     repoDir: process.env.REPO_DIR,
     installedNow: process.env.INSTALLED_NOW === "true",
     updatedNow: process.env.UPDATED_NOW === "true",
+    updateStatus: process.env.UPDATE_STATUS,
+    version: pkg.version,
+    commit: process.env.DESK_COMMIT || null,
+    commitDate: process.env.DESK_COMMIT_DATE || null,
+    releaseTag: process.env.DESK_RELEASE_TAG || null,
+    releaseDate: process.env.DESK_RELEASE_DATE || null,
+    worktreeDirty: process.env.DESK_WORKTREE_DIRTY === "true",
     pathReady,
     configPath,
     configCreated: process.env.CONFIG_CREATED === "true",

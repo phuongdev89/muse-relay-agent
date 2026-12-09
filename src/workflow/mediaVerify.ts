@@ -186,6 +186,7 @@ export interface DownloadVerifyRegisterOptions {
   jobId: string | null;
   nodeType?: NodeType;
   remoteAsset?: GatewayAsset;
+  candidate?: boolean;
 }
 
 /**
@@ -227,7 +228,9 @@ export async function downloadVerifyAndRegisterAsset(
     assetMeta.kind,
   );
   const relPath =
-    sceneId && nodeType
+    sceneId && nodeType && options.candidate
+      ? `assets/${sceneId}/candidates/${nodeType}-${assetId}${ext}`
+      : sceneId && nodeType
       ? `assets/${sceneId}/${nodeType}${ext}`
       : sceneId
         ? `assets/${sceneId}/${assetId}${ext}`
@@ -267,7 +270,7 @@ export async function downloadVerifyAndRegisterAsset(
     sceneId,
     jobId,
     kind: assetMeta.kind,
-    nodeType,
+    nodeType: options.candidate ? undefined : nodeType,
     relativePath: relPath,
     contentType,
     expectedSha256,

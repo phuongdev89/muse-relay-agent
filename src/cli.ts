@@ -11,6 +11,7 @@ import { runExportCommand } from "./commands/export.js";
 import { runGroupCommand } from "./commands/group.js";
 import { runInitCommand } from "./commands/init.js";
 import { runPlanCommand } from "./commands/plan.js";
+import { runSelectFrameCommand } from "./commands/selectFrame.js";
 import { runResumeCommand } from "./commands/resume.js";
 import { runRetryCommand } from "./commands/retry.js";
 import { runStatusCommand } from "./commands/status.js";
@@ -48,6 +49,7 @@ function getTopLevelHelp(): Record<string, unknown> {
       plan: "Inspect capabilities, upload refs, write storyboard/*, and sync PUT /storyboard (--scenes-file, --force)",
       status: "Show workspace manifest status, optionally --sync with Relay snapshot",
       resume: "Recover crashed intents, sync Relay snapshot, dispatch/poll remaining scene jobs, download & verify assets (--sync-only, --poll-interval-ms, --timeout-ms)",
+      "select-frame": "Approve one reviewed keyframe candidate (--job, --asset)",
       retry: "Retry a failed/cancelled scene node with a new idempotency key (--scene, --node, --poll-interval-ms, --timeout-ms, --no-wait)",
       group: "Manage project groups: create | link | info | update | send | messages",
       export: "Assemble timeline with FFmpeg, mix audio & subtitles, verify with ffprobe, write qa-report.json, and upload final.mp4 (--fps, --skip-upload)",
@@ -94,6 +96,9 @@ export async function runCli(argv: string[]): Promise<number> {
         break;
       case "resume":
         data = await runResumeCommand(commandArgs);
+        break;
+      case "select-frame":
+        data = await runSelectFrameCommand(commandArgs);
         break;
       case "retry":
         data = await runRetryCommand(commandArgs);

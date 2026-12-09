@@ -7,6 +7,7 @@ import {
   writeManifest,
 } from "../manifest.js";
 import type {
+  CreateJobRequest,
   GatewayCapabilities,
   GatewayJob,
   ManifestJob,
@@ -30,6 +31,7 @@ export interface OrchestrateOptions {
   keyframes?: boolean;
   /** When true, dispatch and download only `start`/`end` keyframes and stop before `video`. */
   keyframesOnly?: boolean;
+  reviewCandidates?: boolean;
   /** Optional hook/limit on transient createJob retries (default: 4). */
   maxCreateRetries?: number;
 }
@@ -42,6 +44,48 @@ export interface OrchestrateResult {
   failedJobs: ManifestJob[];
   cancelledJobs: ManifestJob[];
   timedOut: boolean;
+}
+
+/** Classifies `invalid_params` error messages and returns a payload patch if auto-fixable. */
+export function classifyAndFixInvalidParams(
+  payload: CreateJobRequest,
+  errorMessage: string | null | undefined,
+  verifiedFrameAssetIds?: string[],
+): { fixable: boolean; patch?: Partial<CreateJobRequest> } {
+  const msg = (errorMessage ?? "").toLowerCase();
+  if (!msg) return { fixable: false };
+  if (
+    payload.job_type === "video" &&
+    (msg.includes("max 2") || (msg.includes("frames") && msg.includes("reference")))
+  ) {
+    if (
+      !verifiedFrameAssetIds ||
+      verifiedFrameAssetIds.length !== 2 ||
+      verifiedFrameAssetIds[0] === verifiedFrameAssetIds[1]
+    ) {
+      return { fixable: false };
+    }
+    return {
+      fixable: true,
+      patch: {
+        video_mode: "frames",
+        reference_asset_ids: verifiedFrameAssetIds.slice(0, 2),
+      },
+    };
+  }
+  if (
+    payload.job_type === "video" &&
+    (msg.includes("max 5") || (msg.includes("ingredients") && msg.includes("reference")))
+  ) {
+    return {
+      fixable: true,
+      patch: {
+        video_mode: "ingredients",
+        reference_asset_ids: (payload.reference_asset_ids ?? []).slice(0, 5),
+      },
+    };
+  }
+  return { fixable: false };
 }
 
 /** Returns required node types in dependency order for a scene. */
@@ -168,6 +212,7 @@ export async function dispatchAndPollSceneJobs(
 
   const dispatchedJobIds: string[] = [];
   const downloadedAssets: string[] = [];
+  const invalidParamsRetriedNodes = new Set<string>();
   const projectId = manifest.projectId;
   let timedOut = false;
 
@@ -188,11 +233,22 @@ export async function dispatchAndPollSceneJobs(
           sceneId: job.sceneId,
           jobId: job.jobId,
           nodeType: job.nodeType,
+          candidate: job.reviewCandidates,
         });
         downloadedAssets.push(relativePath);
         manifest = await readManifest(workspaceDir);
       }
     }
+
+    let frameReviewPending = manifest.scenes.some((scene) =>
+      (["start", "end"] as const).some((nodeType) => {
+        const job = getLatestJobForNode(manifest, scene.id, nodeType);
+        return job?.reviewCandidates && (
+          job.status === "queued" || job.status === "running" ||
+          (job.status === "succeeded" && !isNodeLocallyVerified(manifest, scene, nodeType))
+        );
+      }),
+    );
 
     // 2. Dispatch any ready nodes whose dependencies are satisfied
     for (const scene of manifest.scenes) {
@@ -205,6 +261,11 @@ export async function dispatchAndPollSceneJobs(
           continue;
         }
 
+        if (nodeType === "end" && manifest.brief.studioType !== "ingredients" &&
+            !isNodeLocallyVerified(manifest, scene, "start")) {
+          continue;
+        }
+
         // Enforce dependency order: `video` waits for `start` & `end` when enabled
         if (nodeType === "video") {
           const prereqsReady = requiredNodes
@@ -212,6 +273,8 @@ export async function dispatchAndPollSceneJobs(
             .every((prereq) => isNodeLocallyVerified(manifest, scene, prereq));
           if (!prereqsReady) continue;
         }
+
+        if (nodeType !== "video" && frameReviewPending) continue;
 
         const job = await dispatchSingleNodeJob({
           workspaceDir,
@@ -222,8 +285,10 @@ export async function dispatchAndPollSceneJobs(
           nodeType,
           capabilities,
           maxCreateRetries: options.maxCreateRetries,
+          reviewCandidates: options.reviewCandidates,
         });
         dispatchedJobIds.push(job.id);
+        if (job.review_candidates) frameReviewPending = true;
         manifest = await readManifest(workspaceDir);
       }
     }
@@ -251,6 +316,59 @@ export async function dispatchAndPollSceneJobs(
       );
       if (hasJobChanged(active, updatedJob)) {
         await reconcileJob(workspaceDir, updatedJob);
+        if (
+          updatedJob.status === "failed" &&
+          updatedJob.error_code === "invalid_params"
+        ) {
+          const nodeKey = `${updatedJob.scene_id}:${updatedJob.node_type}`;
+          const scene = manifest.scenes.find((s) => s.id === updatedJob.scene_id);
+          if (scene && !invalidParamsRetriedNodes.has(nodeKey)) {
+            const basePayload = buildCreateJobPayload(
+              manifest,
+              scene,
+              updatedJob.node_type,
+              capabilities,
+            );
+            const verifiedFrameIds = [scene.startImagePath, scene.endImagePath]
+              .map((relPath) =>
+                relPath
+                  ? Object.values(manifest.assets).find(
+                      (a) =>
+                        a.sceneId === scene.id &&
+                        a.relativePath === relPath &&
+                        a.verified,
+                    )?.assetId
+                  : undefined,
+              )
+              .filter((id): id is string => Boolean(id));
+            const classified = classifyAndFixInvalidParams(
+              basePayload,
+              updatedJob.error_message,
+              verifiedFrameIds,
+            );
+            if (classified.fixable && classified.patch) {
+              const fixedPayload: CreateJobRequest = {
+                ...basePayload,
+                ...classified.patch,
+              };
+              if (JSON.stringify(fixedPayload) !== JSON.stringify(basePayload)) {
+                invalidParamsRetriedNodes.add(nodeKey);
+                const retried = await dispatchSingleNodeJob({
+                  workspaceDir,
+                  client,
+                  projectId,
+                  manifest,
+                  scene,
+                  nodeType: updatedJob.node_type,
+                  capabilities,
+                  payloadOverride: fixedPayload,
+                  maxCreateRetries: options.maxCreateRetries,
+                });
+                dispatchedJobIds.push(retried.id);
+              }
+            }
+          }
+        }
       }
     }
   }
@@ -282,6 +400,7 @@ export interface DispatchSingleNodeJobOptions {
   scene: ManifestScene;
   nodeType: NodeType;
   capabilities?: GatewayCapabilities;
+  payloadOverride?: CreateJobRequest;
   idempotencyKey?: string;
   maxCreateRetries?: number;
 }
@@ -292,15 +411,18 @@ export interface DispatchSingleNodeJobOptions {
  * the resulting `GatewayJob` into `project.json`.
  */
 export async function dispatchSingleNodeJob(
-  options: DispatchSingleNodeJobOptions,
+  options: DispatchSingleNodeJobOptions & { reviewCandidates?: boolean },
 ): Promise<GatewayJob> {
   const { workspaceDir, client, projectId, manifest, scene, nodeType } = options;
-  const payload = buildCreateJobPayload(
-    manifest,
-    scene,
-    nodeType,
-    options.capabilities,
-  );
+  const payload =
+    options.payloadOverride ??
+    buildCreateJobPayload(
+      manifest,
+      scene,
+      nodeType,
+      options.capabilities,
+      options.reviewCandidates,
+    );
   const idempotencyKey =
     options.idempotencyKey ??
     createIdempotencyKey(`job-${scene.id}-${nodeType}`);
@@ -310,6 +432,7 @@ export async function dispatchSingleNodeJob(
     idempotencyKey,
     sceneId: scene.id,
     nodeType,
+    reviewCandidates: payload.review_candidates,
     payload,
   });
 

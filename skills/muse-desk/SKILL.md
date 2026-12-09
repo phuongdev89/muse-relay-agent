@@ -8,7 +8,7 @@ description: Orchestrate end-to-end local video production with Muse Relay using
 Use this skill whenever the user asks to plan, produce, resume, troubleshoot, or export a video project with Muse Relay via the `desk` (or `muse-desk`) CLI.
 
 **Binary & output contract:**
-- Always run **Step 0 (`scripts/bootstrap.sh`)** first. It checks prerequisites (`node >= 22`, `npm`, `ffmpeg`, `ffprobe`), automatically clones/builds `muse-relay-agent` if `desk` is not yet installed, links `desk` / `muse-desk` into `~/.local/bin`, initializes a single `0600` `~/.config/muse-desk/config.yaml` (if missing), checks token availability (`MUSE_DESK_TOKEN`, `.env`, or `config.yaml`), and outputs JSON with `deskBin`.
+- Always run **Step 0 (`scripts/bootstrap.sh`)** first. It checks prerequisites (`node >= 22`, `npm`, `ffmpeg`, `ffprobe`), checks the tracking branch and fast-forwards when an update is available, clones/builds `muse-relay-agent` when needed, links `desk` / `muse-desk` into `~/.local/bin`, initializes a single `0600` `~/.config/muse-desk/config.yaml` (if missing), checks token availability (`MUSE_DESK_TOKEN`, `.env`, or `config.yaml`), and outputs JSON with `deskBin`.
 - Use the `deskBin` returned by `bootstrap.sh` (typically `desk` if on `PATH`, or `~/.local/bin/desk`) for all subsequent commands.
 - Every CLI command outputs a single JSON object to stdout (`{ "ok": true, "command": "...", ... }` on success, or `{ "ok": false, "command": "...", "error": { "code": "...", "message": "..." } }` on failure with exit code `1`).
 - Pass `--compact` if you want single-line JSON output.
@@ -18,7 +18,7 @@ Use this skill whenever the user asks to plan, produce, resume, troubleshoot, or
 
 ## Core Guardrails (Always Enforce)
 
-1. **Bootstrap before running CLI commands.** Always run `scripts/bootstrap.sh` (from this skill's directory) on first invocation so a fresh machine has the CLI, workspace root, and single `0600` `config.yaml` initialized automatically. On Windows, prefer `muse-desk` over `desk` (`C:\Windows\system32\desk.cpl` precedes user `PATH` entries and can shadow `desk`).
+1. **Bootstrap before running CLI commands.** Always run `scripts/bootstrap.sh` (from this skill's directory) at the start of each skill invocation and before starting a new production, even when Desk is already installed. On Windows, prefer `muse-desk` over `desk` (`C:\Windows\system32\desk.cpl` precedes user `PATH` entries and can shadow `desk`).
 2. **Check capabilities before locking durations.** Never assume `8s` clips or start/end keyframes are supported. Always run `desk capabilities` (and let `desk plan` validate against `/capabilities`) before finalizing scene durations.
 3. **Never store or paste credentials in chat or workspace files.** Bearer tokens belong only in `MUSE_DESK_TOKEN` (shell or `.env`), the single `0600` `~/.config/muse-desk/config.yaml` (`token:`), or a keychain reference (`keychain-ref`). Never write tokens into `project.json`, `storyboard/*`, or agent messages.
 4. **Keep Relay as the job & asset authority; keep `project.json` as the local manifest.** Do not hand-edit `project.json` to mark jobs succeeded or assets downloaded—let `desk resume`, `desk retry`, and `desk status --sync` reconcile state atomically.
@@ -49,8 +49,10 @@ bash <skill-dir>/scripts/bootstrap.sh
 
 Parse the single JSON object printed to stdout:
 - If `ok` is `false`:
-  - Stop and show the user `error.message` and `error.details.installHints` (for example, installing `node >= 22`, `ffmpeg`/`ffprobe`, `git`, or setting `MUSE_DESK_REPO_URL` if the repository is private and needs an authenticated clone URL).
-- Save `DESK_BIN` from `deskBin` (use `desk` directly if `pathReady: true`, or the absolute `deskBin` path such as `~/.local/bin/desk` if `pathReady: false`).
+  - Stop and show the user `error.message` and any `error.details.installHints` (for example, installing `node >= 22`, `ffmpeg`/`ffprobe`, `git`, or setting `MUSE_DESK_REPO_URL` if the repository is private and needs an authenticated clone URL).
+- Use the absolute `deskBin` from the result for subsequent commands.
+- Follow the workflow file at `<repoDir>/skills/muse-desk/SKILL.md` and its bundled references for the rest of this run, including when this copy of the skill was installed separately.
+- Tell the owner in the current conversation which Desk version is running as soon as bootstrap succeeds. Include `version`, the short `commit`, and `releaseDate` with the `releaseTag` when available. If `releaseDate` is null, say that the release date is unavailable and label `commitDate` as the commit date. Report whether Desk updated or whether `updateStatus` is `unavailable` because the upstream could not be verified. Mention local edits when `worktreeDirty` is true.
 - Check `needsCredential` and `configPermissionsOk`:
   - If `configPermissionsOk` is `false`: tell the user to run `chmod 600 <configPath>` before proceeding.
   - If `needsCredential` is `true` (`gatewayMode: "http"` and no token yet):
@@ -99,6 +101,8 @@ desk init \
   --style "stylized 3D animation" \
   --ref ./fox-ref.png
 ```
+
+Set `MUSE_DESK_AGENT_NAME` and `MUSE_DESK_AGENT_MODEL` in the environment for `desk init` using the actual host and model of the agent running this production. For example, use `MUSE_DESK_AGENT_NAME=Antigravity MUSE_DESK_AGENT_MODEL="Gemini Hydrogen 4 Low"` only when this is the current agent and model. Omit each value that the runtime cannot confirm.
 
 Useful flags:
 - `--ref <file>`: repeat for multiple reference images; files are copied into `refs/` with workspace-relative paths saved in `project.json`. **Mandatory for multi-scene projects with recurring characters or environments (≥ 2 scenes):** provide at least 1 canonical reference image in `refs/` before `init` (or generate/select a sample keyframe first and pass `--ref`) so `reference_asset_ids` is never `[]`.
@@ -166,20 +170,38 @@ Rules when working with groups:
 
 ### Step 5: Execute & Recover (`desk resume`) — Two-Phase Visual QA Gate
 
-**Phase 5A — Keyframes Only & Keyframe QA Gate:**
-```bash
-desk resume --workspace ./my-project --keyframes-only --poll-interval-ms 2000 --timeout-ms 900000
-```
-Inspect every `start` and `end` keyframe directly before dispatching `video` jobs:
-- Action relation matches brief (who chases, who flees; no head-on facing reversal)?
-- `screen_direction` matches adjacent scenes?
-- Character appearance, collar/props, and scale match `--ref` and `aspect_ratio`?
-If any check fails, update prompts (`desk plan --force`) and run `desk retry --workspace ./my-project --scene <id> --node <start|end>`.
+**Phase 5A — Generate and review keyframe candidates**
 
-**Phase 5B — Video Dispatch & Clip Motion QA Gate (≥ 2 fps):**
+For Start–End Frames projects, run:
+
 ```bash
-desk resume --workspace ./my-project --poll-interval-ms 2000 --timeout-ms 900000
+desk resume --workspace ./my-project --keyframes-only --review-candidates --poll-interval-ms 2000 --timeout-ms 900000
 ```
+
+Desk requests up to four available image agents for each keyframe. Each assigned agent receives the same shot prompt and references. Review the actual images in `frameCandidates[].assets` and compare candidates for the same scene and node:
+
+- Does the action match the brief, including who chases or flees?
+- Does the screen direction match the adjacent scenes?
+- Do the character appearance, props, scale, and framing match the reference and project aspect ratio?
+
+Approve exactly one suitable candidate for the node using its `jobId` and `assetId`:
+
+```bash
+desk select-frame --workspace ./my-project --job <jobId> --asset <assetId>
+```
+
+Repeat Phase 5A until all Start and End keyframes are approved. Desk uses the approved Start as a reference for End. If every candidate fails QA, update the prompt with `desk plan --force` as needed, then regenerate that node with `desk retry --workspace ./my-project --scene <id> --node <start|end> --review-candidates` and review the new candidates. If fewer than four agents participated, report the actual worker count to the owner.
+
+For Ingredients projects, follow the existing reference-image workflow without `--review-candidates`.
+
+**Phase 5B — Video Dispatch & Clip Motion QA Gate (≥ 2 fps)**
+
+For Start–End Frames projects, keep the review gate enabled when resuming video generation:
+
+```bash
+desk resume --workspace ./my-project --review-candidates --poll-interval-ms 2000 --timeout-ms 900000
+```
+
 Before `export`, extract a contact sheet at **≥ 2 fps** (`0.5s`/tile) for every `video.mp4` and check for mid-clip character overlap/position swap, actual `ffprobe` duration vs `durationSeconds`, and end-of-clip distortion. Never rely solely on `qaReport.passed === true` as proof of visual content quality.
 
 **Crash & network-drop recovery:**

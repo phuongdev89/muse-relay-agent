@@ -332,6 +332,20 @@ test("Crash recovery replays pending create_job intent to same job_id and retryS
       remainingFailures: 1,
     });
 
+    const createJob = client.createJob.bind(client);
+    client.createJob = async (projectId, request, key) => {
+      if (request.node_type === "end") {
+        const current = await readManifest(ws);
+        const start = Object.values(current.assets).find(
+          (asset) => asset.sceneId === request.scene_id &&
+            asset.verified && asset.relativePath === `assets/${request.scene_id}/start.png`,
+        );
+        assert.ok(start, "End must wait for the verified Start frame");
+        assert.equal(request.reference_asset_ids?.[0], start.assetId);
+      }
+      return createJob(projectId, request, key);
+    };
+
     const resumed = await resumeProject({
       workspaceDir: ws,
       client,
@@ -433,6 +447,69 @@ test("orchestrator can dispatch directly when supports_start_end_frames=false an
     assert.equal(badCmd.exitCode, 1);
     assert.equal(badCmd.json.ok, false);
     assert.equal((badCmd.json.error as { code: string }).code, "unknown_command");
+  } finally {
+    await rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test("frame review queues four alternatives for one node and waits for selection before End", async () => {
+  const tmp = await makeTempDir("desk-frame-review-");
+  try {
+    const workspaceDir = path.join(tmp, "project");
+    const statePath = path.join(tmp, "mock.json");
+    const client = new MockDeskGatewayClient({ statePath, pollsToComplete: 1, useFfmpeg: true });
+    await initWorkspace(workspaceDir, {
+      title: "Frame Review",
+      topic: "Lantern",
+      summary: "16 seconds",
+      targetDurationSeconds: 16,
+      aspectRatio: "16:9",
+      referenceFiles: [],
+      createdAt: new Date().toISOString(),
+    });
+    const project = await client.createProject({ name: "Frame Review", topic: "Lantern" });
+    const { reconcileProjectSnapshot } = await import("../src/manifest.js");
+    await reconcileProjectSnapshot(workspaceDir, project);
+    await planProject({ workspaceDir, client });
+
+    const options = { workspaceDir, client, reviewCandidates: true, keyframesOnly: true, pollIntervalMs: 50 };
+    const caps = await client.getCapabilities();
+    await assert.rejects(
+      dispatchAndPollSceneJobs({
+        ...options, capabilities: { ...caps, supports_frame_candidate_review: false },
+      }),
+      /Update the Relay Gateway/,
+    );
+    assert.equal((await client.listJobs(project.id)).items.length, 0);
+    const start = await dispatchAndPollSceneJobs(options);
+    assert.equal(start.dispatchedJobIds.length, 1);
+    assert.equal(start.manifest.scenes[0]?.startImagePath, undefined);
+    const job = start.manifest.jobs[start.dispatchedJobIds[0]!]!;
+    assert.equal(job.nodeType, "start");
+    assert.equal(job.workerCount, 4);
+    assert.equal(job.assetIds.length, 4);
+    assert.equal(new Set(start.downloadedAssets).size, 4);
+    assert.deepEqual((await dispatchAndPollSceneJobs(options)).dispatchedJobIds, []);
+
+    const chosen = job.assetIds[2]!;
+    const selected = await runCliJson([
+      "select-frame", "--workspace", workspaceDir, "--gateway", "mock", "--mock-state", statePath,
+      "--job", job.jobId, "--asset", chosen,
+    ]);
+    assert.equal(selected.exitCode, 0, JSON.stringify(selected.json));
+    assert.equal(selected.json.path, start.manifest.assets[chosen]?.relativePath);
+
+    const create = client.createJob.bind(client);
+    client.createJob = (projectId, payload, key) => {
+      assert.equal(payload.node_type, "end");
+      assert.equal(payload.count, 4);
+      assert.equal(payload.reference_asset_ids?.[0], chosen);
+      return create(projectId, payload, key);
+    };
+    const end = await dispatchAndPollSceneJobs(options);
+    assert.equal(end.dispatchedJobIds.length, 1);
+    assert.equal(end.manifest.jobs[end.dispatchedJobIds[0]!]?.assetIds.length, 4);
+    assert.equal(end.manifest.scenes[0]?.endImagePath, undefined);
   } finally {
     await rm(tmp, { recursive: true, force: true });
   }

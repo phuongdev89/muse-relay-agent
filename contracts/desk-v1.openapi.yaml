@@ -51,6 +51,8 @@ paths:
       tags: [Projects]
       parameters:
         - $ref: "#/components/parameters/IdempotencyKeyOptional"
+        - $ref: "#/components/parameters/DeskAgent"
+        - $ref: "#/components/parameters/DeskModel"
       requestBody:
         required: true
         content:
@@ -108,6 +110,9 @@ paths:
       operationId: updateProject
       summary: Update project metadata, status, or orchestrator ownership
       tags: [Projects]
+      parameters:
+        - $ref: "#/components/parameters/DeskAgent"
+        - $ref: "#/components/parameters/DeskModel"
       requestBody:
         required: true
         content:
@@ -272,6 +277,42 @@ paths:
           $ref: "#/components/responses/NotFound"
         "429":
           $ref: "#/components/responses/RateLimited"
+        default:
+          $ref: "#/components/responses/ErrorDefault"
+
+  /projects/{id}/jobs/{job_id}/selection:
+    parameters:
+      - $ref: "#/components/parameters/ProjectId"
+      - $ref: "#/components/parameters/JobId"
+    put:
+      operationId: selectFrame
+      summary: Approve a keyframe candidate from a completed review job
+      tags: [Jobs]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [asset_id]
+              properties:
+                asset_id:
+                  type: string
+      responses:
+        "200":
+          description: Candidate approved
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [asset_id]
+                properties:
+                  asset_id:
+                    type: string
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
         default:
           $ref: "#/components/responses/ErrorDefault"
 
@@ -686,6 +727,20 @@ components:
         type: string
         minLength: 8
         maxLength: 128
+    DeskAgent:
+      name: X-Desk-Agent
+      in: header
+      description: Display name of the desktop agent reported by the client
+      schema:
+        type: string
+        maxLength: 128
+    DeskModel:
+      name: X-Desk-Model
+      in: header
+      description: Model used by the desktop agent as reported by the client
+      schema:
+        type: string
+        maxLength: 128
     IdempotencyKeyOptional:
       name: Idempotency-Key
       in: header
@@ -814,6 +869,8 @@ components:
         api_version:
           type: string
           example: "1.0.0"
+        supports_frame_candidate_review:
+          type: boolean
         orchestrators:
           type: array
           items:
@@ -1026,6 +1083,17 @@ components:
           type: string
         orchestrator:
           $ref: "#/components/schemas/OrchestratorMode"
+        desk_operator:
+          type: [object, "null"]
+          properties:
+            credential_id:
+              type: [string, "null"]
+            credential_name:
+              type: [string, "null"]
+            agent_name:
+              type: [string, "null"]
+            model:
+              type: [string, "null"]
         status:
           $ref: "#/components/schemas/ProjectStatus"
         state_revision:
@@ -1148,6 +1216,13 @@ components:
             type: string
         preferred_agent:
           type: string
+        count:
+          type: integer
+          minimum: 1
+          description: Number of parallel outputs requested for the same image node.
+        review_candidates:
+          type: boolean
+          description: For Start-End Frames image jobs, request up to four distinct eligible workers and defer selection until QA approval.
 
     Job:
       type: object
@@ -1183,6 +1258,12 @@ components:
           type: array
           items:
             type: string
+        review_candidates:
+          type: boolean
+        worker_count:
+          type: integer
+          minimum: 1
+          maximum: 4
         error_code:
           type: [string, "null"]
         error_message:

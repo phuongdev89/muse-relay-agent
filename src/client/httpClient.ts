@@ -42,6 +42,8 @@ export interface HttpDeskGatewayClientOptions {
   token: string;
   timeoutMs?: number;
   fetchImpl?: typeof fetch;
+  agentName?: string;
+  agentModel?: string;
 }
 
 const DEFAULT_TIMEOUT_MS = 30_000;
@@ -55,6 +57,7 @@ const VALID_SCENE_ROLES = new Set<SceneRole>(["hook", "setup", "body", "reward"]
 // ---------------------------------------------------------------------------
 
 interface RelayCapabilitiesResponse {
+  supports_frame_candidate_review?: boolean;
   can_create_projects?: boolean;
   projects?: ProjectGrantSummary[];
   media?: Array<"image" | "video">;
@@ -82,6 +85,7 @@ interface RelayScene {
   videoPrompt?: string;
   scaleAnchorDesc?: string;
   stateChange?: string;
+  referenceAssetIds?: string[];
 }
 
 interface RelayProject {
@@ -92,6 +96,7 @@ interface RelayProject {
   openai_agent_id?: string;
   state_revision: number;
   orchestrator: "desk" | "cinema_manager";
+  desk_operator?: GatewayProject["desk_operator"];
   state?: {
     topic?: string;
     topicInput?: string;
@@ -121,7 +126,9 @@ interface RelayJob {
   status: "queued" | "running" | "succeeded" | "failed" | "cancelled";
   cancellation_requested: boolean;
   result_asset_ids: string[];
-  error: { code: string; retryable: boolean } | null;
+  review_candidates?: boolean;
+  worker_count?: number;
+  error: { code: string; message?: string; retryable: boolean } | null;
   created_at: string;
   updated_at: string;
 }
@@ -178,6 +185,8 @@ export class HttpDeskGatewayClient implements DeskGatewayClient {
   private readonly token: string;
   private readonly timeoutMs: number;
   private readonly fetchImpl: typeof fetch;
+  private readonly agentName?: string;
+  private readonly agentModel?: string;
 
   constructor(options: HttpDeskGatewayClientOptions) {
     if (!options.baseUrl.trim()) {
@@ -194,6 +203,8 @@ export class HttpDeskGatewayClient implements DeskGatewayClient {
     this.token = options.token.trim();
     this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     this.fetchImpl = options.fetchImpl ?? globalThis.fetch;
+    this.agentName = (options.agentName ?? process.env.MUSE_DESK_AGENT_NAME)?.trim();
+    this.agentModel = (options.agentModel ?? process.env.MUSE_DESK_AGENT_MODEL)?.trim();
   }
 
   async getCapabilities(): Promise<GatewayCapabilities> {
@@ -229,6 +240,7 @@ export class HttpDeskGatewayClient implements DeskGatewayClient {
     return {
       api_version: "1.0.0",
       can_create_projects: Boolean(raw.can_create_projects),
+      supports_frame_candidate_review: raw.supports_frame_candidate_review === true,
       project_grants: Array.isArray(raw.projects) ? raw.projects : [],
       orchestrators: ["desk", "cinema_manager"],
       available_agents: availableAgents,
@@ -265,6 +277,9 @@ export class HttpDeskGatewayClient implements DeskGatewayClient {
         ? { description: request.description.trim().slice(0, 500) }
         : {}),
       orchestrator: request.orchestrator ?? "desk",
+      ...(request.studio_type
+        ? { tool_id: request.studio_type === "ingredients" ? "ingredients" : "cinemaflow" }
+        : {}),
       ...(request.openai_agent_id
         ? { openai_agent_id: request.openai_agent_id }
         : {}),
@@ -380,7 +395,11 @@ export class HttpDeskGatewayClient implements DeskGatewayClient {
       ...(request.duration_seconds !== undefined
         ? { duration_seconds: request.duration_seconds }
         : {}),
-      count: 1,
+      ...(request.job_type === "video" && request.video_mode
+        ? { video_mode: request.video_mode }
+        : {}),
+      count: request.count ?? 1,
+      ...(request.review_candidates ? { review_candidates: true } : {}),
     };
     const accepted = await this.requestJson<{ job_id: string }>(
       "POST",
@@ -397,6 +416,7 @@ export class HttpDeskGatewayClient implements DeskGatewayClient {
       status: "queued",
       idempotency_key: idempotencyKey,
       asset_ids: [],
+      ...(request.review_candidates ? { review_candidates: true } : {}),
       error_code: null,
       error_message: null,
       retryable: false,
@@ -434,6 +454,13 @@ export class HttpDeskGatewayClient implements DeskGatewayClient {
       `/projects/${encodeURIComponent(projectId)}/jobs/${encodeURIComponent(jobId)}`,
     );
     return mapRelayJob(res.job);
+  }
+
+  async selectFrame(projectId: string, jobId: string, assetId: string): Promise<void> {
+    await this.requestJson(
+      "PUT", `/projects/${encodeURIComponent(projectId)}/jobs/${encodeURIComponent(jobId)}/selection`,
+      { body: { asset_id: assetId } },
+    );
   }
 
   async cancelJob(projectId: string, jobId: string): Promise<GatewayJob> {
@@ -721,6 +748,11 @@ export class HttpDeskGatewayClient implements DeskGatewayClient {
       Accept: options.accept,
       ...(options.headers ?? {}),
     };
+    if ((method === "POST" && route === "/projects") ||
+        (method === "PATCH" && /^\/projects\/[^/]+$/.test(route))) {
+      if (this.agentName) headers["X-Desk-Agent"] = this.agentName;
+      if (this.agentModel) headers["X-Desk-Model"] = this.agentModel;
+    }
     if (options.idempotencyKey) {
       headers["Idempotency-Key"] = options.idempotencyKey;
     }
@@ -878,6 +910,12 @@ function mapRelayProject(project: RelayProject, originBase: string): GatewayProj
     topic,
     aspect_ratio: aspectRatio,
     orchestrator: project.orchestrator,
+    ...(project.desk_operator !== undefined ? { desk_operator: project.desk_operator } : {}),
+    ...(project.tool_id === "ingredients"
+      ? { studio_type: "ingredients" as const }
+      : project.tool_id === "cinemaflow"
+        ? { studio_type: "start_end_frames" as const }
+        : {}),
     status: project.status === "done" ? "done" : "active",
     state_revision: project.state_revision,
     storyboard_revision: project.state_revision,
@@ -926,6 +964,9 @@ function mapRelaySceneToStoryboardScene(
     ...(nonEmptyStr(scene.stateChange)
       ? { state_change: scene.stateChange }
       : {}),
+    ...(Array.isArray(scene.referenceAssetIds)
+      ? { reference_asset_ids: scene.referenceAssetIds }
+      : {}),
   };
 }
 
@@ -941,6 +982,9 @@ function mapStoryboardSceneToRelay(scene: StoryboardScene): RelayScene {
     videoPrompt: scene.video_prompt,
     scaleAnchorDesc: scene.scale_anchor_desc ?? "",
     stateChange: scene.state_change ?? "",
+    ...(Array.isArray(scene.reference_asset_ids) && scene.reference_asset_ids.length > 0
+      ? { referenceAssetIds: scene.reference_asset_ids }
+      : {}),
   };
 }
 
@@ -958,8 +1002,9 @@ function mapRelayJob(job: RelayJob): GatewayJob {
     status: job.status,
     idempotency_key: "",
     asset_ids: Array.isArray(job.result_asset_ids) ? job.result_asset_ids : [],
+    ...(job.review_candidates ? { review_candidates: true, worker_count: job.worker_count } : {}),
     error_code: job.error?.code ?? null,
-    error_message: job.error?.code ?? null,
+    error_message: job.error?.message ?? job.error?.code ?? null,
     retryable: Boolean(job.error?.retryable),
     cancel_requested: Boolean(job.cancellation_requested),
     assigned_agent: null,

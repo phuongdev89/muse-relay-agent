@@ -228,6 +228,7 @@ export interface RecordIntentInput {
   idempotencyKey?: string;
   sceneId?: string;
   nodeType?: NodeType;
+  reviewCandidates?: boolean;
 }
 
 /**
@@ -266,6 +267,7 @@ export async function recordIntent(
     payloadHash,
     ...(input.sceneId ? { sceneId: input.sceneId } : {}),
     ...(input.nodeType ? { nodeType: input.nodeType } : {}),
+    ...(input.reviewCandidates ? { reviewCandidates: true } : {}),
     status: "pending",
     createdAt: now,
     updatedAt: now,
@@ -343,6 +345,9 @@ export async function reconcileProjectSnapshot(
   project: GatewayProject,
 ): Promise<ProjectManifest> {
   const manifest = await readManifest(workspaceDir);
+  if (project.studio_type) {
+    manifest.brief.studioType = project.studio_type;
+  }
   const existingById = new Map(manifest.scenes.map((s) => [s.id, s]));
 
   const mergedScenes: ManifestScene[] =
@@ -450,6 +455,9 @@ export async function reconcileJob(
     status: job.status,
     cancelRequested: job.cancel_requested,
     assetIds: [...job.asset_ids],
+    ...(job.review_candidates || existingJob?.reviewCandidates
+      ? { reviewCandidates: true, workerCount: job.worker_count ?? existingJob?.workerCount }
+      : {}),
     errorCode: job.error_code,
     errorMessage: job.error_message,
     retryable: job.retryable,

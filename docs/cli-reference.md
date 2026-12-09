@@ -308,7 +308,7 @@ desk status --workspace <dir> [--sync]
 Recover any pending crashed intents (`create_project`, `create_job`, `upload_asset`) using their saved `idempotencyKey`, sync the Relay snapshot, dispatch remaining scene nodes in dependency order (`start` & `end` before `video` when `supports_start_end_frames` is `true`), poll by `job_id`, and download/verify/register completed assets into `assets/<sceneId>/`.
 
 ```bash
-desk resume --workspace <dir> [--sync-only] [--poll-interval-ms <ms>] [--timeout-ms <ms>] [--no-keyframes]
+desk resume --workspace <dir> [--sync-only] [--poll-interval-ms <ms>] [--timeout-ms <ms>] [--no-keyframes] [--keyframes-only] [--review-candidates]
 ```
 
 | Flag | Default | Description |
@@ -317,6 +317,8 @@ desk resume --workspace <dir> [--sync-only] [--poll-interval-ms <ms>] [--timeout
 | `--poll-interval-ms <ms>` | `capabilities.polling_interval_ms` (min `50`) | Polling interval in milliseconds. |
 | `--timeout-ms <ms>` | `900000` (15 min) | Overall polling timeout before returning `timedOut: true`. |
 | `--no-keyframes` | `false` | Dispatch `video` directly without `start`/`end` keyframe nodes. |
+| `--keyframes-only` | `false` | Generate keyframes and stop before dispatching video. |
+| `--review-candidates` | `false` | For Start–End Frames, queue one image node at a time with up to four distinct available workers. Inspect the candidates before selecting a frame. |
 
 **Output:**
 
@@ -348,13 +350,25 @@ desk resume --workspace <dir> [--sync-only] [--poll-interval-ms <ms>] [--timeout
 
 ---
 
+### `select-frame`
+
+Review the images in `frameCandidates[].assets` returned by `resume --review-candidates`. Use the reported `workerCount` to identify batches assigned to fewer than four workers.
+
+```bash
+desk select-frame --workspace <dir> --job <jobId> --asset <assetId>
+```
+
+This approves one verified candidate for the node on Relay and in the local workspace. Resume with `--review-candidates` to generate the next keyframe. End uses the approved Start as its first reference.
+
+---
+
 ### `retry`
 
 Intentionally retry a failed or cancelled scene node with a **brand-new `idempotencyKey`**. Always checks Relay first and rejects if a `queued` or `running` job is still active for `(scene, node)`.
 
 ```bash
 desk retry --workspace <dir> --scene <sceneId> [--node <start|end|video>] \
-  [--poll-interval-ms <ms>] [--timeout-ms <ms>] [--no-wait]
+  [--poll-interval-ms <ms>] [--timeout-ms <ms>] [--no-wait] [--review-candidates]
 ```
 
 | Flag | Default | Description |
@@ -364,6 +378,7 @@ desk retry --workspace <dir> --scene <sceneId> [--node <start|end|video>] \
 | `--poll-interval-ms <ms>` | `capabilities.polling_interval_ms` | Polling interval while waiting for job completion. |
 | `--timeout-ms <ms>` | `900000` | Polling timeout in milliseconds. |
 | `--no-wait` | `false` | Return immediately after dispatching without polling to completion. |
+| `--review-candidates` | `false` | Request another candidate batch for a Start–End Frames keyframe. Run `resume --review-candidates` to list its outputs. |
 
 **Output:**
 

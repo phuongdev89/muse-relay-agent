@@ -139,6 +139,8 @@ test("copied muse-desk skill bootstraps repo, CLI, and single 0600 config.yaml (
     const bootstrapEnv: Record<string, string> = {
       ...process.env,
       HOME: homeDir,
+      MUSE_DESK_HOME: path.join(homeDir, "desk-install"),
+      MUSE_DESK_BIN_DIR: path.join(homeDir, "desk-bin"),
       MUSE_DESK_REPO_URL: originDir,
       MUSE_DESK_SKIP_NPM_LINK: "1",
     };
@@ -161,6 +163,10 @@ test("copied muse-desk skill bootstraps repo, CLI, and single 0600 config.yaml (
     assert.equal(firstJson.ok, true);
     assert.equal(firstJson.command, "bootstrap");
     assert.equal(firstJson.installedNow, true);
+    assert.equal(firstJson.updateStatus, "current");
+    assert.match(String(firstJson.commit), /^[a-f0-9]{40}$/);
+    assert.ok(Number.isFinite(Date.parse(String(firstJson.commitDate))));
+    assert.equal(firstJson.releaseDate, null);
     assert.equal(firstJson.gatewayMode, "http");
     assert.equal(firstJson.credentialSource, "auto");
     assert.equal(firstJson.configCreated, true);
@@ -182,6 +188,16 @@ test("copied muse-desk skill bootstraps repo, CLI, and single 0600 config.yaml (
     const wsStat = await stat(String(firstJson.defaultWorkspaceDir));
     assert.equal(wsStat.isDirectory(), true);
 
+    const installedRepo = String(firstJson.repoDir);
+    const originPkgPath = path.join(originDir, "package.json");
+    const originPkg = JSON.parse(await readFile(originPkgPath, "utf8"));
+    originPkg.version = "9.9.9";
+    await writeFile(originPkgPath, JSON.stringify(originPkg));
+    await execFileAsync("git", ["add", "package.json"], { cwd: originDir });
+    await execFileAsync("git", ["commit", "-qm", "Update Desk"], { cwd: originDir });
+    await execFileAsync("git", ["tag", "-am", "Desk release", "v9.9.9"], { cwd: originDir });
+    const { stdout: nextCommit } = await execFileAsync("git", ["rev-parse", "HEAD"], { cwd: originDir });
+
     // 2. Simulate user filling relayUrl + token in that ONE config.yaml -> re-run bootstrap reports ready
     const existingYaml = await readFile(cfgPath, "utf8");
     const updatedYaml = existingYaml
@@ -196,6 +212,14 @@ test("copied muse-desk skill bootstraps repo, CLI, and single 0600 config.yaml (
     const secondJson = JSON.parse(secondRun.stdout) as Record<string, unknown>;
     assert.equal(secondJson.ok, true);
     assert.equal(secondJson.installedNow, false);
+    assert.equal(secondJson.updatedNow, true);
+    assert.equal(secondJson.updateStatus, "updated");
+    assert.equal(secondJson.version, "9.9.9");
+    assert.equal(secondJson.commit, nextCommit.trim());
+    assert.equal(secondJson.releaseTag, "v9.9.9");
+    assert.ok(Number.isFinite(Date.parse(String(secondJson.releaseDate))));
+    const builtRevision = await readFile(path.join(installedRepo, "dist", ".desk-build-revision"), "utf8");
+    assert.equal(builtRevision.trim(), nextCommit.trim());
     assert.equal(secondJson.relayUrl, "https://relay.example.com");
     assert.equal(secondJson.hasToken, true);
     assert.equal(secondJson.needsCredential, false);
@@ -216,6 +240,8 @@ test("copied muse-desk skill bootstraps repo, CLI, and single 0600 config.yaml (
     });
     const envJson = JSON.parse(envRun.stdout) as Record<string, unknown>;
     assert.equal(envJson.ok, true);
+    assert.equal(envJson.updatedNow, false);
+    assert.equal(envJson.updateStatus, "current");
     assert.equal(envJson.relayUrl, "http://127.0.0.1:9999");
     assert.equal(envJson.hasToken, true);
     assert.equal(envJson.needsCredential, false);
@@ -237,6 +263,28 @@ test("copied muse-desk skill bootstraps repo, CLI, and single 0600 config.yaml (
     const capJson = JSON.parse(capRun.stdout) as { ok: boolean; capabilities: { video: { enabled: boolean } } };
     assert.equal(capJson.ok, true);
     assert.equal(capJson.capabilities.video.enabled, true);
+
+    const installedPkgPath = path.join(installedRepo, "package.json");
+    await writeFile(installedPkgPath, JSON.stringify({ ...originPkg, version: "9.9.10-local" }));
+    await writeFile(originPkgPath, JSON.stringify({ ...originPkg, version: "9.9.10" }));
+    await execFileAsync("git", ["add", "package.json"], { cwd: originDir });
+    await execFileAsync("git", ["commit", "-qm", "Publish another update"], { cwd: originDir });
+
+    await assert.rejects(
+      execFileAsync(bashBin, [bootstrapScript], { cwd: homeDir, env: bootstrapEnv }),
+      (error: unknown) => {
+        const { stdout } = error as { stdout: string };
+        const blockedUpdate = JSON.parse(stdout);
+        return blockedUpdate.ok === false && blockedUpdate.error.code === "update_blocked";
+      },
+    );
+    assert.equal(JSON.parse(await readFile(installedPkgPath, "utf8")).version, "9.9.10-local");
+    assert.equal((await readFile(path.join(installedRepo, "dist", ".desk-build-revision"), "utf8")).trim(), nextCommit.trim());
+  } catch (error) {
+    if (error instanceof Error && "stdout" in error && typeof error.stdout === "string") {
+      error.message += `\nBootstrap output: ${error.stdout}`;
+    }
+    throw error;
   } finally {
     await rm(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
   }

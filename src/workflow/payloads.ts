@@ -24,6 +24,7 @@ export function buildCreateProjectPayload(
     topic: brief.topic,
     aspect_ratio: brief.aspectRatio,
     orchestrator,
+    ...(brief.studioType ? { studio_type: brief.studioType } : {}),
     ...(brief.openaiAgentId ? { openai_agent_id: brief.openaiAgentId } : {}),
     ...(brief.museRecipients?.length ? { muse_recipients: brief.museRecipients } : {}),
     brief: {
@@ -44,6 +45,7 @@ export function buildCreateJobPayload(
   scene: ManifestScene,
   nodeType: NodeType,
   capabilities?: GatewayCapabilities,
+  reviewCandidates?: boolean,
 ): CreateJobRequest {
   const isVideo = nodeType === "video";
   const jobType = isVideo ? "video" : "image";
@@ -53,22 +55,38 @@ export function buildCreateJobPayload(
     : (capabilities?.image.max_reference_assets ?? 4);
 
   const candidateRefs: string[] = [];
+  let videoMode: "frames" | "ingredients" | undefined;
   if (isVideo) {
-    // Prefer verified start/end keyframes when available, falling back to scene refs
-    const startAsset = findVerifiedSceneAssetId(manifest, scene.id, scene.startImagePath);
-    const endAsset = findVerifiedSceneAssetId(manifest, scene.id, scene.endImagePath);
-    if (startAsset) candidateRefs.push(startAsset);
-    if (endAsset) candidateRefs.push(endAsset);
-    for (const refId of scene.referenceAssetIds) {
-      if (!candidateRefs.includes(refId)) candidateRefs.push(refId);
+    const studioType = manifest.brief.studioType ?? "start_end_frames";
+    if (studioType === "ingredients") {
+      videoMode = "ingredients";
+      for (const refId of scene.referenceAssetIds) {
+        if (!candidateRefs.includes(refId)) candidateRefs.push(refId);
+      }
+    } else {
+      // Start-End Frames: require both verified Start & End in order Start -> End.
+      const startAsset = findVerifiedSceneAssetId(manifest, scene.id, scene.startImagePath);
+      const endAsset = findVerifiedSceneAssetId(manifest, scene.id, scene.endImagePath);
+      if (!startAsset || !endAsset || startAsset === endAsset) {
+        throw new Error(
+          `Cannot dispatch video for scene '${scene.id}' in start_end_frames mode: both verified Start and End frames are required.`,
+        );
+      }
+      videoMode = "frames";
+      candidateRefs.push(startAsset, endAsset);
     }
   } else {
+    if (nodeType === "end" && manifest.brief.studioType !== "ingredients") {
+      const startAsset = findVerifiedSceneAssetId(manifest, scene.id, scene.startImagePath);
+      if (startAsset) candidateRefs.push(startAsset);
+    }
     for (const refId of scene.referenceAssetIds) {
       if (!candidateRefs.includes(refId)) candidateRefs.push(refId);
     }
   }
 
-  const referenceAssetIds = candidateRefs.slice(0, Math.max(0, maxRefs));
+  const effectiveMax = isVideo ? (videoMode === "frames" ? 2 : Math.min(maxRefs, 5)) : maxRefs;
+  const referenceAssetIds = candidateRefs.slice(0, Math.max(0, effectiveMax));
 
   const prompt =
     nodeType === "start"
@@ -77,12 +95,23 @@ export function buildCreateJobPayload(
         ? scene.endPrompt
         : scene.videoPrompt;
 
+  const reviewFrame = !isVideo && reviewCandidates && manifest.brief.studioType !== "ingredients";
+  if (reviewFrame && capabilities?.supports_frame_candidate_review !== true) {
+    throw new GatewayError(422, {
+      code: "frame_review_unsupported",
+      message: "Update the Relay Gateway before requesting keyframe candidate review.",
+      retryable: false,
+    });
+  }
+
   return {
     scene_id: scene.id,
     job_type: jobType,
     node_type: nodeType,
+    ...(reviewFrame ? { count: 4, review_candidates: true } : {}),
     prompt,
     ...(isVideo ? { duration_seconds: scene.durationSeconds } : {}),
+    ...(isVideo && videoMode ? { video_mode: videoMode } : {}),
     aspect_ratio: manifest.brief.aspectRatio,
     ...(referenceAssetIds.length > 0 ? { reference_asset_ids: referenceAssetIds } : {}),
   };

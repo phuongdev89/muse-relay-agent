@@ -1,3 +1,4 @@
+import { getLatestJobForNode } from "../workflow/orchestrator.js";
 import { resumeProject } from "../workflow/recovery.js";
 import { asNumber, buildCommandRuntime, parseCommandArgs } from "./context.js";
 
@@ -8,6 +9,7 @@ export async function runResumeCommand(argv: string[]): Promise<Record<string, u
     "timeout-ms": { type: "string" },
     "no-keyframes": { type: "boolean" },
     "keyframes-only": { type: "boolean" },
+    "review-candidates": { type: "boolean" },
     "stop-after-keyframes": { type: "boolean" },
   });
 
@@ -15,7 +17,7 @@ export async function runResumeCommand(argv: string[]): Promise<Record<string, u
   if (runtime.flags.help) {
     return {
       usage:
-        "desk resume --workspace <dir> [--sync-only] [--poll-interval-ms <ms>] [--timeout-ms <ms>] [--no-keyframes] [--keyframes-only]",
+        "desk resume --workspace <dir> [--sync-only] [--poll-interval-ms <ms>] [--timeout-ms <ms>] [--no-keyframes] [--keyframes-only] [--review-candidates]",
     };
   }
 
@@ -27,6 +29,7 @@ export async function runResumeCommand(argv: string[]): Promise<Record<string, u
     pollIntervalMs: asNumber(parsed.values["poll-interval-ms"], "poll-interval-ms"),
     timeoutMs: asNumber(parsed.values["timeout-ms"], "timeout-ms"),
     keyframes: parsed.values["no-keyframes"] ? false : undefined,
+    reviewCandidates: Boolean(parsed.values["review-candidates"]),
     keyframesOnly: Boolean(
       parsed.values["keyframes-only"] || parsed.values["stop-after-keyframes"],
     ),
@@ -41,6 +44,23 @@ export async function runResumeCommand(argv: string[]): Promise<Record<string, u
     dispatchedJobIds: result.dispatchedJobIds,
     downloadedAssets: result.downloadedAssets,
     timedOut: result.timedOut,
+    frameCandidates: Object.values(result.manifest.jobs)
+      .filter((job) => job.reviewCandidates && job.status === "succeeded")
+      .flatMap((job) => {
+        const scene = result.manifest.scenes.find((scene) => scene.id === job.sceneId);
+        const selected = job.nodeType === "start" ? scene?.startImagePath : scene?.endImagePath;
+        const latestJob = getLatestJobForNode(result.manifest, job.sceneId, job.nodeType);
+        return selected || latestJob?.jobId !== job.jobId ? [] : [{
+          jobId: job.jobId,
+          sceneId: job.sceneId,
+          nodeType: job.nodeType,
+          workerCount: job.workerCount,
+          assets: job.assetIds.flatMap((id) => {
+            const asset = result.manifest.assets[id];
+            return asset?.verified ? [{ assetId: id, path: asset.relativePath }] : [];
+          }),
+        }];
+      }),
     failedJobs: result.failedJobs.map((j) => ({
       jobId: j.jobId,
       sceneId: j.sceneId,
