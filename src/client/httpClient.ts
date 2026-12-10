@@ -31,6 +31,7 @@ import type {
   UploadAssetRequest,
 } from "../types.js";
 import {
+  type CinemaManagerRetryResponse,
   type DeskGatewayClient,
   type DownloadedAssetContent,
   GatewayError,
@@ -89,6 +90,11 @@ interface RelayScene {
   scaleAnchorDesc?: string;
   stateChange?: string;
   referenceAssetIds?: string[];
+  video?: {
+    asset_id?: string | null;
+    file_path?: string | null;
+    [key: string]: unknown;
+  };
 }
 
 interface RelayProject {
@@ -99,6 +105,7 @@ interface RelayProject {
   openai_agent_id?: string;
   state_revision: number;
   orchestrator: "desk" | "cinema_manager";
+  manager?: { enabled: boolean | number; status: string; last_error?: string };
   desk_operator?: GatewayProject["desk_operator"];
   state?: {
     topic?: string;
@@ -128,7 +135,15 @@ interface RelayJob {
   node_type: "start" | "end" | "video";
   status: "queued" | "running" | "succeeded" | "failed" | "cancelled";
   cancellation_requested: boolean;
+  assigned_agent?: string;
+  phase?: GatewayJob["phase"];
   result_asset_ids: string[];
+  candidates?: Array<{
+    asset_id?: string;
+    assetId?: string;
+    file_path?: string;
+    [key: string]: unknown;
+  }>;
   review_candidates?: boolean;
   worker_count?: number;
   error: { code: string; message?: string; retryable: boolean } | null;
@@ -139,6 +154,8 @@ interface RelayJob {
 interface RelayAsset {
   id: string;
   filename: string;
+  file_path?: string;
+  storage_path?: string;
   mime_type: string;
   scene_id: string | null;
   kind: "reference" | "output" | "export";
@@ -305,6 +322,12 @@ export class HttpDeskGatewayClient implements DeskGatewayClient {
       `/projects/${encodeURIComponent(projectId)}`,
     );
     return mapRelayProject(res.project, this.originBase);
+  }
+
+  async startCinemaManager(projectId: string): Promise<void> {
+    await this.requestJson("POST", `/projects/${encodeURIComponent(projectId)}/manager`, {
+      body: { action: "start" },
+    });
   }
 
   async updateProject(
@@ -495,6 +518,77 @@ export class HttpDeskGatewayClient implements DeskGatewayClient {
     await this.requestJson(
       "PUT", `/projects/${encodeURIComponent(projectId)}/jobs/${encodeURIComponent(jobId)}/selection`,
       { body: { asset_id: assetId } },
+    );
+  }
+
+  private async resolveSceneIndex(projectId: string, sceneId: string): Promise<number> {
+    const project = await this.getProject(projectId);
+    const sceneIndex = project.scenes.findIndex((s) => s.id === sceneId);
+    if (sceneIndex < 0) {
+      throw new GatewayError(404, {
+        code: "scene_not_found",
+        message: `Scene '${sceneId}' not found in project '${projectId}'.`,
+        retryable: false,
+      });
+    }
+    return sceneIndex;
+  }
+
+  async rejectFrame(projectId: string, jobId: string, assetId?: string): Promise<void> {
+    const job = await this.getJob(projectId, jobId);
+    if (!job.scene_id) {
+      throw new GatewayError(400, {
+        code: "invalid_job",
+        message: `Job '${jobId}' has no scene_id.`,
+        retryable: false,
+      });
+    }
+    const sceneIndex = await this.resolveSceneIndex(projectId, job.scene_id);
+    const targetKey = `${sceneIndex}:${toServerNodeKey(job.node_type)}`;
+    let filePath: string | undefined;
+    if (assetId) {
+      const candidateMatch = (
+        job as unknown as {
+          candidates?: Array<{ asset_id?: string; assetId?: string; file_path?: string }>;
+        }
+      ).candidates?.find(
+        (c) => c.asset_id === assetId || c.assetId === assetId,
+      );
+      if (candidateMatch?.file_path) {
+        filePath = candidateMatch.file_path;
+      } else {
+        const asset = await this.getAsset(projectId, assetId);
+        const assetObj = asset as unknown as {
+          file_path?: string;
+          storage_path?: string;
+          filename?: string;
+        };
+        filePath = assetObj.file_path ?? assetObj.storage_path ?? asset.filename;
+      }
+    }
+    await this.requestJson(
+      "POST",
+      `/projects/${encodeURIComponent(projectId)}/reject`,
+      {
+        body: {
+          target_key: targetKey,
+          ...(filePath ? { file_path: filePath } : {}),
+        },
+      },
+    );
+  }
+
+  async retryCinemaManagerNode(
+    projectId: string,
+    sceneId: string,
+    nodeType: string,
+  ): Promise<CinemaManagerRetryResponse> {
+    const sceneIndex = await this.resolveSceneIndex(projectId, sceneId);
+    const targetKey = `${sceneIndex}:${toServerNodeKey(nodeType)}`;
+    return await this.requestJson<CinemaManagerRetryResponse>(
+      "POST",
+      `/projects/${encodeURIComponent(projectId)}/retry`,
+      { body: { target_key: targetKey } },
     );
   }
 
@@ -916,18 +1010,32 @@ function mapRelayProject(project: RelayProject, originBase: string): GatewayProj
     ? state.storyboard.scenes
     : null;
   const rawStateScenes = Array.isArray(state.scenes)
-    ? state.scenes.map((item) =>
-        item &&
-        typeof item === "object" &&
-        "plan" in item &&
-        item.plan &&
-        typeof item.plan === "object"
-          ? item.plan
-          : (item as RelayScene),
-      )
+    ? state.scenes.map((item) => {
+        if (
+          item &&
+          typeof item === "object" &&
+          "plan" in item &&
+          item.plan &&
+          typeof item.plan === "object"
+        ) {
+          const itemWithVideo = item as { plan: RelayScene; video?: RelayScene["video"] };
+          return itemWithVideo.video !== undefined && itemWithVideo.plan.video === undefined
+            ? { ...itemWithVideo.plan, video: itemWithVideo.video }
+            : itemWithVideo.plan;
+        }
+        return item as RelayScene;
+      })
     : [];
   const relayScenes =
-    sbScenes && sbScenes.length > 0 ? sbScenes : rawStateScenes;
+    sbScenes && sbScenes.length > 0
+      ? sbScenes.map((sbScene, idx) => {
+          const stateScene = rawStateScenes[idx];
+          if (sbScene.video === undefined && stateScene?.video !== undefined) {
+            return { ...sbScene, video: stateScene.video };
+          }
+          return sbScene;
+        })
+      : rawStateScenes;
   const scenes = relayScenes.map(mapRelaySceneToStoryboardScene);
   const topic =
     nonEmptyStr(state.storyboard?.topic) ??
@@ -947,6 +1055,11 @@ function mapRelayProject(project: RelayProject, originBase: string): GatewayProj
     topic,
     aspect_ratio: aspectRatio,
     orchestrator: project.orchestrator,
+    ...(project.manager ? { manager: {
+      enabled: Boolean(project.manager.enabled),
+      status: project.manager.status,
+      ...(project.manager.last_error ? { last_error: project.manager.last_error } : {}),
+    } } : {}),
     ...(project.desk_operator !== undefined ? { desk_operator: project.desk_operator } : {}),
     ...(project.tool_id === "ingredients"
       ? { studio_type: "ingredients" as const }
@@ -1004,6 +1117,20 @@ function mapRelaySceneToStoryboardScene(
     ...(Array.isArray(scene.referenceAssetIds)
       ? { reference_asset_ids: scene.referenceAssetIds }
       : {}),
+    ...(scene.video && typeof scene.video === "object"
+      ? {
+          video: {
+            asset_id:
+              typeof scene.video.asset_id === "string"
+                ? scene.video.asset_id
+                : null,
+            file_path:
+              typeof scene.video.file_path === "string"
+                ? scene.video.file_path
+                : null,
+          },
+        }
+      : {}),
   };
 }
 
@@ -1037,19 +1164,27 @@ function mapRelayJob(job: RelayJob): GatewayJob {
     job_type: job.kind,
     node_type: job.node_type,
     status: job.status,
+    ...(job.phase ? { phase: job.phase } : {}),
     idempotency_key: "",
     asset_ids: Array.isArray(job.result_asset_ids) ? job.result_asset_ids : [],
+    ...(Array.isArray(job.candidates) ? { candidates: job.candidates } : {}),
     ...(job.review_candidates ? { review_candidates: true, worker_count: job.worker_count } : {}),
     error_code: job.error?.code ?? null,
     error_message: job.error?.message ?? job.error?.code ?? null,
     retryable: Boolean(job.error?.retryable),
     cancel_requested: Boolean(job.cancellation_requested),
-    assigned_agent: null,
+    assigned_agent: job.assigned_agent ?? null,
     created_at: job.created_at,
     updated_at: job.updated_at,
     started_at: null,
     completed_at: isTerminal ? job.updated_at : null,
   };
+}
+
+function toServerNodeKey(nodeType: string): string {
+  if (nodeType === "start") return "startFrame";
+  if (nodeType === "end") return "endFrame";
+  return nodeType;
 }
 
 function mapRelayAsset(asset: RelayAsset, projectId: string): GatewayAsset {
@@ -1068,6 +1203,8 @@ function mapRelayAsset(asset: RelayAsset, projectId: string): GatewayAsset {
     job_id: null,
     kind,
     filename: asset.filename,
+    ...(asset.file_path !== undefined ? { file_path: asset.file_path } : {}),
+    ...(asset.storage_path !== undefined ? { storage_path: asset.storage_path } : {}),
     content_type: asset.mime_type,
     size_bytes: asset.size_bytes,
     sha256: asset.sha256 ?? "",

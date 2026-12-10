@@ -49,6 +49,7 @@ export async function runStatusCommand(argv: string[]): Promise<Record<string, u
     projectId: manifest.projectId,
     webUrl: manifest.webUrl,
     orchestrator: manifest.orchestrator,
+    ...(manifest.manager ? { manager: manifest.manager } : {}),
     stateRevision: manifest.stateRevision,
     storyboardRevision: manifest.storyboardRevision,
     groupId: manifest.groupId,
@@ -65,6 +66,12 @@ export async function runStatusCommand(argv: string[]): Promise<Record<string, u
       videoPath: s.videoPath ?? null,
     })),
     jobs: jobCounts,
+    ...(manifest.orchestrator === "cinema_manager" ? {
+      jobDetails: jobs.map((job) => ({
+        jobId: job.jobId, sceneId: job.sceneId, nodeType: job.nodeType,
+        status: job.status, phase: job.phase, assignedAgent: job.assignedAgent,
+      })),
+    } : {}),
     pendingIntents: manifest.pendingIntents.filter((i) => i.status === "pending"),
     assetsCount: Object.keys(manifest.assets).length,
     exports: manifest.exports,

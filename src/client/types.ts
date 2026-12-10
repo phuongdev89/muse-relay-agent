@@ -83,6 +83,13 @@ export interface ListGroupMessagesQuery {
  * Contract-first client interface for `/api/desk/v1`.
  * Implemented by both `HttpDeskGatewayClient` and `MockDeskGatewayClient`.
  */
+export interface CinemaManagerRetryResponse {
+  node_status?: string;
+  status?: string;
+  error?: string | { code?: string; message?: string } | null;
+  [key: string]: unknown;
+}
+
 export interface DeskGatewayClient {
   getCapabilities(): Promise<GatewayCapabilities>;
 
@@ -92,6 +99,8 @@ export interface DeskGatewayClient {
   ): Promise<GatewayProject>;
 
   getProject(projectId: string): Promise<GatewayProject>;
+
+  startCinemaManager?(projectId: string): Promise<void>;
 
   updateProject(
     projectId: string,
@@ -128,6 +137,14 @@ export interface DeskGatewayClient {
   getJob(projectId: string, jobId: string): Promise<GatewayJob>;
 
   selectFrame?(projectId: string, jobId: string, assetId: string): Promise<void>;
+
+  rejectFrame?(projectId: string, jobId: string, assetId?: string): Promise<void>;
+
+  retryCinemaManagerNode?(
+    projectId: string,
+    sceneId: string,
+    nodeType: string,
+  ): Promise<CinemaManagerRetryResponse | void>;
 
   cancelJob(projectId: string, jobId: string): Promise<GatewayJob>;
 

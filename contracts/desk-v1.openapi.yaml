@@ -203,6 +203,55 @@ paths:
         default:
           $ref: "#/components/responses/ErrorDefault"
 
+  /projects/{id}/manager:
+    parameters:
+      - $ref: "#/components/parameters/ProjectId"
+    post:
+      operationId: startCinemaManager
+      summary: Enable and start Cinema Manager production for an existing project
+      description: Requires a write grant. Uses the same scheduler and validation as Canvas. If production is already running, returns the current manager without starting another run.
+      tags: [Projects]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [action]
+              properties:
+                action:
+                  const: start
+      responses:
+        "200":
+          description: Production started or was already running
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [manager]
+                properties:
+                  manager:
+                    type: object
+                    required: [enabled, status]
+                    properties:
+                      enabled:
+                        type: integer
+                        enum: [0, 1]
+                      status:
+                        type: string
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        default:
+          $ref: "#/components/responses/ErrorDefault"
+
   /projects/{id}/storyboard:
     parameters:
       - $ref: "#/components/parameters/ProjectId"
@@ -1157,6 +1206,15 @@ components:
               type: [string, "null"]
             model:
               type: [string, "null"]
+        manager:
+          type: object
+          properties:
+            enabled:
+              type: boolean
+            status:
+              type: string
+            last_error:
+              type: string
         status:
           $ref: "#/components/schemas/ProjectStatus"
         state_revision:
@@ -1315,6 +1373,9 @@ components:
           $ref: "#/components/schemas/NodeType"
         status:
           $ref: "#/components/schemas/JobStatus"
+        phase:
+          type: string
+          enum: [production, qa, approved, rejected, superseded]
         idempotency_key:
           type: string
         asset_ids:
