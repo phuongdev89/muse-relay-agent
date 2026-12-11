@@ -38,9 +38,15 @@ export async function runResumeCommand(argv: string[]): Promise<Record<string, u
   return {
     workspaceDir: runtime.flags.workspaceDir,
     projectId: result.manifest.projectId,
+    ...(result.manifest.manager ? { manager: result.manifest.manager } : {}),
     webUrl: result.manifest.webUrl,
     recoveredIntents: result.recoveredIntents,
     jobsSynced: result.jobsSynced,
+    ...(result.manifest.orchestrator === "cinema_manager" ? {
+      activeJobIds: Object.values(result.manifest.jobs)
+        .filter((job) => job.status === "running" || job.status === "queued")
+        .map((job) => job.jobId),
+    } : {}),
     dispatchedJobIds: result.dispatchedJobIds,
     downloadedAssets: result.downloadedAssets,
     timedOut: result.timedOut,

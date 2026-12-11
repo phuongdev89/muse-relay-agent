@@ -241,13 +241,22 @@ export async function planProject(
       capabilities.video.supported_durations_seconds,
     );
     const roles = assignSceneRoles(split.durations.length);
+    const prevRefsById = new Map(
+      manifest.scenes.map((s) => [s.id, s.referenceAssetIds]),
+    );
     scenes = buildDefaultScenes(
       manifest,
       split.durations,
       roles,
       sceneRefIds,
       split.editorialTrimNote,
-    );
+    ).map((s) => {
+      const existingRefs = prevRefsById.get(s.id);
+      if (existingRefs && existingRefs.length > 0) {
+        return { ...s, reference_asset_ids: existingRefs.slice(0, sceneRefLimit) };
+      }
+      return s;
+    });
     totalDurationSeconds = split.totalPlannedSeconds;
     dependencyExplanation = `${scenes.length} sequential scenes (${split.durations.join("s + ")}s = ${totalDurationSeconds}s) maintaining visual continuity across ${manifest.brief.topic}.`;
   }

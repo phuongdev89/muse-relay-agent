@@ -8,10 +8,12 @@ import {
   reconcileProjectSnapshot,
   registerVerifiedAsset,
   updateIntentStatus,
+  writeManifest,
 } from "../manifest.js";
 import type {
   GatewayCapabilities,
   GatewayJob,
+  GatewayProject,
   NodeType,
   PendingIntent,
   ProjectManifest,
@@ -41,6 +43,7 @@ export interface SyncSnapshotOptions {
 
 export interface SyncSnapshotResult {
   manifest: ProjectManifest;
+  manager?: GatewayProject["manager"];
   jobsSynced: number;
   assetsDownloaded: string[];
 }
@@ -117,6 +120,71 @@ export async function syncProjectSnapshot(
     }
   }
 
+  // Reconcile canonical scene.video (asset_id / file_path) from Canvas/project snapshot
+  manifest = await readManifest(workspaceDir);
+  let scenesModified = false;
+  for (const scene of project.scenes) {
+    if (scene.video === undefined) continue;
+    const canonicalAssetId = scene.video?.asset_id?.trim();
+    const canonicalFilePath = scene.video?.file_path?.trim();
+
+    let targetAssetId: string | undefined;
+    let targetAsset = canonicalAssetId
+      ? remoteById.get(canonicalAssetId)
+      : undefined;
+
+    if (canonicalAssetId) {
+      targetAssetId = canonicalAssetId;
+    } else if (canonicalFilePath) {
+      targetAsset = remoteAssets.find(
+        (a) =>
+          a.file_path === canonicalFilePath ||
+          a.storage_path === canonicalFilePath,
+      );
+      targetAssetId = targetAsset?.id;
+    }
+
+    if (targetAssetId) {
+      if (
+        options.downloadSucceededAssets !== false &&
+        !manifest.assets[targetAssetId]?.verified
+      ) {
+        const { relativePath } = await downloadVerifyAndRegisterAsset({
+          workspaceDir,
+          client,
+          projectId,
+          assetId: targetAssetId,
+          sceneId: scene.id,
+          jobId: targetAsset?.job_id ?? null,
+          nodeType: "video",
+          remoteAsset: targetAsset,
+        });
+        assetsDownloaded.push(relativePath);
+        manifest = await readManifest(workspaceDir);
+      } else {
+        const verifiedAsset = manifest.assets[targetAssetId];
+        if (verifiedAsset?.verified) {
+          const expectedPath = verifiedAsset.relativePath;
+          const mScene = manifest.scenes.find((s) => s.id === scene.id);
+          if (mScene && mScene.videoPath !== expectedPath) {
+            mScene.videoPath = expectedPath;
+            scenesModified = true;
+          }
+        }
+      }
+    } else {
+      // Canvas unselected/cleared the clip or canonical asset is missing
+      const mScene = manifest.scenes.find((s) => s.id === scene.id);
+      if (mScene && mScene.videoPath !== undefined) {
+        mScene.videoPath = undefined;
+        scenesModified = true;
+      }
+    }
+  }
+  if (scenesModified) {
+    await writeManifest(workspaceDir, manifest);
+  }
+
   const caps = await withTransientRetry(() => client.getCapabilities()).catch(
     () => undefined,
   );
@@ -127,6 +195,7 @@ export async function syncProjectSnapshot(
 
   return {
     manifest,
+    manager: project.manager,
     jobsSynced: jobs.length,
     assetsDownloaded,
   };
@@ -367,6 +436,90 @@ export async function resumeProject(
   }
 
   // Step 4: Continue orchestrating remaining/active scene jobs
+  if (synced.manifest.orchestrator === "cinema_manager") {
+    if (!client.startCinemaManager) {
+      throw new Error("Gateway does not support starting Cinema Manager production.");
+    }
+    const alreadyComplete = synced.manifest.scenes.length > 0 &&
+      synced.manifest.scenes.every((scene) => scene.status === "ready");
+    if (!alreadyComplete) await client.startCinemaManager(projectId);
+    const pollIntervalMs = Math.max(
+      50,
+      options.pollIntervalMs ?? capabilities.polling_interval_ms ?? 500,
+    );
+    const timeoutMs = options.timeoutMs ?? 15 * 60 * 1000;
+    const deadline = Date.now() + timeoutMs;
+    let currentSynced = alreadyComplete ? synced : await syncProjectSnapshot({
+      workspaceDir,
+      client,
+      downloadSucceededAssets: true,
+    });
+    const downloadedAssets = [...synced.assetsDownloaded];
+    if (currentSynced !== synced) downloadedAssets.push(...currentSynced.assetsDownloaded);
+    let timedOut = false;
+
+    for (;;) {
+      const jobs = Object.values(currentSynced.manifest.jobs);
+      const hasActiveJobs = jobs.some(
+        (j) => j.status === "queued" || j.status === "running",
+      );
+      const allScenesDone =
+        currentSynced.manifest.scenes.length > 0 &&
+        currentSynced.manifest.scenes.every(
+          (s) => s.status === "ready",
+        );
+
+      if (!hasActiveJobs && allScenesDone) {
+        break;
+      }
+      const managerStatus = currentSynced.manager?.status;
+      if (managerStatus && managerStatus !== "running") {
+        const reason = currentSynced.manager?.last_error;
+        throw new Error(`Cinema Manager stopped with status '${managerStatus}' before project '${projectId}' completed.${reason ? ` ${reason}` : " Inspect the project Canvas for details."}`);
+      }
+      if (Date.now() >= deadline) {
+        timedOut = true;
+        break;
+      }
+      await new Promise((resolve) => setTimeout(resolve, pollIntervalMs));
+      currentSynced = await syncProjectSnapshot({
+        workspaceDir,
+        client,
+        downloadSucceededAssets: true,
+      });
+      downloadedAssets.push(...currentSynced.assetsDownloaded);
+    }
+
+    const requiredNodes = getRequiredNodes(
+      capabilities,
+      options.keyframes,
+      options.keyframesOnly,
+    );
+    const finalJobs = Object.values(currentSynced.manifest.jobs);
+    const latest = currentSynced.manifest.scenes.flatMap((s) =>
+      requiredNodes
+        .map((n) =>
+          finalJobs
+            .filter((j) => j.sceneId === s.id && j.nodeType === n)
+            .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
+            .pop(),
+        )
+        .filter((j): j is NonNullable<typeof j> => Boolean(j)),
+    );
+
+    return {
+      manifest: currentSynced.manifest,
+      capabilities,
+      recoveredIntents,
+      jobsSynced: currentSynced.jobsSynced,
+      dispatchedJobIds: [],
+      downloadedAssets: [...new Set(downloadedAssets)],
+      failedJobs: latest.filter((j) => j.status === "failed"),
+      cancelledJobs: latest.filter((j) => j.status === "cancelled"),
+      timedOut,
+    };
+  }
+
   const orchestrated = await dispatchAndPollSceneJobs({
     reviewCandidates: options.reviewCandidates,
     workspaceDir,
@@ -409,8 +562,11 @@ export interface RetrySceneResult {
   manifest: ProjectManifest;
   sceneId: string;
   nodeType: NodeType;
-  job: GatewayJob;
-  idempotencyKey: string;
+  job?: GatewayJob;
+  idempotencyKey?: string;
+  status?: string;
+  nodeStatus?: string;
+  error?: string | { code?: string; message?: string } | null;
   downloadedAssets: string[];
 }
 
@@ -447,6 +603,61 @@ export async function retryScene(
   const targetNode =
     options.nodeType ??
     pickNodeToRetry(manifest, sceneId, requiredNodes, remoteSceneJobs);
+
+  if (manifest.orchestrator === "cinema_manager") {
+    const retryCm = client.retryCinemaManagerNode?.bind(client);
+    if (!retryCm) {
+      throw new Error("This Gateway client does not support Cinema Manager node retry.");
+    }
+    const retryResponse = await withTransientRetry(() => retryCm(projectId, sceneId, targetNode));
+    const nodeStatus =
+      retryResponse && typeof retryResponse === "object"
+        ? (retryResponse.node_status ?? retryResponse.status)
+        : undefined;
+    const retryError =
+      retryResponse && typeof retryResponse === "object"
+        ? retryResponse.error
+        : undefined;
+    const synced = await syncProjectSnapshot({
+      workspaceDir,
+      client,
+      downloadSucceededAssets: false,
+    });
+    const latestJob =
+      Object.values(synced.manifest.jobs)
+        .filter((j) => j.sceneId === sceneId && j.nodeType === targetNode)
+        .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
+        .pop();
+    const job: GatewayJob | undefined = latestJob
+      ? {
+          id: latestJob.jobId,
+          project_id: projectId,
+          scene_id: sceneId,
+          job_type: (targetNode === "video" ? "video" : "image"),
+          node_type: targetNode,
+          status: latestJob.status,
+          idempotency_key: latestJob.idempotencyKey,
+          asset_ids: latestJob.assetIds,
+          error_code: latestJob.errorCode ?? null,
+          error_message: latestJob.errorMessage ?? null,
+          retryable: latestJob.retryable ?? false,
+          cancel_requested: false,
+          created_at: latestJob.createdAt,
+          updated_at: latestJob.updatedAt,
+        }
+      : undefined;
+    return {
+      manifest: synced.manifest,
+      sceneId,
+      nodeType: targetNode,
+      ...(job
+        ? { job, idempotencyKey: job.idempotency_key, status: job.status }
+        : { ...(nodeStatus !== undefined ? { status: nodeStatus } : {}) }),
+      ...(nodeStatus !== undefined ? { nodeStatus } : {}),
+      ...(retryError !== undefined && retryError !== null ? { error: retryError } : {}),
+      downloadedAssets: synced.assetsDownloaded,
+    };
+  }
 
   // Verify no non-terminal job is still running/queued for (sceneId, targetNode)
   const activeRemote = remoteSceneJobs.filter(

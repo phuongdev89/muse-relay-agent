@@ -108,6 +108,7 @@ export interface ManifestJob {
   nodeType: NodeType;
   idempotencyKey: string;
   status: JobStatus;
+  phase?: "production" | "qa" | "approved" | "rejected" | "superseded";
   cancelRequested: boolean;
   assetIds: string[];
   reviewCandidates?: boolean;
@@ -159,6 +160,7 @@ export interface ProjectManifest {
   projectId: string | null;
   webUrl: string | null;
   orchestrator: OrchestratorMode;
+  manager?: GatewayProject["manager"];
   studio_type?: StudioType;
   stateRevision: number;
   storyboardRevision: number;
@@ -240,6 +242,10 @@ export interface StoryboardScene {
   screen_direction?: string;
   state_change?: string;
   reference_asset_ids?: string[];
+  video?: {
+    asset_id?: string | null;
+    file_path?: string | null;
+  };
 }
 
 export interface CreateProjectRequest {
@@ -272,6 +278,7 @@ export interface GatewayProject {
   topic: string;
   aspect_ratio: string;
   orchestrator: OrchestratorMode;
+  manager?: { enabled: boolean; status: string; last_error?: string };
   desk_operator?: {
     credential_id: string | null;
     credential_name: string | null;
@@ -335,8 +342,15 @@ export interface GatewayJob {
   job_type: JobType;
   node_type: NodeType;
   status: JobStatus;
+  phase?: ManifestJob["phase"];
   idempotency_key: string;
   asset_ids: string[];
+  candidates?: Array<{
+    asset_id?: string;
+    assetId?: string;
+    file_path?: string;
+    [key: string]: unknown;
+  }>;
   review_candidates?: boolean;
   worker_count?: number;
   error_code: string | null;
@@ -363,6 +377,8 @@ export interface GatewayAsset {
   job_id: string | null;
   kind: AssetKind;
   filename: string;
+  file_path?: string;
+  storage_path?: string;
   content_type: string;
   size_bytes: number;
   sha256: string;
@@ -404,6 +420,8 @@ export interface UploadAssetRequest {
   job_id?: string | null;
   kind: AssetKind;
   filename: string;
+  file_path?: string;
+  storage_path?: string;
   content_type: string;
   sha256?: string;
   is_export?: boolean;

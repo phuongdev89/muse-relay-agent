@@ -384,6 +384,7 @@ function mergeProjectSnapshot(manifest: ProjectManifest, project: GatewayProject
     projectId: project.id,
     webUrl: project.web_url,
     orchestrator: project.orchestrator,
+    ...(project.manager ? { manager: project.manager } : {}),
     stateRevision: project.state_revision,
     storyboardRevision: project.storyboard_revision,
     groupId: project.group_id ?? manifest.groupId,
@@ -454,6 +455,7 @@ export async function reconcileJob(
     nodeType: job.node_type,
     idempotencyKey: resolvedIdempotencyKey,
     status: job.status,
+    ...(job.phase ? { phase: job.phase } : {}),
     cancelRequested: job.cancel_requested,
     assetIds: [...job.asset_ids],
     ...(job.review_candidates || existingJob?.reviewCandidates

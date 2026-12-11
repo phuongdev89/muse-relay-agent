@@ -11,7 +11,7 @@ import {
   updateIntentStatus,
   writeManifest,
 } from "../manifest.js";
-import type { GroupMember, ProjectBrief } from "../types.js";
+import type { GroupMember, OrchestratorMode, ProjectBrief } from "../types.js";
 import {
   buildCreateProjectPayload,
   intentStatusForError,
@@ -74,6 +74,7 @@ export async function runInitCommand(argv: string[]): Promise<Record<string, unk
     ref: { type: "string", multiple: true },
     recipient: { type: "string", multiple: true },
     "openai-agent-id": { type: "string" },
+    orchestrator: { type: "string" },
     group: { type: "boolean" },
     "group-name": { type: "string" },
     "no-remote": { type: "boolean" },
@@ -84,7 +85,7 @@ export async function runInitCommand(argv: string[]): Promise<Record<string, unk
   if (runtime.flags.help) {
     return {
       usage:
-        "desk init --workspace <dir> --title <title> [--topic <topic>] [--brief <summary>] [--duration 40] [--aspect-ratio 16:9] [--style <style>] [--ref <file>...] [--recipient <uuid>...] [--openai-agent-id <uuid>] [--group [name]] [--no-remote] [--overwrite]\n" +
+        "desk init --workspace <dir> --title <title> [--topic <topic>] [--brief <summary>] [--duration 40] [--aspect-ratio 16:9] [--style <style>] [--ref <file>...] [--recipient <uuid>...] [--openai-agent-id <uuid>] [--orchestrator <desk|cinema_manager>] [--group [name]] [--no-remote] [--overwrite]\n" +
         "desk init --workspace <dir> --project-id <id>",
     };
   }
@@ -95,7 +96,7 @@ export async function runInitCommand(argv: string[]): Promise<Record<string, unk
       throw new CliError("invalid_arguments", "Invalid --project-id.");
     }
     for (const flag of ["title", "topic", "brief", "duration", "aspect-ratio", "studio-type",
-      "style", "ref", "recipient", "openai-agent-id", "group", "group-name", "no-remote", "overwrite"]) {
+      "style", "ref", "recipient", "openai-agent-id", "orchestrator", "group", "group-name", "no-remote", "overwrite"]) {
       if (parsed.values[flag] !== undefined) {
         throw new CliError("invalid_arguments", `--project-id cannot be combined with --${flag}.`);
       }
@@ -236,8 +237,17 @@ export async function runInitCommand(argv: string[]): Promise<Record<string, unk
     createdAt: new Date().toISOString(),
   };
 
+  const orchestratorRaw = asString(parsed.values.orchestrator) ?? "desk";
+  if (orchestratorRaw !== "desk" && orchestratorRaw !== "cinema_manager") {
+    throw new CliError(
+      "invalid_arguments",
+      `Invalid --orchestrator '${orchestratorRaw}'; expected 'desk' or 'cinema_manager'.`,
+    );
+  }
+  const orchestrator: OrchestratorMode = orchestratorRaw;
+
   let manifest = await initWorkspace(workspaceDir, brief, {
-    orchestrator: "desk",
+    orchestrator,
     overwrite,
   });
 
@@ -257,7 +267,7 @@ export async function runInitCommand(argv: string[]): Promise<Record<string, unk
         manifest.brief.museRecipients = [...selected];
       }
     }
-    const projectPayload = buildCreateProjectPayload(manifest.brief, "desk");
+    const projectPayload = buildCreateProjectPayload(manifest.brief, orchestrator);
     const projectKey = createIdempotencyKey("proj");
 
     const { intent } = await recordIntent(workspaceDir, {

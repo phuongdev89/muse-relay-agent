@@ -345,6 +345,10 @@ desk status --workspace <dir> [--sync]
 
 Recover any pending crashed intents (`create_project`, `create_job`, `upload_asset`) using their saved `idempotencyKey`, sync the Relay snapshot, dispatch remaining scene nodes in dependency order (`start` & `end` before `video` when `supports_start_end_frames` is `true`), poll by `job_id`, and download/verify/register completed assets into `assets/<sceneId>/`.
 
+For `cinema_manager` projects, a normal resume enables and starts the server's Cinema Manager through `POST /projects/{id}/manager` with `{ "action": "start" }`, then synchronizes the clips selected by Canvas. Repeating resume while the manager is running joins the existing production. `--sync-only` does not start production. A rejected start or a manager that stops before completion is reported as an error.
+
+Cinema Manager jobs appear under their actual Relay IDs in `status --sync`, including the production or QA phase and assigned agent. `resume` reports `activeJobIds`; `dispatchedJobIds` remains empty when the server performs the dispatch. Manager status and its last error are included in synchronized output. A controller content safety rejection pauses production and preserves completed media pending QA.
+
 ```bash
 desk resume --workspace <dir> [--sync-only] [--poll-interval-ms <ms>] [--timeout-ms <ms>] [--no-keyframes] [--keyframes-only] [--review-candidates]
 ```
