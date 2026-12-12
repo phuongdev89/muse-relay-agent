@@ -151,6 +151,21 @@ export class MockDeskGatewayClient implements DeskGatewayClient {
   private readonly pollsToComplete: number;
   private readonly useFfmpeg: boolean;
   private readonly initialAgents?: MockAgent[];
+  private stateQueue: Promise<void> = Promise.resolve();
+
+  private async withStateLock<T>(fn: () => Promise<T>): Promise<T> {
+    const prev = this.stateQueue;
+    let release!: () => void;
+    this.stateQueue = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    await prev;
+    try {
+      return await fn();
+    } finally {
+      release();
+    }
+  }
 
   constructor(options: MockAdapterOptions) {
     this.statePath = path.resolve(options.statePath);
@@ -466,6 +481,7 @@ export class MockDeskGatewayClient implements DeskGatewayClient {
     request: CreateJobRequest,
     idempotencyKey: string,
   ): Promise<GatewayJob> {
+    return this.withStateLock(async () => {
     if (!idempotencyKey?.trim()) {
       throw new GatewayError(400, {
         code: "missing_idempotency_key",
@@ -609,6 +625,7 @@ export class MockDeskGatewayClient implements DeskGatewayClient {
     }
 
     return structuredClone(job);
+    });
   }
 
   async listJobs(
@@ -636,6 +653,7 @@ export class MockDeskGatewayClient implements DeskGatewayClient {
   }
 
   async getJob(projectId: string, jobId: string): Promise<GatewayJob> {
+    return this.withStateLock(async () => {
     const state = await this.loadState();
     const entry = this.requireProject(state, projectId);
     const job = entry.jobs[jobId];
@@ -653,6 +671,7 @@ export class MockDeskGatewayClient implements DeskGatewayClient {
     }
 
     return structuredClone(job);
+    });
   }
 
   async selectFrame(projectId: string, jobId: string, assetId: string): Promise<void> {

@@ -192,6 +192,7 @@ export interface ProjectManifest {
   manager?: GatewayProject["manager"];
   studio_type?: StudioType;
   productionConfig?: {
+    aspectRatio?: string;
     imageCount?: number;
     videoCount?: number;
     videoDuration?: number;

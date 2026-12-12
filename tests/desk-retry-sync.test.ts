@@ -261,13 +261,14 @@ test("syncProjectSnapshot and retryScenes sync productionConfig two-way and disp
       scenes: [makeScene("scene-1", 0), makeScene("scene-2", 1)],
     }));
 
-    // 1. status --sync pulls productionConfig into project.json
+    // 1. status --sync pulls all 4 productionConfig fields into project.json
     const syncRes = await syncProjectSnapshot({
       workspaceDir: tmpDir,
       client,
       downloadSucceededAssets: false,
     });
     assert.deepEqual(syncRes.manifest.productionConfig, {
+      aspectRatio: "9:16",
       imageCount: 2,
       videoCount: 2,
       videoDuration: 6,
@@ -336,6 +337,170 @@ test("syncProjectSnapshot and retryScenes sync productionConfig two-way and disp
     assert.ok(commands["project-config"]?.includes("--video-count"));
     assert.ok(commands.retry?.includes("--scenes"));
     assert.ok(commands.retry?.includes("--count"));
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("CLI 4 scenes x 6 candidates parallel retry and post-storyboard Muse review flow", async () => {
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "desk-retry-4x6-"));
+  const mockStatePath = path.join(tmpDir, "mock-state.json");
+  try {
+    const client = new MockDeskGatewayClient({
+      statePath: mockStatePath,
+      jobPollsToComplete: 1,
+    });
+    const project = await client.createProject({
+      name: "4x6 Batch",
+      topic: "Four scenes six candidates",
+      aspect_ratio: "16:9",
+      orchestrator: "desk",
+    });
+
+    await initWorkspace(
+      tmpDir,
+      {
+        title: "4x6 Batch",
+        topic: "Four scenes six candidates",
+        summary: "4 scenes x 6 candidates",
+        targetDurationSeconds: 20,
+        aspectRatio: "16:9",
+        referenceFiles: [],
+        createdAt: new Date().toISOString(),
+      },
+      { project },
+    );
+    await updateManifest(tmpDir, (cur) => ({
+      ...cur,
+      scenes: [
+        makeScene("scene-1", 0),
+        makeScene("scene-2", 1),
+        makeScene("scene-3", 2),
+        makeScene("scene-4", 3),
+      ],
+    }));
+
+    const cli4x6 = await captureCliJson([
+      "retry",
+      "--workspace",
+      tmpDir,
+      "--gateway",
+      "mock",
+      "--mock-state",
+      mockStatePath,
+      "--scenes",
+      "scene-1,scene-2,scene-3,scene-4",
+      "--node",
+      "start",
+      "--count",
+      "6",
+      "--review-candidates",
+      "--poll-interval-ms",
+      "50",
+    ]);
+    assert.equal(cli4x6.code, 0, JSON.stringify(cli4x6.json));
+    assert.equal(cli4x6.json.ok, true);
+    const results = cli4x6.json.results as Array<Record<string, unknown>>;
+    assert.equal(results.length, 4);
+    for (const r of results) {
+      assert.equal(r.status, "succeeded");
+      assert.equal((r.job as Record<string, unknown>).worker_count, 6);
+      assert.equal((r.downloadedAssets as string[]).length, 6);
+    }
+
+    const manifestAfter = await readManifest(tmpDir);
+    assert.equal(Object.keys(manifestAfter.jobs).length, 4);
+    assert.equal(Object.keys(manifestAfter.assets).length, 24);
+
+    // Post-storyboard review flow: capabilities check + group fallback mention
+    const capsRes = await captureCliJson([
+      "capabilities",
+      "--gateway",
+      "mock",
+      "--mock-state",
+      mockStatePath,
+    ]);
+    assert.equal(capsRes.code, 0);
+    const agents = ((capsRes.json.capabilities as Record<string, unknown>).available_agents ?? []) as Array<{
+      id: string;
+      name: string;
+    }>;
+    assert.ok(agents.length > 0);
+
+    const groupCreate = await captureCliJson([
+      "group",
+      "create",
+      "--workspace",
+      tmpDir,
+      "--gateway",
+      "mock",
+      "--mock-state",
+      mockStatePath,
+      "--name",
+      "Storyboard Review Room",
+    ]);
+    assert.equal(groupCreate.code, 0);
+
+    const groupSend = await captureCliJson([
+      "group",
+      "send",
+      "--workspace",
+      tmpDir,
+      "--gateway",
+      "mock",
+      "--mock-state",
+      mockStatePath,
+      "--mention",
+      agents[0]!.name,
+      "--text",
+      "Review unexpected continuity and transition risks across scenes 1-4.",
+    ]);
+    assert.equal(groupSend.code, 0);
+    assert.deepEqual(groupSend.json.wokenAgents, [agents[0]!.id]);
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("cinema_manager retryScenes rejects --count and --review-candidates", async () => {
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "desk-cm-guard-"));
+  const mockStatePath = path.join(tmpDir, "mock-state.json");
+  try {
+    const client = new MockDeskGatewayClient({ statePath: mockStatePath });
+    const project = await client.createProject({
+      name: "CM Guard",
+      topic: "CM Guard",
+      aspect_ratio: "16:9",
+      orchestrator: "cinema_manager",
+    });
+    await initWorkspace(
+      tmpDir,
+      {
+        title: "CM Guard",
+        topic: "CM Guard",
+        summary: "CM Guard",
+        targetDurationSeconds: 10,
+        aspectRatio: "16:9",
+        referenceFiles: [],
+        createdAt: new Date().toISOString(),
+      },
+      { project },
+    );
+    await updateManifest(tmpDir, (cur) => ({
+      ...cur,
+      scenes: [makeScene("scene-1", 0)],
+    }));
+
+    await assert.rejects(
+      () =>
+        retryScenes({
+          workspaceDir: tmpDir,
+          client,
+          sceneIds: ["scene-1"],
+          countOverride: 2,
+        }),
+      /does not support --count or --review-candidates/i,
+    );
   } finally {
     await rm(tmpDir, { recursive: true, force: true });
   }

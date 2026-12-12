@@ -448,13 +448,16 @@ function mergeProjectSnapshot(manifest: ProjectManifest, project: GatewayProject
       : manifest.scenes;
 
   const remoteCfg = project.production_config;
+  const resolvedAspectRatio = remoteCfg?.aspect_ratio ?? (project.aspect_ratio || undefined);
   const mergedProductionConfig =
     remoteCfg &&
-    (remoteCfg.image_count !== undefined ||
+    (resolvedAspectRatio !== undefined ||
+      remoteCfg.image_count !== undefined ||
       remoteCfg.video_count !== undefined ||
       remoteCfg.video_duration !== undefined)
       ? {
           ...manifest.productionConfig,
+          ...(resolvedAspectRatio !== undefined ? { aspectRatio: resolvedAspectRatio } : {}),
           ...(remoteCfg.image_count !== undefined ? { imageCount: remoteCfg.image_count } : {}),
           ...(remoteCfg.video_count !== undefined ? { videoCount: remoteCfg.video_count } : {}),
           ...(remoteCfg.video_duration !== undefined ? { videoDuration: remoteCfg.video_duration } : {}),

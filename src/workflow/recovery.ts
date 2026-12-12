@@ -703,6 +703,11 @@ export async function retryScenes(
   manifest = await readManifest(workspaceDir);
 
   if (manifest.orchestrator === "cinema_manager") {
+    if (options.countOverride !== undefined || options.reviewCandidates) {
+      throw new Error(
+        "Cinema Manager orchestrator does not support --count or --review-candidates on retry; switch orchestrator to 'desk' or omit those flags.",
+      );
+    }
     const retryCm = client.retryCinemaManagerNode?.bind(client);
     if (!retryCm) {
       throw new Error("This Gateway client does not support Cinema Manager node retry.");
@@ -733,7 +738,7 @@ export async function retryScenes(
     const synced = await syncProjectSnapshot({
       workspaceDir,
       client,
-      downloadSucceededAssets: false,
+      downloadSucceededAssets: options.wait !== false,
     });
 
     const results: RetrySceneEntryResult[] = cmSettled.map((outcome, idx) => {
@@ -781,6 +786,13 @@ export async function retryScenes(
             updated_at: latestJob.updatedAt,
           }
         : undefined;
+      const sceneDownloadedAssets = synced.assetsDownloaded.filter(
+        (relPath) =>
+          relPath.startsWith(`assets/${sceneId}/`) ||
+          Object.values(synced.manifest.assets).some(
+            (a) => a.sceneId === sceneId && a.relativePath === relPath,
+          ),
+      );
       return {
         sceneId,
         nodeType: targetNode,
@@ -797,7 +809,7 @@ export async function retryScenes(
           : { ...(nodeStatus !== undefined ? { status: nodeStatus } : {}) }),
         ...(nodeStatus !== undefined ? { nodeStatus } : {}),
         ...(retryError !== undefined && retryError !== null ? { error: retryError } : {}),
-        downloadedAssets: synced.assetsDownloaded,
+        downloadedAssets: sceneDownloadedAssets,
       };
     });
 
