@@ -447,9 +447,33 @@ function mergeProjectSnapshot(manifest: ProjectManifest, project: GatewayProject
         })
       : manifest.scenes;
 
+  const remoteCfg = project.production_config;
+  const mergedProductionConfig =
+    remoteCfg &&
+    (remoteCfg.image_count !== undefined ||
+      remoteCfg.video_count !== undefined ||
+      remoteCfg.video_duration !== undefined)
+      ? {
+          ...manifest.productionConfig,
+          ...(remoteCfg.image_count !== undefined ? { imageCount: remoteCfg.image_count } : {}),
+          ...(remoteCfg.video_count !== undefined ? { videoCount: remoteCfg.video_count } : {}),
+          ...(remoteCfg.video_duration !== undefined ? { videoDuration: remoteCfg.video_duration } : {}),
+        }
+      : manifest.productionConfig;
+
+  const nextBrief =
+    project.studio_type || remoteCfg?.aspect_ratio
+      ? {
+          ...manifest.brief,
+          ...(project.studio_type ? { studioType: project.studio_type } : {}),
+          ...(remoteCfg?.aspect_ratio ? { aspectRatio: remoteCfg.aspect_ratio } : {}),
+        }
+      : manifest.brief;
+
   return {
     ...manifest,
-    brief: project.studio_type ? { ...manifest.brief, studioType: project.studio_type } : manifest.brief,
+    brief: nextBrief,
+    ...(mergedProductionConfig ? { productionConfig: mergedProductionConfig } : {}),
     projectId: project.id,
     webUrl: project.web_url,
     orchestrator: project.orchestrator,

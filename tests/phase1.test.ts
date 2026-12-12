@@ -845,7 +845,7 @@ test("http client aligns all Relay /api/desk/v1 envelopes, binary assets, 202 jo
   assert.equal(createdJob.idempotency_key, "idem-job-1");
   const jobWire = JSON.parse(calls[2]?.bodyText ?? "{}") as Record<string, unknown>;
   assert.equal(jobWire.kind, "video");
-  assert.equal(jobWire.count, 1);
+  assert.equal("count" in jobWire, false);
 
   // listJobs filters client-side & cancelJob unwraps { job }
   const filteredJobs = await client.listJobs(projId, { scene_id: "scene-2" });

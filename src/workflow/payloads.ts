@@ -35,16 +35,27 @@ export function buildCreateProjectPayload(
   };
 }
 
+export function resolveExplicitNodeCount(
+  manifest: ProjectManifest,
+  scene: ManifestScene,
+  nodeType: NodeType,
+): number | undefined {
+  if (nodeType === "video") {
+    return scene.videoCount ?? manifest.productionConfig?.videoCount;
+  }
+  return scene.imageCount ?? manifest.productionConfig?.imageCount;
+}
+
 export function resolveNodeTargetCount(
   manifest: ProjectManifest,
   scene: ManifestScene,
   nodeType: NodeType,
   reviewCandidates?: boolean,
 ): number {
-  if (nodeType === "video") {
-    return scene.videoCount ?? manifest.productionConfig?.videoCount ?? 1;
-  }
-  return scene.imageCount ?? manifest.productionConfig?.imageCount ?? (reviewCandidates ? 4 : 1);
+  return (
+    resolveExplicitNodeCount(manifest, scene, nodeType) ??
+    (nodeType === "video" ? 1 : reviewCandidates ? 4 : 1)
+  );
 }
 
 /**
@@ -126,9 +137,10 @@ export function buildCreateJobPayload(
         ? scene.endPrompt
         : scene.videoPrompt;
 
-  const targetCount = options?.countOverride ?? resolveNodeTargetCount(manifest, scene, nodeType, reviewCandidates);
+  const explicitCount = options?.countOverride ?? resolveExplicitNodeCount(manifest, scene, nodeType);
   const reviewFrame = !isVideo && reviewCandidates && manifest.brief.studioType !== "ingredients";
-  const reviewVideo = isVideo && reviewCandidates && targetCount > 1;
+  const reviewVideo = isVideo && reviewCandidates && explicitCount !== undefined && explicitCount > 1;
+  const effectiveCount = explicitCount ?? (reviewFrame ? 4 : undefined);
   if (reviewFrame && capabilities?.supports_frame_candidate_review !== true) {
     throw new GatewayError(422, {
       code: "frame_review_unsupported",
@@ -141,11 +153,10 @@ export function buildCreateJobPayload(
     scene_id: scene.id,
     job_type: jobType,
     node_type: nodeType,
-    ...(reviewFrame || reviewVideo
-      ? { count: targetCount, review_candidates: true }
-      : targetCount > 1
-        ? { count: targetCount }
-        : {}),
+    ...(effectiveCount !== undefined && (options?.countOverride !== undefined || effectiveCount > 1 || reviewFrame || reviewVideo)
+      ? { count: effectiveCount }
+      : {}),
+    ...(reviewFrame || reviewVideo ? { review_candidates: true } : {}),
     ...(options?.topUp ? { top_up: true } : {}),
     prompt,
     ...(isVideo ? { duration_seconds: scene.durationSeconds } : {}),

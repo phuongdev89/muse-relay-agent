@@ -52,7 +52,7 @@ Parse the single JSON object printed to stdout:
 - If `ok` is `false`:
   - Stop and show the user `error.message` and any `error.details.installHints` (for example, installing `node >= 22`, `ffmpeg`/`ffprobe`, `git`, or setting `MUSE_DESK_REPO_URL` if the repository is private and needs an authenticated clone URL).
 - Use the absolute `deskBin` from the result for subsequent commands.
-- Follow the workflow file at `<repoDir>/skills/muse-desk/SKILL.md` and its bundled references for the rest of this run, including when this copy of the skill was installed separately.
+- **Single skill source:** Always treat `<repoDir>/skills/muse-desk/SKILL.md` and its bundled references as the single authoritative source of truth for the rest of this run, even when another copy of the skill was installed elsewhere.
 - Tell the owner in the current conversation which Desk version is running as soon as bootstrap succeeds. Include `version`, the short `commit`, and `releaseDate` with the `releaseTag` when available. If `releaseDate` is null, say that the release date is unavailable and label `commitDate` as the commit date. Report whether Desk updated or whether `updateStatus` is `unavailable` because the upstream could not be verified. Mention local edits when `worktreeDirty` is true.
 - Check `needsCredential` and `configPermissionsOk`:
   - If `configPermissionsOk` is `false`: tell the user to run `chmod 600 <configPath>` before proceeding.
@@ -163,6 +163,11 @@ Before moving to execution, inspect the generated files in `storyboard/`:
 - `storyboard/characters.md`: verify character proportions, palette/wardrobe anchors, and `scale_anchor_desc` / `state_change` notes are consistent across all scenes.
 - `storyboard/script.md`: verify narrative arc and total duration match the user brief.
 
+**Post-Storyboard Edge-Case Review (OpenAI Agent or Muse Fallback):**
+- Immediately after locking the storyboard, check whether the Gateway exposes an OpenAI collaborator agent (`capabilities` / `--openai-agent-id`).
+- If available, add the OpenAI agent to the project and ask it to review unexpected edge cases (continuity traps, unreachable start→end transitions, prop/scale drift, or prompt pitfalls).
+- If no OpenAI agent is available on the Gateway, create/use a project group room and ask one Muse agent (`desk group send --mention <agentName>`) to perform the same edge-case review instead.
+
 ---
 
 ### Step 4: Optional Group Collaboration (`desk group`)
@@ -220,13 +225,15 @@ Desk requests the configured count of image/video agents (default 4 for keyframe
   - If none of the early candidates meet QA yet and workers are still running, run `desk resume --workspace ./my-project --review-candidates` again (or pass `--wait-all`) to wait for the remaining candidates before deciding.
 - Desk uses the approved Start as a reference for End. If every candidate fails QA after completion, update the rejected node’s prompt in the existing storyboard and save it with `desk plan --scenes-file <updated-storyboard> --force`, then regenerate that node with `desk retry --workspace ./my-project --scene <id> --node <start|end|video> --review-candidates` and review the new candidates. If fewer than the requested agents participated, report the actual worker count to the owner.
 
-**Mid-Run Candidate Count Changes (`desk project-config`)**
+**Two-Way Config Sync & Defaults (`desk status --sync`, `desk project-config`)**
+
+`desk status --sync`, `desk resume`, and `desk retry` (before dispatch) pull `productionConfig` (`image_count`, `video_count`, `video_duration`, `aspect_ratio`) from Relay into `project.json`. When neither a scene override nor `productionConfig` sets `count`, Desk omits `count` from `POST /projects/{id}/jobs` so the Gateway applies its project config default.
 
 If the owner changes the desired image or video count mid-production (for example, *"From shot 4, 2 images per keyframe and 3 videos per shot"*), apply it immediately to the workspace before the next `desk resume`:
 
 ```bash
 # Apply to the whole project (all unapproved scenes):
-desk project-config --workspace ./my-project --image-count 2 --video-count 3
+desk project-config --workspace ./my-project --image-count 2 --video-count 3 --video-duration 8
 
 # Or apply to a specific scene or from a scene onwards:
 desk project-config --workspace ./my-project --from-scene scene-4 --image-count 2 --video-count 3
@@ -236,9 +243,10 @@ Report which scenes were updated (`appliedScenes`), which were already approved 
 
 For Ingredients projects, follow the existing reference-image workflow without `--review-candidates`.
 
-**Clip Motion QA Gate (≥ 2 fps)**
+**Clip Motion QA Gate (≥ 2 fps) & Keyframe-Pair Pop/Morph Check**
 
 Before `export`, extract a contact sheet at **≥ 2 fps** (`0.5s`/tile) for every `video.mp4` and check for mid-clip character overlap/position swap, actual `ffprobe` duration vs `durationSeconds`, and end-of-clip distortion. Never rely solely on `qaReport.passed === true` as proof of visual content quality.
+- **When pop or morph artifacts appear:** Inspect the approved `(start.png, end.png)` keyframe pair side by side before retrying `video`. If the pose, camera angle, scale, or prop state between `start` and `end` is physically unreachable within `durationSeconds`, revise and regenerate the mismatched keyframe (`start` or `end`) first instead of repeatedly retrying `video`.
 
 **Crash & network-drop recovery:**
 - `desk resume` reads `project.json` first, resolves any `pending` intents (`create_project`, `create_job`, `upload_asset`) using the **exact same `idempotencyKey`** (matching remote jobs or replaying safely without creating duplicates), syncs the Relay snapshot, and continues dispatching/polling remaining nodes.
@@ -253,16 +261,24 @@ Inspect `failedJobs`, `cancelledJobs`, `timedOut`, and `scenes[]` in the JSON ou
 
 ---
 
-### Step 6: Selective Failure Recovery (`desk retry`)
+### Step 6: Selective & Parallel Failure Recovery (`desk retry`)
 
-If any scene node failed or was cancelled, inspect `assigned_agent`, `error_code`, `error_message`, and `retryable` in the `desk resume` (`failedJobs`) or `desk retry` JSON output, then retry **only** that scene/node after confirming it is in a terminal state (`failed` or `cancelled`):
+If any scene node failed or was cancelled, inspect `assigned_agent`, `error_code`, `error_message`, and `retryable` in the `desk resume` (`failedJobs`) or `desk retry` JSON output, then retry **only** those scene/nodes after confirming they are in a terminal state (`failed` or `cancelled`):
 
 ```bash
+# Single scene retry:
 desk retry --workspace ./my-project --scene scene-3 --node video \
   --exclude-agent agent-motion-01
+
+# Safe parallel multi-scene retry in one process (supports --scenes CSV or repeated --scene, plus --count):
+desk retry --workspace ./my-project \
+  --scenes scene-1,scene-2,scene-5,scene-10 \
+  --node video --count 2 --review-candidates
 ```
 
-Optional worker routing flags:
+Parallel & routing behavior:
+- **Never** launch multiple `desk retry` processes concurrently against the same workspace. Pass `--scenes <id1,id2,...>` (or repeat `--scene`) in a single command: one process protects `project.json` with lock + atomic write, syncs `productionConfig` from Relay, dispatches independent `(scene, node)` jobs in parallel, polls them together, and returns per-scene results in `results[]` (`sceneId`, `status`, `assigned_agent`, `downloadedAssets`, `error_code`).
+- `--count <n>`: overrides the candidate/worker count in place for this retry without mutating project-wide config.
 - `--agent <id>`: sets `preferred_agent` (evaluated after Gateway free-quota and non-Gmail dispatch priorities).
 - `--exclude-agent <id>`: repeatable flag (`--exclude-agent id1 --exclude-agent id2`) that maps to `exclude_agent_ids` to steer the retry away from failing workers.
 

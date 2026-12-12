@@ -50,6 +50,7 @@ export async function runStatusCommand(argv: string[]): Promise<Record<string, u
     webUrl: manifest.webUrl,
     orchestrator: manifest.orchestrator,
     ...(manifest.manager ? { manager: manifest.manager } : {}),
+    ...(manifest.productionConfig ? { productionConfig: manifest.productionConfig } : {}),
     stateRevision: manifest.stateRevision,
     storyboardRevision: manifest.storyboardRevision,
     groupId: manifest.groupId,

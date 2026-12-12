@@ -118,11 +118,32 @@ interface RelayProject {
   orchestrator: "desk" | "cinema_manager";
   manager?: { enabled: boolean | number; status: string; last_error?: string };
   desk_operator?: GatewayProject["desk_operator"];
+  config?: {
+    aspect_ratio?: string;
+    image_count?: number;
+    video_count?: number;
+    video_duration?: number;
+  };
+  production_config?: {
+    aspect_ratio?: string;
+    image_count?: number;
+    video_count?: number;
+    video_duration?: number;
+  };
   state?: {
     topic?: string;
     topicInput?: string;
     aspectRatio?: string;
     aspect_ratio?: string;
+    genCountPerNode?: number;
+    videoGenCountPerNode?: number;
+    defaultVideoDuration?: number;
+    videoDuration?: number;
+    image_count?: number;
+    video_count?: number;
+    video_duration?: number;
+    imageCount?: number;
+    videoCount?: number;
     storyboard?: {
       topic?: string;
       category?: string;
@@ -471,7 +492,7 @@ export class HttpDeskGatewayClient implements DeskGatewayClient {
       ...(request.job_type === "video" && request.video_mode
         ? { video_mode: request.video_mode }
         : {}),
-      count: request.count ?? 1,
+      ...(request.count !== undefined ? { count: request.count } : {}),
       ...(request.review_candidates ? { review_candidates: true } : {}),
       ...(request.top_up ? { top_up: true } : {}),
       ...(request.preferred_agent?.trim()
@@ -497,7 +518,7 @@ export class HttpDeskGatewayClient implements DeskGatewayClient {
       idempotency_key: idempotencyKey,
       asset_ids: [],
       ...(request.review_candidates
-        ? { review_candidates: true, worker_count: request.count ?? 1 }
+        ? { review_candidates: true, ...(request.count !== undefined ? { worker_count: request.count } : {}) }
         : request.count && request.count > 1
           ? { worker_count: request.count }
           : {}),
@@ -1114,7 +1135,40 @@ function mapRelayProject(project: RelayProject, originBase: string): GatewayProj
   const aspectRatio =
     nonEmptyStr(state.aspectRatio) ??
     nonEmptyStr(state.aspect_ratio) ??
+    nonEmptyStr(project.production_config?.aspect_ratio) ??
+    nonEmptyStr(project.config?.aspect_ratio) ??
     "9:16";
+  const imageCount = readPositiveInt(
+    state.genCountPerNode,
+    state.image_count,
+    state.imageCount,
+    project.production_config?.image_count,
+    project.config?.image_count,
+  );
+  const videoCount = readPositiveInt(
+    state.videoGenCountPerNode,
+    state.video_count,
+    state.videoCount,
+    project.production_config?.video_count,
+    project.config?.video_count,
+  );
+  const videoDuration = readPositiveInt(
+    state.defaultVideoDuration,
+    state.videoDuration,
+    state.video_duration,
+    project.production_config?.video_duration,
+    project.config?.video_duration,
+  );
+  const explicitAspectRatio =
+    nonEmptyStr(state.aspectRatio) ??
+    nonEmptyStr(state.aspect_ratio) ??
+    nonEmptyStr(project.production_config?.aspect_ratio) ??
+    nonEmptyStr(project.config?.aspect_ratio);
+  const hasProductionConfig =
+    imageCount !== undefined ||
+    videoCount !== undefined ||
+    videoDuration !== undefined ||
+    explicitAspectRatio !== undefined;
 
   return {
     id: project.id,
@@ -1122,6 +1176,16 @@ function mapRelayProject(project: RelayProject, originBase: string): GatewayProj
     description: project.description ?? "",
     topic,
     aspect_ratio: aspectRatio,
+    ...(hasProductionConfig
+      ? {
+          production_config: {
+            ...(explicitAspectRatio ? { aspect_ratio: explicitAspectRatio } : {}),
+            ...(imageCount !== undefined ? { image_count: imageCount } : {}),
+            ...(videoCount !== undefined ? { video_count: videoCount } : {}),
+            ...(videoDuration !== undefined ? { video_duration: videoDuration } : {}),
+          },
+        }
+      : {}),
     orchestrator: project.orchestrator,
     ...(project.manager ? { manager: {
       enabled: Boolean(project.manager.enabled),
@@ -1352,6 +1416,15 @@ function nonEmptyStr(value: unknown): string | undefined {
   return typeof value === "string" && value.trim().length > 0
     ? value.trim()
     : undefined;
+}
+
+function readPositiveInt(...values: unknown[]): number | undefined {
+  for (const value of values) {
+    if (typeof value === "number" && Number.isFinite(value) && value >= 1) {
+      return Math.round(value);
+    }
+  }
+  return undefined;
 }
 
 function buildQuery(

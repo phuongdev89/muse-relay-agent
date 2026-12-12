@@ -130,6 +130,7 @@ export async function runProjectConfigCommand(argv: string[]): Promise<Record<st
             ...current.productionConfig,
             ...(imageCount !== undefined ? { imageCount } : {}),
             ...(videoCount !== undefined ? { videoCount } : {}),
+            ...(videoDuration !== undefined ? { videoDuration } : {}),
           };
 
     return {
