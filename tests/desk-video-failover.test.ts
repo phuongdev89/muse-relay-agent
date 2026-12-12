@@ -753,3 +753,207 @@ test("cinema_manager retryScene forwards --agent and --exclude-agent to retryCin
     await rm(tmp, { recursive: true, force: true });
   }
 });
+
+test("orchestrator auto-fixes fixable invalid_input once and stops on unfixable invalid_input", async () => {
+  const { resumeProject } = await import("../src/index.js");
+  const tmp = await makeTempDir("desk-invalid-input-fix-");
+  const ws = path.join(tmp, "ws");
+  const originalFetch = globalThis.fetch;
+  const createBodies: Array<Record<string, unknown>> = [];
+  let jobCounter = 0;
+
+  try {
+    await initWorkspace(ws, {
+      title: "Invalid Input Fix",
+      topic: "Workshop",
+      summary: "8s",
+      targetDurationSeconds: 8,
+      aspectRatio: "16:9",
+      referenceFiles: [],
+      createdAt: "2026-12-12T00:00:00.000Z",
+    });
+    const manifest = await readManifest(ws);
+    manifest.projectId = "proj-fix-1";
+    manifest.brief.studioType = "ingredients";
+    manifest.assets = {
+      "start-id": {
+        assetId: "start-id",
+        projectId: "proj-fix-1",
+        sceneId: "scene-1",
+        jobId: "j0",
+        kind: "output",
+        relativePath: "assets/scene-1/start.png",
+        contentType: "image/png",
+        sizeBytes: 10,
+        sha256: "a",
+        verified: true,
+        downloadedAt: "2026-12-12T00:00:00.000Z",
+      },
+      "end-id": {
+        assetId: "end-id",
+        projectId: "proj-fix-1",
+        sceneId: "scene-1",
+        jobId: "j1",
+        kind: "output",
+        relativePath: "assets/scene-1/end.png",
+        contentType: "image/png",
+        sizeBytes: 10,
+        sha256: "b",
+        verified: true,
+        downloadedAt: "2026-12-12T00:00:00.000Z",
+      },
+    };
+    manifest.scenes = [
+      {
+        id: "scene-1",
+        index: 0,
+        durationSeconds: 8,
+        startPrompt: "Start",
+        endPrompt: "End",
+        videoPrompt: "Video",
+        startImagePath: "assets/scene-1/start.png",
+        endImagePath: "assets/scene-1/end.png",
+        referenceAssetIds: ["start-id", "end-id", "extra-id"],
+        status: "planned",
+      },
+    ];
+    await writeManifest(ws, manifest);
+
+    const projectPayload = {
+      id: "proj-fix-1",
+      name: "Invalid Input Fix",
+      topic: "Workshop",
+      orchestrator: "desk",
+      status: "running",
+      state_revision: 1,
+      created_at: "2026-12-12T00:00:00.000Z",
+      updated_at: "2026-12-12T00:00:00.000Z",
+      state: {
+        storyboard: {
+          scenes: [
+            {
+              id: "scene-1",
+              durationSeconds: 8,
+              startPrompt: "Start",
+              endPrompt: "End",
+              videoPrompt: "Video",
+              referenceAssetIds: ["start-id", "end-id", "extra-id"],
+            },
+          ],
+        },
+        scenes: [
+          {
+            id: "scene-1",
+            plan: {
+              id: "scene-1",
+              durationSeconds: 8,
+              startPrompt: "Start",
+              endPrompt: "End",
+              videoPrompt: "Video",
+              referenceAssetIds: ["start-id", "end-id", "extra-id"],
+            },
+          },
+        ],
+      },
+    };
+
+    const jobsMap = new Map<string, Record<string, unknown>>();
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const pathname = new URL(url).pathname;
+      const method = (init?.method ?? "GET").toUpperCase();
+
+      if (method === "GET" && pathname.endsWith("/capabilities")) {
+        return new Response(
+          JSON.stringify({
+            orchestrators: ["desk"],
+            image: { max_reference_assets: 4 },
+            video: { supports_start_end_frames: false, max_reference_assets: 5 },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (method === "GET" && pathname.endsWith("/projects/proj-fix-1")) {
+        return new Response(JSON.stringify({ project: projectPayload }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (method === "GET" && pathname.endsWith("/projects/proj-fix-1/assets")) {
+        return new Response(JSON.stringify({ items: [] }), {
+          status: 200,
+          headers: { "content-type": "application/json" } },
+        );
+      }
+      if (method === "GET" && pathname.endsWith("/projects/proj-fix-1/jobs")) {
+        return new Response(JSON.stringify({ jobs: Array.from(jobsMap.values()) }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (method === "POST" && pathname.endsWith("/projects/proj-fix-1/jobs")) {
+        const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        createBodies.push(body);
+        jobCounter += 1;
+        const jobId = `job-fix-${jobCounter}`;
+        const jobRecord = {
+          id: jobId,
+          project_id: "proj-fix-1",
+          scene_id: body.scene_id,
+          kind: body.kind,
+          node_type: body.node_type,
+          status: "failed",
+          idempotency_key: `idem-${jobCounter}`,
+          assigned_agent: { id: "agent-1", name: "Agent 1" },
+          result_asset_ids: [],
+          error:
+            jobCounter === 1
+              ? { code: "invalid_input", message: "reference_file_paths max 2 for video in frames mode", retryable: false }
+              : { code: "invalid_input", message: "invalid duration_seconds", retryable: false },
+          cancellation_requested: false,
+          created_at: `2026-12-12T00:00:0${jobCounter}.000Z`,
+          updated_at: `2026-12-12T00:00:0${jobCounter}.000Z`,
+        };
+        jobsMap.set(jobId, jobRecord);
+        return new Response(JSON.stringify({ job_id: jobId }), {
+          status: 202,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (method === "GET" && pathname.includes("/projects/proj-fix-1/jobs/")) {
+        const jobId = pathname.split("/").pop()!;
+        return new Response(JSON.stringify({ job: jobsMap.get(jobId) }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response(JSON.stringify({ error: { code: "not_found" } }), {
+        status: 404,
+        headers: { "content-type": "application/json" },
+      });
+    }) as typeof fetch;
+
+    const client = new HttpDeskGatewayClient({
+      baseUrl: "http://mock-gateway.local",
+      token: "test-token",
+    });
+    const res = await resumeProject({
+      workspaceDir: ws,
+      client,
+      pollIntervalMs: 10,
+      timeoutMs: 2000,
+    });
+
+    // scene-1:video failed with fixable invalid_input ("reference_file_paths max 2 for video in frames mode")
+    // -> retried once with video_mode: "frames" and [start-id, end-id];
+    // second failure ("invalid duration_seconds") is unfixable -> stopped immediately without 3rd retry.
+    assert.equal(createBodies.length, 2);
+    assert.equal(createBodies[1]?.video_mode, "frames");
+    assert.deepEqual(createBodies[1]?.reference_asset_ids, ["start-id", "end-id"]);
+    assert.equal(res.failedJobs.length, 1);
+    assert.equal(res.failedJobs[0]?.errorCode, "invalid_input");
+  } finally {
+    globalThis.fetch = originalFetch;
+    await rm(tmp, { recursive: true, force: true });
+  }
+});

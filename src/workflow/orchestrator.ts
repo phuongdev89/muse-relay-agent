@@ -440,7 +440,8 @@ export async function dispatchAndPollSceneJobs(
         await reconcileJob(workspaceDir, updatedJob);
         if (
           updatedJob.status === "failed" &&
-          updatedJob.error_code === "invalid_params"
+          (updatedJob.error_code === "invalid_params" ||
+            updatedJob.error_code === "invalid_input")
         ) {
           const nodeKey = `${updatedJob.scene_id}:${updatedJob.node_type}`;
           const scene = manifest.scenes.find((s) => s.id === updatedJob.scene_id);
