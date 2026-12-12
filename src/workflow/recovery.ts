@@ -8,7 +8,7 @@ import {
   reconcileProjectSnapshot,
   registerVerifiedAsset,
   updateIntentStatus,
-  writeManifest,
+  updateManifest,
 } from "../manifest.js";
 import type {
   GatewayCapabilities,
@@ -100,7 +100,7 @@ export async function syncProjectSnapshot(
   if (options.downloadSucceededAssets !== false) {
     manifest = await readManifest(workspaceDir);
     for (const job of jobs) {
-      if (job.status !== "succeeded") continue;
+      if (job.status !== "succeeded" && !(job.status === "running" && job.review_candidates)) continue;
       for (const assetId of job.asset_ids) {
         if (manifest.assets[assetId]?.verified) continue;
         const { relativePath } = await downloadVerifyAndRegisterAsset({
@@ -122,7 +122,7 @@ export async function syncProjectSnapshot(
 
   // Reconcile canonical scene.video (asset_id / file_path) from Canvas/project snapshot
   manifest = await readManifest(workspaceDir);
-  let scenesModified = false;
+  const videoPathUpdates = new Map<string, string | undefined>();
   for (const scene of project.scenes) {
     if (scene.video === undefined) continue;
     const canonicalAssetId = scene.video?.asset_id?.trim();
@@ -167,8 +167,7 @@ export async function syncProjectSnapshot(
           const expectedPath = verifiedAsset.relativePath;
           const mScene = manifest.scenes.find((s) => s.id === scene.id);
           if (mScene && mScene.videoPath !== expectedPath) {
-            mScene.videoPath = expectedPath;
-            scenesModified = true;
+            videoPathUpdates.set(scene.id, expectedPath);
           }
         }
       }
@@ -176,13 +175,17 @@ export async function syncProjectSnapshot(
       // Canvas unselected/cleared the clip or canonical asset is missing
       const mScene = manifest.scenes.find((s) => s.id === scene.id);
       if (mScene && mScene.videoPath !== undefined) {
-        mScene.videoPath = undefined;
-        scenesModified = true;
+        videoPathUpdates.set(scene.id, undefined);
       }
     }
   }
-  if (scenesModified) {
-    await writeManifest(workspaceDir, manifest);
+  if (videoPathUpdates.size > 0) {
+    await updateManifest(workspaceDir, (current) => ({
+      ...current,
+      scenes: current.scenes.map((s) =>
+        videoPathUpdates.has(s.id) ? { ...s, videoPath: videoPathUpdates.get(s.id) } : s,
+      ),
+    }));
   }
 
   const caps = await withTransientRetry(() => client.getCapabilities()).catch(
@@ -210,6 +213,7 @@ export interface ResumeProjectOptions {
   keyframes?: boolean;
   keyframesOnly?: boolean;
   reviewCandidates?: boolean;
+  noEarlyReview?: boolean;
 }
 
 export interface ResumeProjectResult {
@@ -315,9 +319,25 @@ export async function resumeProject(
         continue;
       }
 
-      let payload = buildCreateJobPayload(
-        manifest, scene, nodeType, capabilities, intent.reviewCandidates,
-      );
+      let payload: ReturnType<typeof buildCreateJobPayload>;
+      try {
+        payload = buildCreateJobPayload(
+          manifest, scene, nodeType, capabilities, intent.reviewCandidates,
+        );
+      } catch (err) {
+        if (nodeType === "video") {
+          const fallbackPayload = buildCreateJobPayload(
+            manifest, scene, nodeType, undefined, intent.reviewCandidates,
+          );
+          if (computePayloadFingerprint(fallbackPayload) === intent.payloadHash) {
+            payload = fallbackPayload;
+          } else {
+            throw err;
+          }
+        } else {
+          throw err;
+        }
+      }
       if (nodeType === "end" && computePayloadFingerprint(payload) !== intent.payloadHash) {
         // Older End intents were submitted without the Start frame reference.
         const legacyPayload = buildCreateJobPayload(
@@ -522,6 +542,7 @@ export async function resumeProject(
 
   const orchestrated = await dispatchAndPollSceneJobs({
     reviewCandidates: options.reviewCandidates,
+    noEarlyReview: options.noEarlyReview,
     workspaceDir,
     client,
     capabilities,
@@ -552,6 +573,8 @@ export interface RetrySceneOptions {
   client: DeskGatewayClient;
   sceneId: string;
   nodeType?: NodeType;
+  preferredAgent?: string;
+  excludeAgentIds?: string[];
   wait?: boolean;
   reviewCandidates?: boolean;
   pollIntervalMs?: number;
@@ -728,6 +751,8 @@ export async function retryScene(
     capabilities,
     idempotencyKey: newKey,
     reviewCandidates: options.reviewCandidates,
+    preferredAgent: options.preferredAgent,
+    excludeAgentIds: options.excludeAgentIds,
   });
 
   const downloadedAssets: string[] = [];

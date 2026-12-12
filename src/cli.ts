@@ -55,7 +55,7 @@ function getTopLevelHelp(): Record<string, unknown> {
       "character-reference": "Generate, attach, update prompt, or clear images in the canvas reference node",
       "project-config": "Update canvas config node settings (--aspect-ratio, --image-count, --video-duration)",
       "select-frame": "Approve one reviewed keyframe candidate (--job, --asset)",
-      retry: "Retry a failed/cancelled scene node with a new idempotency key (--scene, --node, --poll-interval-ms, --timeout-ms, --no-wait)",
+      retry: "Retry a failed/cancelled scene node with a new idempotency key (--scene, --node, --agent, --exclude-agent, --poll-interval-ms, --timeout-ms, --no-wait)",
       group: "Manage project groups: create | link | info | update | send | messages",
       export: "Assemble timeline with FFmpeg, mix audio & subtitles, verify with ffprobe, write qa-report.json, and upload final.mp4 (--fps, --skip-upload)",
       capabilities: "Query Relay Gateway /capabilities",

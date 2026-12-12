@@ -907,7 +907,7 @@ components:
           schema:
             $ref: "#/components/schemas/Error"
     UnprocessableEntity:
-      description: Semantic validation failed
+      description: Semantic validation failed (e.g. `reference_asset_limit_exceeded`, `invalid_input`, `unknown_reference_asset`, `unknown_scene`)
       content:
         application/json:
           schema:
@@ -1337,13 +1337,22 @@ components:
             type: string
         preferred_agent:
           type: string
+          description: Optional preferred agent ID, evaluated after free-quota and non-Gmail dispatch priorities.
+        exclude_agent_ids:
+          type: array
+          items:
+            type: string
+          description: Optional list of agent IDs to exclude from candidate selection for this job.
         count:
           type: integer
           minimum: 1
-          description: Number of parallel outputs requested for the same image node.
+          description: Number of parallel outputs requested for the same node.
         review_candidates:
           type: boolean
-          description: For Start-End Frames image jobs, request up to four distinct eligible workers and defer selection until QA approval.
+          description: For Start-End Frames image or video jobs, request distinct eligible workers and defer selection until QA approval (supports early selection at >2/3 completion).
+        top_up:
+          type: boolean
+          description: Allow dispatching an additional job for a node with an active/unapproved round when the requested candidate count increases mid-run.
 
     Job:
       type: object
@@ -1390,14 +1399,24 @@ components:
           maximum: 4
         error_code:
           type: [string, "null"]
+          description: Structured failure code (e.g. `content_policy_rejected`, `invalid_input`, `worker_quota_exceeded`, `worker_timeout`, `upstream_error`).
         error_message:
           type: [string, "null"]
+          description: Sanitized, actionable error description from the Gateway or worker.
         retryable:
           type: boolean
+          description: True for transient worker/infra errors (`worker_quota_exceeded`, `worker_timeout`, `upstream_error`); false for `content_policy_rejected` and `invalid_input`.
         cancel_requested:
           type: boolean
         assigned_agent:
-          type: [string, "null"]
+          type: [object, "null"]
+          description: The worker agent assigned to the latest attempt, or null if not yet assigned.
+          required: [id, name]
+          properties:
+            id:
+              type: string
+            name:
+              type: string
         created_at:
           type: string
           format: date-time

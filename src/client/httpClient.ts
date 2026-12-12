@@ -1,34 +1,36 @@
 import { redactObject } from "../config.js";
 import { createIdempotencyKey } from "../manifest.js";
-import type {
-  AssetKind,
-  AssetListResponse,
-  CharacterReferenceRequest,
-  CharacterReferenceResponse,
-  CreateGroupRequest,
-  CreateJobRequest,
-  CreateProjectRequest,
-  GatewayAsset,
-  GatewayCapabilities,
-  GatewayErrorBody,
-  GatewayGroup,
-  GatewayJob,
-  GatewayProject,
-  GroupListResponse,
-  GroupMessage,
-  GroupMessageCursor,
-  GroupMessagesPage,
-  JobListResponse,
-  PostGroupMessageRequest,
-  PostGroupMessageResponse,
-  ProjectGrantSummary,
-  PutStoryboardRequest,
-  PutStoryboardResponse,
-  SceneRole,
-  StoryboardScene,
-  UpdateGroupRequest,
-  UpdateProjectRequest,
-  UploadAssetRequest,
+import {
+  type AssetKind,
+  type AssetListResponse,
+  type AssignedAgent,
+  type CharacterReferenceRequest,
+  type CharacterReferenceResponse,
+  type CreateGroupRequest,
+  type CreateJobRequest,
+  type CreateProjectRequest,
+  type GatewayAsset,
+  type GatewayCapabilities,
+  type GatewayErrorBody,
+  type GatewayGroup,
+  type GatewayJob,
+  type GatewayProject,
+  type GroupListResponse,
+  type GroupMessage,
+  type GroupMessageCursor,
+  type GroupMessagesPage,
+  type JobListResponse,
+  normalizeAssignedAgent,
+  type PostGroupMessageRequest,
+  type PostGroupMessageResponse,
+  type ProjectGrantSummary,
+  type PutStoryboardRequest,
+  type PutStoryboardResponse,
+  type SceneRole,
+  type StoryboardScene,
+  type UpdateGroupRequest,
+  type UpdateProjectRequest,
+  type UploadAssetRequest,
 } from "../types.js";
 import {
   type CinemaManagerRetryResponse,
@@ -90,9 +92,18 @@ interface RelayScene {
   scaleAnchorDesc?: string;
   stateChange?: string;
   referenceAssetIds?: string[];
+  startFrame?: {
+    prompt?: string;
+    [key: string]: unknown;
+  };
+  endFrame?: {
+    prompt?: string;
+    [key: string]: unknown;
+  };
   video?: {
     asset_id?: string | null;
     file_path?: string | null;
+    customVideoPrompt?: string;
     [key: string]: unknown;
   };
 }
@@ -118,7 +129,11 @@ interface RelayProject {
       totalDurationSeconds?: number;
       scenes?: RelayScene[];
     };
-    scenes?: Array<RelayScene | { plan?: RelayScene }>;
+    scenes?: Array<
+      RelayScene & {
+        plan?: RelayScene;
+      }
+    >;
     [key: string]: unknown;
   };
   status?: "active" | "done";
@@ -135,7 +150,7 @@ interface RelayJob {
   node_type: "start" | "end" | "video";
   status: "queued" | "running" | "succeeded" | "failed" | "cancelled";
   cancellation_requested: boolean;
-  assigned_agent?: string;
+  assigned_agent?: AssignedAgent | string | null;
   phase?: GatewayJob["phase"];
   result_asset_ids: string[];
   candidates?: Array<{
@@ -458,6 +473,13 @@ export class HttpDeskGatewayClient implements DeskGatewayClient {
         : {}),
       count: request.count ?? 1,
       ...(request.review_candidates ? { review_candidates: true } : {}),
+      ...(request.top_up ? { top_up: true } : {}),
+      ...(request.preferred_agent?.trim()
+        ? { preferred_agent: request.preferred_agent.trim() }
+        : {}),
+      ...(request.exclude_agent_ids?.length
+        ? { exclude_agent_ids: request.exclude_agent_ids }
+        : {}),
     };
     const accepted = await this.requestJson<{ job_id: string }>(
       "POST",
@@ -474,7 +496,11 @@ export class HttpDeskGatewayClient implements DeskGatewayClient {
       status: "queued",
       idempotency_key: idempotencyKey,
       asset_ids: [],
-      ...(request.review_candidates ? { review_candidates: true } : {}),
+      ...(request.review_candidates
+        ? { review_candidates: true, worker_count: request.count ?? 1 }
+        : request.count && request.count > 1
+          ? { worker_count: request.count }
+          : {}),
       error_code: null,
       error_message: null,
       retryable: false,
@@ -1009,31 +1035,64 @@ function mapRelayProject(project: RelayProject, originBase: string): GatewayProj
   const sbScenes = Array.isArray(state.storyboard?.scenes)
     ? state.storyboard.scenes
     : null;
-  const rawStateScenes = Array.isArray(state.scenes)
+  const rawStateScenes: RelayScene[] = Array.isArray(state.scenes)
     ? state.scenes.map((item) => {
-        if (
-          item &&
-          typeof item === "object" &&
-          "plan" in item &&
-          item.plan &&
-          typeof item.plan === "object"
-        ) {
-          const itemWithVideo = item as { plan: RelayScene; video?: RelayScene["video"] };
-          return itemWithVideo.video !== undefined && itemWithVideo.plan.video === undefined
-            ? { ...itemWithVideo.plan, video: itemWithVideo.video }
-            : itemWithVideo.plan;
+        if (!item || typeof item !== "object") return {} as RelayScene;
+        const record = item as RelayScene & { plan?: RelayScene };
+        const base: RelayScene =
+          record.plan && typeof record.plan === "object"
+            ? { ...record.plan }
+            : { ...record };
+        if (record.startFrame !== undefined && base.startFrame === undefined) {
+          base.startFrame = record.startFrame;
         }
-        return item as RelayScene;
+        if (record.endFrame !== undefined && base.endFrame === undefined) {
+          base.endFrame = record.endFrame;
+        }
+        if (record.video !== undefined) {
+          base.video = base.video
+            ? { ...base.video, ...record.video }
+            : record.video;
+        }
+        return base;
       })
     : [];
+  const stateById = new Map(
+    rawStateScenes
+      .filter((s) => typeof s.id === "string" && s.id.trim().length > 0)
+      .map((s) => [s.id as string, s]),
+  );
   const relayScenes =
     sbScenes && sbScenes.length > 0
       ? sbScenes.map((sbScene, idx) => {
-          const stateScene = rawStateScenes[idx];
-          if (sbScene.video === undefined && stateScene?.video !== undefined) {
-            return { ...sbScene, video: stateScene.video };
-          }
-          return sbScene;
+          const stateScene =
+            (typeof sbScene.id === "string" ? stateById.get(sbScene.id) : undefined) ??
+            rawStateScenes[idx];
+          if (!stateScene) return sbScene;
+          const startPrompt =
+            nonEmptyStr(stateScene.startFrame?.prompt) ??
+            nonEmptyStr(sbScene.startFrame?.prompt) ??
+            nonEmptyStr(stateScene.startPrompt) ??
+            nonEmptyStr(sbScene.startPrompt);
+          const endPrompt =
+            nonEmptyStr(stateScene.endFrame?.prompt) ??
+            nonEmptyStr(sbScene.endFrame?.prompt) ??
+            nonEmptyStr(stateScene.endPrompt) ??
+            nonEmptyStr(sbScene.endPrompt);
+          const videoPrompt =
+            nonEmptyStr(stateScene.video?.customVideoPrompt) ??
+            nonEmptyStr(sbScene.video?.customVideoPrompt) ??
+            nonEmptyStr(stateScene.videoPrompt) ??
+            nonEmptyStr(sbScene.videoPrompt);
+          return {
+            ...sbScene,
+            ...(startPrompt !== undefined ? { startPrompt } : {}),
+            ...(endPrompt !== undefined ? { endPrompt } : {}),
+            ...(videoPrompt !== undefined ? { videoPrompt } : {}),
+            ...(sbScene.video === undefined && stateScene.video !== undefined
+              ? { video: stateScene.video }
+              : {}),
+          };
         })
       : rawStateScenes;
   const scenes = relayScenes.map(mapRelaySceneToStoryboardScene);
@@ -1105,9 +1164,15 @@ function mapRelaySceneToStoryboardScene(
     ...(nonEmptyStr(scene.editorialTrimNotes)
       ? { editorial_trim_notes: scene.editorialTrimNotes }
       : {}),
-    start_prompt: typeof scene.startPrompt === "string" ? scene.startPrompt : "",
-    end_prompt: typeof scene.endPrompt === "string" ? scene.endPrompt : "",
-    video_prompt: typeof scene.videoPrompt === "string" ? scene.videoPrompt : "",
+    start_prompt:
+      nonEmptyStr(scene.startFrame?.prompt) ??
+      (typeof scene.startPrompt === "string" ? scene.startPrompt : ""),
+    end_prompt:
+      nonEmptyStr(scene.endFrame?.prompt) ??
+      (typeof scene.endPrompt === "string" ? scene.endPrompt : ""),
+    video_prompt:
+      nonEmptyStr(scene.video?.customVideoPrompt) ??
+      (typeof scene.videoPrompt === "string" ? scene.videoPrompt : ""),
     ...(nonEmptyStr(scene.scaleAnchorDesc)
       ? { scale_anchor_desc: scene.scaleAnchorDesc }
       : {}),
@@ -1168,12 +1233,16 @@ function mapRelayJob(job: RelayJob): GatewayJob {
     idempotency_key: "",
     asset_ids: Array.isArray(job.result_asset_ids) ? job.result_asset_ids : [],
     ...(Array.isArray(job.candidates) ? { candidates: job.candidates } : {}),
-    ...(job.review_candidates ? { review_candidates: true, worker_count: job.worker_count } : {}),
+    ...(job.review_candidates
+      ? { review_candidates: true, worker_count: job.worker_count }
+      : job.worker_count !== undefined
+        ? { worker_count: job.worker_count }
+        : {}),
     error_code: job.error?.code ?? null,
     error_message: job.error?.message ?? job.error?.code ?? null,
     retryable: Boolean(job.error?.retryable),
     cancel_requested: Boolean(job.cancellation_requested),
-    assigned_agent: job.assigned_agent ?? null,
+    assigned_agent: normalizeAssignedAgent(job.assigned_agent),
     created_at: job.created_at,
     updated_at: job.updated_at,
     started_at: null,

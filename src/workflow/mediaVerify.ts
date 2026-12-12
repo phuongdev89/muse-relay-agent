@@ -271,6 +271,7 @@ export async function downloadVerifyAndRegisterAsset(
     jobId,
     kind: assetMeta.kind,
     nodeType: options.candidate ? undefined : nodeType,
+    candidate: options.candidate,
     relativePath: relPath,
     contentType,
     expectedSha256,

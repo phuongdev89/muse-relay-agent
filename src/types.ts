@@ -61,6 +61,8 @@ export interface ManifestScene {
   endImagePath?: string;
   /** Local relative path for video clip (e.g. `assets/scene-1/clip.mp4`) */
   videoPath?: string;
+  imageCount?: number;
+  videoCount?: number;
   status: ManifestSceneStatus;
 }
 
@@ -100,6 +102,32 @@ export interface IdempotencyRecord {
   updatedAt: string;
 }
 
+export interface AssignedAgent {
+  id: string;
+  name: string;
+}
+
+export function normalizeAssignedAgent(value: unknown): AssignedAgent | null {
+  if (value && typeof value === "object") {
+    const obj = value as { id?: unknown; name?: unknown };
+    const id = typeof obj.id === "string" && obj.id.trim().length > 0 ? obj.id.trim() : undefined;
+    const name =
+      typeof obj.name === "string" && obj.name.trim().length > 0 ? obj.name.trim() : undefined;
+    if (id) {
+      return { id, name: name ?? id };
+    }
+    if (name) {
+      return { id: name, name };
+    }
+    return null;
+  }
+  if (typeof value === "string" && value.trim().length > 0) {
+    const trimmed = value.trim();
+    return { id: trimmed, name: trimmed };
+  }
+  return null;
+}
+
 export interface ManifestJob {
   jobId: string;
   projectId: string;
@@ -113,10 +141,11 @@ export interface ManifestJob {
   assetIds: string[];
   reviewCandidates?: boolean;
   workerCount?: number;
+  earlyReviewSeenCount?: number;
   errorCode: string | null;
   errorMessage: string | null;
   retryable: boolean;
-  assignedAgent: string | null;
+  assignedAgent: AssignedAgent | null;
   createdAt: string;
   updatedAt: string;
   startedAt: string | null;
@@ -162,6 +191,10 @@ export interface ProjectManifest {
   orchestrator: OrchestratorMode;
   manager?: GatewayProject["manager"];
   studio_type?: StudioType;
+  productionConfig?: {
+    imageCount?: number;
+    videoCount?: number;
+  };
   stateRevision: number;
   storyboardRevision: number;
   groupId: string | null;
@@ -331,8 +364,10 @@ export interface CreateJobRequest {
   aspect_ratio?: string;
   reference_asset_ids?: string[];
   preferred_agent?: string;
+  exclude_agent_ids?: string[];
   count?: number;
   review_candidates?: boolean;
+  top_up?: boolean;
 }
 
 export interface GatewayJob {
@@ -357,7 +392,7 @@ export interface GatewayJob {
   error_message: string | null;
   retryable: boolean;
   cancel_requested: boolean;
-  assigned_agent?: string | null;
+  assigned_agent?: AssignedAgent | null;
   created_at: string;
   updated_at: string;
   started_at?: string | null;

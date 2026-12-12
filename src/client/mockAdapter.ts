@@ -49,12 +49,28 @@ export interface MockFailureRule {
   remainingFailures?: number;
 }
 
+export interface MockAgent {
+  id: string;
+  name: string;
+  capabilities: Array<"chat" | "image" | "video">;
+  live: boolean;
+  freeQuota?: number;
+  email?: string;
+  extraTokens?: number;
+  recentSpeedMs?: number;
+  qaScore?: number;
+  cooldownUntil?: string | null;
+  consecutiveFailures?: number;
+}
+
 export interface MockAdapterOptions {
   statePath: string;
   /** Number of `getJob` polls before a queued job reaches terminal state (default: 2). */
   pollsToComplete?: number;
   /** Whether to synthesize real PNG/MP4 via ffmpeg (default: true). */
   useFfmpeg?: boolean;
+  /** Optional initial agent roster for dispatch/failover testing. */
+  agents?: MockAgent[];
 }
 
 interface StoredIdempotencyEntry {
@@ -69,6 +85,10 @@ interface StoredIdempotencyEntry {
 interface InternalJobMeta {
   pollCount: number;
   durationSeconds: number;
+  excludeAgentIds?: string[];
+  triedAgentIds?: string[];
+  failoverCount?: number;
+  preferredAgent?: string;
 }
 
 interface MockProjectState {
@@ -90,20 +110,34 @@ interface MockPersistedState {
   idempotency: Record<string, StoredIdempotencyEntry>;
   dropNextAckCount: number;
   failureRules: Record<string, MockFailureRule>;
+  agentFailureRules?: Record<string, MockFailureRule>;
+  agents?: MockAgent[];
 }
 
-const DEFAULT_AGENTS = [
+const DEFAULT_AGENTS: MockAgent[] = [
   {
     id: "agent-visual-01",
     name: "Visual Agent",
-    capabilities: ["chat", "image"] as Array<"chat" | "image" | "video">,
+    capabilities: ["chat", "image"],
     live: true,
+    freeQuota: 100,
+    email: "visual@example.com",
   },
   {
     id: "agent-motion-01",
     name: "Motion Agent",
-    capabilities: ["chat", "video"] as Array<"chat" | "image" | "video">,
+    capabilities: ["chat", "video"],
     live: true,
+    freeQuota: 100,
+    email: "motion@example.com",
+  },
+  {
+    id: "agent-motion-02",
+    name: "Motion Agent 2",
+    capabilities: ["chat", "video"],
+    live: true,
+    freeQuota: 50,
+    email: "motion2@example.com",
   },
 ];
 
@@ -116,12 +150,14 @@ export class MockDeskGatewayClient implements DeskGatewayClient {
   private readonly blobDir: string;
   private readonly pollsToComplete: number;
   private readonly useFfmpeg: boolean;
+  private readonly initialAgents?: MockAgent[];
 
   constructor(options: MockAdapterOptions) {
     this.statePath = path.resolve(options.statePath);
     this.blobDir = path.join(path.dirname(this.statePath), "mock-blobs");
     this.pollsToComplete = Math.max(1, options.pollsToComplete ?? 2);
     this.useFfmpeg = options.useFfmpeg ?? true;
+    this.initialAgents = options.agents;
   }
 
   /**
@@ -157,7 +193,31 @@ export class MockDeskGatewayClient implements DeskGatewayClient {
     await this.saveState(state);
   }
 
+  async setAgents(agents: MockAgent[]): Promise<void> {
+    const state = await this.loadState();
+    state.agents = structuredClone(agents);
+    await this.saveState(state);
+  }
+
+  async setAgentFailure(agentId: string, rule: MockFailureRule): Promise<void> {
+    const state = await this.loadState();
+    state.agentFailureRules = state.agentFailureRules ?? {};
+    state.agentFailureRules[agentId] = {
+      ...rule,
+      remainingFailures: rule.remainingFailures ?? 1,
+    };
+    await this.saveState(state);
+  }
+
+  async getAgentState(agentId: string): Promise<MockAgent | undefined> {
+    const state = await this.loadState();
+    const agents = state.agents ?? this.initialAgents ?? DEFAULT_AGENTS;
+    return structuredClone(agents.find((a) => a.id === agentId));
+  }
+
   async getCapabilities(): Promise<GatewayCapabilities> {
+    const state = await this.loadState();
+    const agents = state.agents ?? this.initialAgents ?? DEFAULT_AGENTS;
     return {
       api_version: "1.0.0",
       orchestrators: ["desk", "cinema_manager"],
@@ -181,7 +241,12 @@ export class MockDeskGatewayClient implements DeskGatewayClient {
       groups_enabled: true,
       polling_interval_ms: 500,
       idempotency_ttl_seconds: 86400,
-      available_agents: DEFAULT_AGENTS,
+      available_agents: agents.map((a) => ({
+        id: a.id,
+        name: a.name,
+        capabilities: a.capabilities,
+        live: a.live,
+      })),
     };
   }
 
@@ -313,6 +378,27 @@ export class MockDeskGatewayClient implements DeskGatewayClient {
     return structuredClone(entry.project);
   }
 
+  async updateConfig(
+    projectId: string,
+    request: { aspect_ratio?: string; image_count?: number; video_count?: number; video_duration?: number },
+  ): Promise<{ aspect_ratio?: string; image_count?: number; video_count?: number; video_duration?: number; state_revision: number; updated_at: string }> {
+    const state = await this.loadState();
+    const entry = this.requireProject(state, projectId);
+    const now = new Date().toISOString();
+    if (request.aspect_ratio) entry.project.aspect_ratio = request.aspect_ratio;
+    entry.project.state_revision += 1;
+    entry.project.updated_at = now;
+    await this.saveState(state);
+    return {
+      aspect_ratio: entry.project.aspect_ratio,
+      ...(request.image_count !== undefined ? { image_count: request.image_count } : {}),
+      ...(request.video_count !== undefined ? { video_count: request.video_count } : {}),
+      ...(request.video_duration !== undefined ? { video_duration: request.video_duration } : {}),
+      state_revision: entry.project.state_revision,
+      updated_at: now,
+    };
+  }
+
   async putStoryboard(
     projectId: string,
     request: PutStoryboardRequest,
@@ -422,11 +508,47 @@ export class MockDeskGatewayClient implements DeskGatewayClient {
       }
     }
 
+    const existingSameTarget = Object.values(entry.jobs).find(
+      (j) =>
+        j.scene_id === request.scene_id &&
+        j.node_type === request.node_type &&
+        (j.status === "queued" || j.status === "running"),
+    );
+    if (existingSameTarget && !request.top_up) {
+      throw new GatewayError(409, {
+        code: "scene_job_active",
+        message: `An active job already exists for ${request.scene_id}:${request.node_type}`,
+        retryable: false,
+      });
+    }
+
+    const excludeIds = request.exclude_agent_ids ?? [];
+    if (request.preferred_agent && excludeIds.includes(request.preferred_agent)) {
+      throw new GatewayError(422, {
+        code: "invalid_input",
+        message: `preferred_agent '${request.preferred_agent}' cannot also be in exclude_agent_ids`,
+        retryable: false,
+      });
+    }
+
     const now = new Date().toISOString();
     const jobId = `job_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
-    const assignedAgent =
-      request.preferred_agent ??
-      (request.job_type === "video" ? "Motion Agent" : "Visual Agent");
+    const agents = state.agents ?? (this.initialAgents ? structuredClone(this.initialAgents) : structuredClone(DEFAULT_AGENTS));
+    state.agents = agents;
+    const chosenAgent = this.selectEligibleAgent(
+      agents,
+      request.job_type,
+      request.preferred_agent,
+      excludeIds,
+    );
+    if (!chosenAgent) {
+      throw new GatewayError(422, {
+        code: "no_eligible_agent",
+        message: `No eligible live '${request.job_type}' agent available`,
+        retryable: true,
+      });
+    }
+    const assignedAgent = { id: chosenAgent.id, name: chosenAgent.name };
 
     const job: GatewayJob = {
       id: jobId,
@@ -437,7 +559,11 @@ export class MockDeskGatewayClient implements DeskGatewayClient {
       status: "queued",
       idempotency_key: idempotencyKey,
       asset_ids: [],
-      ...(request.review_candidates ? { review_candidates: true, worker_count: request.count ?? 1 } : {}),
+      ...(request.review_candidates
+        ? { review_candidates: true, worker_count: request.count ?? 1 }
+        : request.count && request.count > 1
+          ? { worker_count: request.count }
+          : {}),
       error_code: null,
       error_message: null,
       retryable: false,
@@ -453,6 +579,10 @@ export class MockDeskGatewayClient implements DeskGatewayClient {
     entry.jobMeta[jobId] = {
       pollCount: 0,
       durationSeconds: request.duration_seconds ?? scene?.duration_seconds ?? 8,
+      excludeAgentIds: [...excludeIds],
+      triedAgentIds: [chosenAgent.id],
+      failoverCount: 0,
+      preferredAgent: request.preferred_agent,
     };
     this.storeIdempotency(state, scope, idempotencyKey, request, jobId, job);
 
@@ -514,10 +644,58 @@ export class MockDeskGatewayClient implements DeskGatewayClient {
   }
 
   async selectFrame(projectId: string, jobId: string, assetId: string): Promise<void> {
-    const job = await this.getJob(projectId, jobId);
-    if (job.status !== "succeeded" || !job.review_candidates || !job.asset_ids.includes(assetId)) {
+    const state = await this.loadState();
+    const entry = this.requireProject(state, projectId);
+    const job = entry.jobs[jobId];
+    if (!job) {
       throw new GatewayError(404, { code: "frame_candidate_not_found", message: "Frame candidate not found", retryable: false });
     }
+    if (job.status === "queued" || job.status === "running") {
+      await this.advanceJobLifecycle(state, entry, job);
+    }
+    if ((job.status !== "succeeded" && job.status !== "running") || !job.review_candidates || !job.asset_ids.includes(assetId)) {
+      throw new GatewayError(404, { code: "frame_candidate_not_found", message: "Frame candidate not found", retryable: false });
+    }
+    const targetJobsAsc = Object.values(entry.jobs)
+      .filter((j) => j.scene_id === job.scene_id && j.node_type === job.node_type)
+      .sort((a, b) => a.created_at.localeCompare(b.created_at) || a.id.localeCompare(b.id));
+    let roundStartIdx = 0;
+    for (let i = targetJobsAsc.length - 1; i >= 0; i -= 1) {
+      const row = targetJobsAsc[i]!;
+      if (row.status === "failed" || row.status === "cancelled") {
+        roundStartIdx = i + 1;
+        break;
+      }
+    }
+    const roundJobs = targetJobsAsc.slice(roundStartIdx).filter((j) => j.review_candidates);
+    if (roundJobs.some((j) => j.status === "running" || j.status === "queued")) {
+      const expectedCount = roundJobs.reduce((sum, j) => sum + (j.worker_count ?? 1), 0);
+      const uniqueAssets = new Set(roundJobs.flatMap((j) => j.asset_ids));
+      if (uniqueAssets.size * 3 <= expectedCount * 2) {
+        throw new GatewayError(409, {
+          code: "early_selection_threshold_not_met",
+          message: `Cannot select early while round is active: received ${uniqueAssets.size}/${expectedCount} (requires > 2/3).`,
+          retryable: false,
+        });
+      }
+    }
+    const now = new Date().toISOString();
+    if (job.status === "running") {
+      job.status = "succeeded";
+      job.completed_at = now;
+      job.updated_at = now;
+    }
+    for (const other of Object.values(entry.jobs)) {
+      if (other.id !== job.id && other.scene_id === job.scene_id && other.node_type === job.node_type &&
+          (other.status === "queued" || other.status === "running")) {
+        other.status = "cancelled";
+        other.error_code = "cancelled_by_owner";
+        other.error_message = "Superseded by candidate selection";
+        other.completed_at = now;
+        other.updated_at = now;
+      }
+    }
+    await this.saveState(state);
   }
 
   async cancelJob(projectId: string, jobId: string): Promise<GatewayJob> {
@@ -901,6 +1079,81 @@ export class MockDeskGatewayClient implements DeskGatewayClient {
       return;
     }
 
+    // Check agent-level failure rules with Gateway-side failover & cooldown
+    const currentAgentId = job.assigned_agent?.id;
+    const agentRule = currentAgentId ? state.agentFailureRules?.[currentAgentId] : undefined;
+    if (agentRule && (agentRule.remainingFailures ?? 0) > 0 && currentAgentId) {
+      agentRule.remainingFailures = Math.max(0, (agentRule.remainingFailures ?? 1) - 1);
+      if (agentRule.remainingFailures === 0 && state.agentFailureRules) {
+        delete state.agentFailureRules[currentAgentId];
+      }
+
+      const isNonRetryablePolicyOrInput =
+        !agentRule.retryable ||
+        agentRule.errorCode === "content_policy_rejected" ||
+        agentRule.errorCode === "invalid_input";
+
+      if (isNonRetryablePolicyOrInput) {
+        job.status = "failed";
+        job.error_code = agentRule.errorCode;
+        job.error_message = agentRule.errorMessage;
+        job.retryable = false;
+        job.completed_at = now;
+        job.updated_at = now;
+        return;
+      }
+
+      // Transient worker/infra failure: put failed agent in cooldown and failover if eligible
+      const agents = state.agents ?? structuredClone(this.initialAgents ?? DEFAULT_AGENTS);
+      state.agents = agents;
+      const failedAgent = agents.find((a) => a.id === currentAgentId);
+      if (failedAgent) {
+        failedAgent.consecutiveFailures = (failedAgent.consecutiveFailures ?? 0) + 1;
+        failedAgent.cooldownUntil = new Date(Date.now() + 60_000).toISOString();
+      }
+
+      const tried = new Set([...(meta.excludeAgentIds ?? []), ...(meta.triedAgentIds ?? [])]);
+      const nextAgent =
+        (meta.failoverCount ?? 0) < 2
+          ? this.selectEligibleAgent(
+              agents,
+              job.job_type,
+              meta.preferredAgent,
+              Array.from(tried),
+            )
+          : null;
+
+      if (nextAgent) {
+        meta.failoverCount = (meta.failoverCount ?? 0) + 1;
+        meta.triedAgentIds = [...(meta.triedAgentIds ?? []), nextAgent.id];
+        job.assigned_agent = { id: nextAgent.id, name: nextAgent.name };
+        job.updated_at = now;
+        // Re-check if the newly assigned agent also has a failure rule
+        const nextRule = state.agentFailureRules?.[nextAgent.id];
+        if (nextRule && (nextRule.remainingFailures ?? 0) > 0) {
+          nextRule.remainingFailures = Math.max(0, (nextRule.remainingFailures ?? 1) - 1);
+          if (nextRule.remainingFailures === 0 && state.agentFailureRules) {
+            delete state.agentFailureRules[nextAgent.id];
+          }
+          job.status = "failed";
+          job.error_code = nextRule.errorCode;
+          job.error_message = nextRule.errorMessage;
+          job.retryable = nextRule.retryable;
+          job.completed_at = now;
+          job.updated_at = now;
+          return;
+        }
+      } else {
+        job.status = "failed";
+        job.error_code = agentRule.errorCode;
+        job.error_message = agentRule.errorMessage;
+        job.retryable = agentRule.retryable;
+        job.completed_at = now;
+        job.updated_at = now;
+        return;
+      }
+    }
+
     // Check failure hooks (`sceneId:nodeType` then `sceneId:jobType`)
     const ruleKey = [`${job.scene_id}:${job.node_type}`, `${job.scene_id}:${job.job_type}`].find(
       (k) => {
@@ -986,7 +1239,55 @@ export class MockDeskGatewayClient implements DeskGatewayClient {
       idempotency: {},
       dropNextAckCount: 0,
       failureRules: {},
+      agentFailureRules: {},
+      agents: this.initialAgents ? structuredClone(this.initialAgents) : structuredClone(DEFAULT_AGENTS),
     };
+  }
+
+  private selectEligibleAgent(
+    agents: MockAgent[],
+    capability: "image" | "video",
+    preferredAgent: string | undefined,
+    excludeAgentIds: string[],
+  ): MockAgent | null {
+    const excludeSet = new Set(excludeAgentIds);
+    const nowMs = Date.now();
+    const eligible = agents.filter((a) => {
+      if (a.live === false) return false;
+      if (!a.capabilities.includes(capability)) return false;
+      if (excludeSet.has(a.id)) return false;
+      if (a.cooldownUntil && Date.parse(a.cooldownUntil) > nowMs) return false;
+      return true;
+    });
+    if (eligible.length === 0) return null;
+
+    const isNonGmail = (a: MockAgent): number => {
+      const email = (a.email ?? "").trim().toLowerCase();
+      if (!email) return 1;
+      return email.endsWith("@gmail.com") ? 0 : 1;
+    };
+
+    eligible.sort((a, b) => {
+      const quotaDiff = (b.freeQuota ?? 100) - (a.freeQuota ?? 100);
+      if (quotaDiff !== 0) return quotaDiff;
+
+      const emailDiff = isNonGmail(b) - isNonGmail(a);
+      if (emailDiff !== 0) return emailDiff;
+
+      const prefDiff =
+        (b.id === preferredAgent ? 1 : 0) - (a.id === preferredAgent ? 1 : 0);
+      if (prefDiff !== 0) return prefDiff;
+
+      const tokenDiff = (b.extraTokens ?? 0) - (a.extraTokens ?? 0);
+      if (tokenDiff !== 0) return tokenDiff;
+
+      const speedDiff = (a.recentSpeedMs ?? 1000) - (b.recentSpeedMs ?? 1000);
+      if (speedDiff !== 0) return speedDiff;
+
+      return (b.qaScore ?? 1) - (a.qaScore ?? 1);
+    });
+
+    return eligible[0] ?? null;
   }
 
   private async saveState(state: MockPersistedState): Promise<void> {

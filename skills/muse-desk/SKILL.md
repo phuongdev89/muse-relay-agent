@@ -139,6 +139,11 @@ Use `--asset <assetId>` for an approved image already uploaded to the same proje
 
 Lock screen direction (`screen_direction`: `left-to-right` | `right-to-left` | `vertical-up`) and relative character positions (`chaser` always behind along the motion axis, `runner` always ahead) consistently across `storyboard/storyboard.json`, `storyboard/characters.md`, `start_prompt`, `end_prompt`, and `video_prompt` to prevent 180°-rule axis breaks.
 
+**Prompt hygiene for `start_prompt`, `end_prompt`, and `video_prompt`:**
+- Strip internal labels or planning codes (such as `Zone S1`, `Zone S2`, or internal shot tags) so models never render them as text or props.
+- Describe **positively** what IS in the frame (subjects, wardrobe, materials, lighting, action, camera framing).
+- Avoid negative phrases like `"no signs"`, `"no cordless drill"`, `"no text"`, or `"without ..."` — diffusion and video models often render the negated object instead of omitting it.
+
 Run `desk plan` to inspect capabilities, upload `refs/*` (deduplicated by SHA-256), attach references to available canvas slots when the Gateway supports it, generate `storyboard/script.md`, `storyboard/characters.md`, and `storyboard/storyboard.json`, and sync `PUT /projects/{id}/storyboard`:
 
 ```bash
@@ -187,39 +192,51 @@ Rules when working with groups:
 
 ---
 
-### Step 5: Execute & Recover (`desk resume`) — Two-Phase Visual QA Gate
+### Step 5: Execute & Recover (`desk resume`) — Pipelined Visual & Motion QA Gate
 
-**Phase 5A — Generate and review keyframe candidates**
+**Pipelined Keyframe & Video Execution**
 
-For Start–End Frames projects, run:
-
-```bash
-desk resume --workspace ./my-project --keyframes-only --review-candidates --poll-interval-ms 2000 --timeout-ms 900000
-```
-
-Desk requests up to four available image agents for each keyframe. Each assigned agent receives the same shot prompt and references. Review the actual images in `frameCandidates[].assets` and compare candidates for the same scene and node:
-
-- Does the action match the brief, including who chases or flees?
-- Does the screen direction match the adjacent scenes?
-- Do the character appearance, props, scale, and framing match the reference and project aspect ratio?
-
-Approve exactly one suitable candidate for the node using its `jobId` and `assetId`:
-
-```bash
-desk select-frame --workspace ./my-project --job <jobId> --asset <assetId>
-```
-
-Repeat Phase 5A until all Start and End keyframes are approved. Desk uses the approved Start as a reference for End. If every candidate fails QA, update the rejected node’s prompt in the existing storyboard and save it with `desk plan --scenes-file <updated-storyboard> --force`, then regenerate that node with `desk retry --workspace ./my-project --scene <id> --node <start|end> --review-candidates` and review the new candidates. If fewer than four agents participated, report the actual worker count to the owner.
-
-For Ingredients projects, follow the existing reference-image workflow without `--review-candidates`.
-
-**Phase 5B — Video Dispatch & Clip Motion QA Gate (≥ 2 fps)**
-
-For Start–End Frames projects, keep the review gate enabled when resuming video generation:
+For Start–End Frames projects, run `desk resume` with `--review-candidates` directly (do **not** use `--keyframes-only` unless you explicitly want to hold all video generation until every scene's keyframes are approved):
 
 ```bash
 desk resume --workspace ./my-project --review-candidates --poll-interval-ms 2000 --timeout-ms 900000
 ```
+
+As soon as Shot N's Start and End keyframes are approved, the next `desk resume --review-candidates` dispatches Shot N's `video` in parallel with Shot N+1's `start` keyframe, and returns as soon as any active keyframe or multi-candidate video node is ready for review.
+
+**Early Review (> 2/3 Threshold) & Candidate Selection**
+
+Desk requests the configured count of image/video agents (default 4 for keyframes, 1 for video; configurable mid-run via `desk project-config`).
+- When a node has received **more than 2/3** of its expected candidates (for example, 3 of 4), `desk resume` surfaces them immediately in `frameCandidates` / `videoCandidates` (`earlyReview: true`). If a job finishes with fewer than the threshold (e.g. partial worker failures), those candidates are still surfaced for selection.
+- Review the actual images in `frameCandidates[].assets` (or video clips in `videoCandidates[].assets`) and compare candidates for the same scene and node:
+  - Does the action match the brief, including who chases or flees?
+  - Does the screen direction match the adjacent scenes?
+  - Do the character appearance, props, scale, and framing match the reference and project aspect ratio?
+- **Approve early or wait for more:**
+  - If a candidate meets QA, approve it immediately (even while remaining workers are still running) using its `jobId` and `assetId`:
+    ```bash
+    desk select-frame --workspace ./my-project --job <jobId> --asset <assetId>
+    ```
+  - If none of the early candidates meet QA yet and workers are still running, run `desk resume --workspace ./my-project --review-candidates` again (or pass `--wait-all`) to wait for the remaining candidates before deciding.
+- Desk uses the approved Start as a reference for End. If every candidate fails QA after completion, update the rejected node’s prompt in the existing storyboard and save it with `desk plan --scenes-file <updated-storyboard> --force`, then regenerate that node with `desk retry --workspace ./my-project --scene <id> --node <start|end|video> --review-candidates` and review the new candidates. If fewer than the requested agents participated, report the actual worker count to the owner.
+
+**Mid-Run Candidate Count Changes (`desk project-config`)**
+
+If the owner changes the desired image or video count mid-production (for example, *"From shot 4, 2 images per keyframe and 3 videos per shot"*), apply it immediately to the workspace before the next `desk resume`:
+
+```bash
+# Apply to the whole project (all unapproved scenes):
+desk project-config --workspace ./my-project --image-count 2 --video-count 3
+
+# Or apply to a specific scene or from a scene onwards:
+desk project-config --workspace ./my-project --from-scene scene-4 --image-count 2 --video-count 3
+```
+
+Report which scenes were updated (`appliedScenes`), which were already approved (`skippedApprovedScenes`), and any active nodes where count was increased (`will_top_up` — Desk dispatches only the missing count) or decreased (`already_dispatched` — Desk stops sending more and reports `sentCount`).
+
+For Ingredients projects, follow the existing reference-image workflow without `--review-candidates`.
+
+**Clip Motion QA Gate (≥ 2 fps)**
 
 Before `export`, extract a contact sheet at **≥ 2 fps** (`0.5s`/tile) for every `video.mp4` and check for mid-clip character overlap/position swap, actual `ffprobe` duration vs `durationSeconds`, and end-of-clip distortion. Never rely solely on `qaReport.passed === true` as proof of visual content quality.
 
@@ -238,13 +255,20 @@ Inspect `failedJobs`, `cancelledJobs`, `timedOut`, and `scenes[]` in the JSON ou
 
 ### Step 6: Selective Failure Recovery (`desk retry`)
 
-If any scene node failed or was cancelled, retry **only** that scene/node after confirming it is in a terminal state (`failed` or `cancelled`):
+If any scene node failed or was cancelled, inspect `assigned_agent`, `error_code`, `error_message`, and `retryable` in the `desk resume` (`failedJobs`) or `desk retry` JSON output, then retry **only** that scene/node after confirming it is in a terminal state (`failed` or `cancelled`):
 
 ```bash
-desk retry --workspace ./my-project --scene scene-3 --node video
+desk retry --workspace ./my-project --scene scene-3 --node video \
+  --exclude-agent agent-motion-01
 ```
 
-Important behavior:
+Optional worker routing flags:
+- `--agent <id>`: sets `preferred_agent` (evaluated after Gateway free-quota and non-Gmail dispatch priorities).
+- `--exclude-agent <id>`: repeatable flag (`--exclude-agent id1 --exclude-agent id2`) that maps to `exclude_agent_ids` to steer the retry away from failing workers.
+
+Failure-handling rules:
+- **Transient worker/infra errors (`retryable: true`, e.g. `worker_quota_exceeded`, `worker_timeout`, `upstream_error`)**: run bounded auto-retry with backoff (max **2–3 retries**), adding the failed `assigned_agent.id` (when present) to `--exclude-agent`. Account for Gateway-side failover already attempted inside a single job so total attempts do not multiply excessively.
+- **Policy or input errors (`content_policy_rejected`, `invalid_input`, `retryable: false`)**: **stop immediately**—do not auto-retry with the same inputs. Fix the prompt or keyframe first (e.g., `desk revise` or `desk plan --force`), then run `desk retry`.
 - `desk retry` queries Relay first and **refuses** if a `queued` or `running` job still exists for `(scene, node)`.
 - It allocates a **brand-new `idempotencyKey`** so the intentional retry is distinct from crash-replay.
 - If `--node` is omitted, it picks the earliest failed/cancelled or missing required node (`start` → `end` → `video`).

@@ -35,6 +35,18 @@ export function buildCreateProjectPayload(
   };
 }
 
+export function resolveNodeTargetCount(
+  manifest: ProjectManifest,
+  scene: ManifestScene,
+  nodeType: NodeType,
+  reviewCandidates?: boolean,
+): number {
+  if (nodeType === "video") {
+    return scene.videoCount ?? manifest.productionConfig?.videoCount ?? 1;
+  }
+  return scene.imageCount ?? manifest.productionConfig?.imageCount ?? (reviewCandidates ? 4 : 1);
+}
+
 /**
  * Builds the canonical `POST /projects/{id}/jobs` payload for a scene node.
  * Keeping this deterministic ensures `resumeProject` replays the exact same
@@ -46,6 +58,13 @@ export function buildCreateJobPayload(
   nodeType: NodeType,
   capabilities?: GatewayCapabilities,
   reviewCandidates?: boolean,
+  options?: {
+    countOverride?: number;
+    topUp?: boolean;
+    keyframes?: boolean;
+    preferredAgent?: string;
+    excludeAgentIds?: string[];
+  },
 ): CreateJobRequest {
   const isVideo = nodeType === "video";
   const jobType = isVideo ? "video" : "image";
@@ -64,16 +83,28 @@ export function buildCreateJobPayload(
         if (!candidateRefs.includes(refId)) candidateRefs.push(refId);
       }
     } else {
-      // Start-End Frames: require both verified Start & End in order Start -> End.
+      // Start-End Frames: use verified Start & End in order Start -> End when available.
       const startAsset = findVerifiedSceneAssetId(manifest, scene.id, scene.startImagePath);
       const endAsset = findVerifiedSceneAssetId(manifest, scene.id, scene.endImagePath);
-      if (!startAsset || !endAsset || startAsset === endAsset) {
-        throw new Error(
-          `Cannot dispatch video for scene '${scene.id}' in start_end_frames mode: both verified Start and End frames are required.`,
-        );
+      if (startAsset && endAsset && startAsset !== endAsset) {
+        videoMode = "frames";
+        candidateRefs.push(startAsset, endAsset);
+      } else {
+        const requireStartEndFrames =
+          options?.keyframes !== false &&
+          capabilities?.video.supports_start_end_frames !== false &&
+          Boolean(
+            capabilities?.video.supports_start_end_frames ||
+              manifest.brief.studioType === "start_end_frames" ||
+              scene.startImagePath ||
+              scene.endImagePath,
+          );
+        if (requireStartEndFrames) {
+          throw new Error(
+            `Cannot dispatch video for scene '${scene.id}' in start_end_frames mode: both verified Start and End frames are required.`,
+          );
+        }
       }
-      videoMode = "frames";
-      candidateRefs.push(startAsset, endAsset);
     }
   } else {
     if (nodeType === "end" && manifest.brief.studioType !== "ingredients") {
@@ -95,7 +126,9 @@ export function buildCreateJobPayload(
         ? scene.endPrompt
         : scene.videoPrompt;
 
+  const targetCount = options?.countOverride ?? resolveNodeTargetCount(manifest, scene, nodeType, reviewCandidates);
   const reviewFrame = !isVideo && reviewCandidates && manifest.brief.studioType !== "ingredients";
+  const reviewVideo = isVideo && reviewCandidates && targetCount > 1;
   if (reviewFrame && capabilities?.supports_frame_candidate_review !== true) {
     throw new GatewayError(422, {
       code: "frame_review_unsupported",
@@ -108,12 +141,19 @@ export function buildCreateJobPayload(
     scene_id: scene.id,
     job_type: jobType,
     node_type: nodeType,
-    ...(reviewFrame ? { count: 4, review_candidates: true } : {}),
+    ...(reviewFrame || reviewVideo
+      ? { count: targetCount, review_candidates: true }
+      : targetCount > 1
+        ? { count: targetCount }
+        : {}),
+    ...(options?.topUp ? { top_up: true } : {}),
     prompt,
     ...(isVideo ? { duration_seconds: scene.durationSeconds } : {}),
     ...(isVideo && videoMode ? { video_mode: videoMode } : {}),
     aspect_ratio: manifest.brief.aspectRatio,
     ...(referenceAssetIds.length > 0 ? { reference_asset_ids: referenceAssetIds } : {}),
+    ...(options?.preferredAgent ? { preferred_agent: options.preferredAgent } : {}),
+    ...(options?.excludeAgentIds?.length ? { exclude_agent_ids: options.excludeAgentIds } : {}),
   };
 }
 

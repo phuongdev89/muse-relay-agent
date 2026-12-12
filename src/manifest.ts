@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { mkdir, readFile, stat } from "node:fs/promises";
+import { mkdir, open, readFile, stat, unlink } from "node:fs/promises";
 import path from "node:path";
 import { atomicWriteJson } from "./fsAtomic.js";
 import {
@@ -11,6 +11,7 @@ import {
   type ManifestJob,
   type ManifestScene,
   type NodeType,
+  normalizeAssignedAgent,
   type OrchestratorMode,
   type PendingIntent,
   type PendingIntentKind,
@@ -191,6 +192,73 @@ export async function writeManifest(
   await atomicWriteJson(getManifestPath(workspaceDir), next);
 }
 
+const manifestMutexes = new Map<string, Promise<void>>();
+
+async function withManifestLock<T>(workspaceDir: string, fn: () => Promise<T>): Promise<T> {
+  const key = path.resolve(workspaceDir);
+  const prev = manifestMutexes.get(key) ?? Promise.resolve();
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  manifestMutexes.set(key, prev.then(() => gate, () => gate));
+  await prev;
+
+  const lockPath = path.join(key, ".project.json.lock");
+  const deadline = Date.now() + 5000;
+  let lockAcquired = false;
+  try {
+    while (!lockAcquired) {
+      try {
+        const handle = await open(lockPath, "wx");
+        await handle.close();
+        lockAcquired = true;
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+        try {
+          const st = await stat(lockPath);
+          if (Date.now() - st.mtimeMs > 10_000) {
+            await unlink(lockPath).catch(() => undefined);
+            continue;
+          }
+        } catch {
+          // Lock removed concurrently
+        }
+        if (Date.now() >= deadline) {
+          throw new Error(`Timed out waiting for manifest lock in ${workspaceDir}`);
+        }
+        await new Promise((r) => setTimeout(r, 10));
+      }
+    }
+    return await fn();
+  } finally {
+    if (lockAcquired) {
+      await unlink(lockPath).catch(() => undefined);
+    }
+    release();
+    if (manifestMutexes.get(key) === gate) {
+      manifestMutexes.delete(key);
+    }
+  }
+}
+
+/**
+ * Atomically reads the latest `project.json` under an exclusive lock, applies
+ * `updater`, and writes the result back only when `updater` returns a new object.
+ */
+export async function updateManifest(
+  workspaceDir: string,
+  updater: (current: ProjectManifest) => ProjectManifest | null | Promise<ProjectManifest | null>,
+): Promise<ProjectManifest> {
+  return withManifestLock(workspaceDir, async () => {
+    const current = await readManifest(workspaceDir);
+    const next = await updater(current);
+    if (!next) return current;
+    await writeManifest(workspaceDir, next);
+    return next;
+  });
+}
+
 /** Generates a unique idempotency key with optional readable prefix. */
 export function createIdempotencyKey(prefix = "desk"): string {
   const safePrefix = prefix.replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 24) || "desk";
@@ -240,61 +308,64 @@ export async function recordIntent(
   workspaceDir: string,
   input: RecordIntentInput,
 ): Promise<{ manifest: ProjectManifest; intent: PendingIntent }> {
-  const manifest = await readManifest(workspaceDir);
-  const now = new Date().toISOString();
-  const payloadHash = computePayloadFingerprint(input.payload);
-  const idempotencyKey =
-    input.idempotencyKey ?? createIdempotencyKey(input.kind.replace(/_/g, "-"));
+  let resultIntent!: PendingIntent;
+  const manifest = await updateManifest(workspaceDir, (current) => {
+    const now = new Date().toISOString();
+    const payloadHash = computePayloadFingerprint(input.payload);
+    const idempotencyKey =
+      input.idempotencyKey ?? createIdempotencyKey(input.kind.replace(/_/g, "-"));
 
-  const existingRecord = manifest.idempotencyKeys[idempotencyKey];
-  if (existingRecord) {
-    if (existingRecord.payloadHash !== payloadHash) {
-      throw new Error(
-        `Idempotency key '${idempotencyKey}' already recorded for a different payload`,
+    const existingRecord = current.idempotencyKeys[idempotencyKey];
+    if (existingRecord) {
+      if (existingRecord.payloadHash !== payloadHash) {
+        throw new Error(
+          `Idempotency key '${idempotencyKey}' already recorded for a different payload`,
+        );
+      }
+      const existingIntent = current.pendingIntents.find(
+        (i) => i.intentId === existingRecord.intentId,
       );
+      if (existingIntent) {
+        resultIntent = existingIntent;
+        return null;
+      }
     }
-    const existingIntent = manifest.pendingIntents.find(
-      (i) => i.intentId === existingRecord.intentId,
-    );
-    if (existingIntent) {
-      return { manifest, intent: existingIntent };
-    }
-  }
 
-  const intent: PendingIntent = {
-    intentId: `intent_${randomUUID()}`,
-    kind: input.kind,
-    idempotencyKey,
-    payloadHash,
-    ...(input.sceneId ? { sceneId: input.sceneId } : {}),
-    ...(input.nodeType ? { nodeType: input.nodeType } : {}),
-    ...(input.reviewCandidates ? { reviewCandidates: true } : {}),
-    status: "pending",
-    createdAt: now,
-    updatedAt: now,
-  };
+    const intent: PendingIntent = {
+      intentId: `intent_${randomUUID()}`,
+      kind: input.kind,
+      idempotencyKey,
+      payloadHash,
+      ...(input.sceneId ? { sceneId: input.sceneId } : {}),
+      ...(input.nodeType ? { nodeType: input.nodeType } : {}),
+      ...(input.reviewCandidates ? { reviewCandidates: true } : {}),
+      status: "pending",
+      createdAt: now,
+      updatedAt: now,
+    };
 
-  const record: IdempotencyRecord = {
-    key: idempotencyKey,
-    kind: input.kind,
-    payloadHash,
-    intentId: intent.intentId,
-    status: "pending",
-    createdAt: now,
-    updatedAt: now,
-  };
+    const record: IdempotencyRecord = {
+      key: idempotencyKey,
+      kind: input.kind,
+      payloadHash,
+      intentId: intent.intentId,
+      status: "pending",
+      createdAt: now,
+      updatedAt: now,
+    };
 
-  const updated: ProjectManifest = {
-    ...manifest,
-    pendingIntents: [...manifest.pendingIntents, intent],
-    idempotencyKeys: {
-      ...manifest.idempotencyKeys,
-      [idempotencyKey]: record,
-    },
-  };
+    resultIntent = intent;
+    return {
+      ...current,
+      pendingIntents: [...current.pendingIntents, intent],
+      idempotencyKeys: {
+        ...current.idempotencyKeys,
+        [idempotencyKey]: record,
+      },
+    };
+  });
 
-  await writeManifest(workspaceDir, updated);
-  return { manifest: updated, intent };
+  return { manifest, intent: resultIntent };
 }
 
 /** Updates a recorded intent and its idempotency entry after Relay responds. */
@@ -304,40 +375,38 @@ export async function updateIntentStatus(
   status: PendingIntent["status"],
   extra?: { resolvedId?: string; error?: string },
 ): Promise<ProjectManifest> {
-  const manifest = await readManifest(workspaceDir);
-  const now = new Date().toISOString();
+  return updateManifest(workspaceDir, (manifest) => {
+    const now = new Date().toISOString();
+    let matchedKey: string | null = null;
+    const pendingIntents = manifest.pendingIntents.map((intent) => {
+      if (intent.intentId !== intentId) return intent;
+      matchedKey = intent.idempotencyKey;
+      return {
+        ...intent,
+        status,
+        ...(extra?.resolvedId ? { resolvedId: extra.resolvedId } : {}),
+        ...(extra?.error !== undefined ? { error: extra.error } : {}),
+        updatedAt: now,
+      };
+    });
 
-  let matchedKey: string | null = null;
-  const pendingIntents = manifest.pendingIntents.map((intent) => {
-    if (intent.intentId !== intentId) return intent;
-    matchedKey = intent.idempotencyKey;
+    const idempotencyKeys = { ...manifest.idempotencyKeys };
+    const existingKeyRecord = matchedKey ? idempotencyKeys[matchedKey] : undefined;
+    if (matchedKey && existingKeyRecord) {
+      idempotencyKeys[matchedKey] = {
+        ...existingKeyRecord,
+        status,
+        ...(extra?.resolvedId ? { resolvedId: extra.resolvedId } : {}),
+        updatedAt: now,
+      };
+    }
+
     return {
-      ...intent,
-      status,
-      ...(extra?.resolvedId ? { resolvedId: extra.resolvedId } : {}),
-      ...(extra?.error !== undefined ? { error: extra.error } : {}),
-      updatedAt: now,
+      ...manifest,
+      pendingIntents,
+      idempotencyKeys,
     };
   });
-
-  const idempotencyKeys = { ...manifest.idempotencyKeys };
-  const existingKeyRecord = matchedKey ? idempotencyKeys[matchedKey] : undefined;
-  if (matchedKey && existingKeyRecord) {
-    idempotencyKeys[matchedKey] = {
-      ...existingKeyRecord,
-      status,
-      ...(extra?.resolvedId ? { resolvedId: extra.resolvedId } : {}),
-      updatedAt: now,
-    };
-  }
-
-  const updated: ProjectManifest = {
-    ...manifest,
-    pendingIntents,
-    idempotencyKeys,
-  };
-  await writeManifest(workspaceDir, updated);
-  return updated;
 }
 
 /** Reconciles a Gateway project snapshot into `project.json`. */
@@ -345,9 +414,7 @@ export async function reconcileProjectSnapshot(
   workspaceDir: string,
   project: GatewayProject,
 ): Promise<ProjectManifest> {
-  const updated = mergeProjectSnapshot(await readManifest(workspaceDir), project);
-  await writeManifest(workspaceDir, updated);
-  return updated;
+  return updateManifest(workspaceDir, (current) => mergeProjectSnapshot(current, project));
 }
 
 function mergeProjectSnapshot(manifest: ProjectManifest, project: GatewayProject): ProjectManifest {
@@ -373,6 +440,8 @@ function mergeProjectSnapshot(manifest: ProjectManifest, project: GatewayProject
             startImagePath: prev?.startImagePath,
             endImagePath: prev?.endImagePath,
             videoPath: prev?.videoPath,
+            ...(prev?.imageCount !== undefined ? { imageCount: prev.imageCount } : {}),
+            ...(prev?.videoCount !== undefined ? { videoCount: prev.videoCount } : {}),
             status: prev?.status ?? "planned",
           };
         })
@@ -418,6 +487,8 @@ export async function reconcileStoryboard(
       startImagePath: prev?.startImagePath,
       endImagePath: prev?.endImagePath,
       videoPath: prev?.videoPath,
+      ...(prev?.imageCount !== undefined ? { imageCount: prev.imageCount } : {}),
+      ...(prev?.videoCount !== undefined ? { videoCount: prev.videoCount } : {}),
       status: prev?.status ?? "planned",
     };
   });
@@ -438,92 +509,96 @@ export async function reconcileJob(
   workspaceDir: string,
   job: GatewayJob,
 ): Promise<ProjectManifest> {
-  const manifest = await readManifest(workspaceDir);
-  const now = new Date().toISOString();
-  const existingJob = manifest.jobs[job.id];
-  const resolvedIdempotencyKey =
-    job.idempotency_key ||
-    existingJob?.idempotencyKey ||
-    manifest.pendingIntents.find((i) => i.resolvedId === job.id)?.idempotencyKey ||
-    "";
+  return updateManifest(workspaceDir, (manifest) => {
+    const now = new Date().toISOString();
+    const existingJob = manifest.jobs[job.id];
+    const resolvedIdempotencyKey =
+      job.idempotency_key ||
+      existingJob?.idempotencyKey ||
+      manifest.pendingIntents.find((i) => i.resolvedId === job.id)?.idempotencyKey ||
+      "";
 
-  const mappedJob: ManifestJob = {
-    jobId: job.id,
-    projectId: job.project_id,
-    sceneId: job.scene_id,
-    jobType: job.job_type,
-    nodeType: job.node_type,
-    idempotencyKey: resolvedIdempotencyKey,
-    status: job.status,
-    ...(job.phase ? { phase: job.phase } : {}),
-    cancelRequested: job.cancel_requested,
-    assetIds: [...job.asset_ids],
-    ...(job.review_candidates || existingJob?.reviewCandidates
-      ? { reviewCandidates: true, workerCount: job.worker_count ?? existingJob?.workerCount }
-      : {}),
-    errorCode: job.error_code,
-    errorMessage: job.error_message,
-    retryable: job.retryable,
-    assignedAgent: job.assigned_agent ?? null,
-    createdAt: job.created_at,
-    updatedAt: job.updated_at,
-    startedAt: job.started_at ?? null,
-    completedAt: job.completed_at ?? null,
-  };
+    const mappedJob: ManifestJob = {
+      jobId: job.id,
+      projectId: job.project_id,
+      sceneId: job.scene_id,
+      jobType: job.job_type,
+      nodeType: job.node_type,
+      idempotencyKey: resolvedIdempotencyKey,
+      status: job.status,
+      ...(job.phase ? { phase: job.phase } : {}),
+      cancelRequested: job.cancel_requested,
+      assetIds: [...job.asset_ids],
+      ...(job.review_candidates || existingJob?.reviewCandidates
+        ? { reviewCandidates: true }
+        : {}),
+      ...(job.worker_count !== undefined || existingJob?.workerCount !== undefined
+        ? { workerCount: job.worker_count ?? existingJob?.workerCount }
+        : {}),
+      ...(existingJob?.earlyReviewSeenCount !== undefined
+        ? { earlyReviewSeenCount: existingJob.earlyReviewSeenCount }
+        : {}),
+      errorCode: job.error_code,
+      errorMessage: job.error_message,
+      retryable: job.retryable,
+      assignedAgent: normalizeAssignedAgent(job.assigned_agent),
+      createdAt: job.created_at,
+      updatedAt: job.updated_at,
+      startedAt: job.started_at ?? null,
+      completedAt: job.completed_at ?? null,
+    };
 
-  const pendingIntents = manifest.pendingIntents.map((intent) => {
-    if (!resolvedIdempotencyKey || intent.idempotencyKey !== resolvedIdempotencyKey) {
-      return intent;
+    const pendingIntents = manifest.pendingIntents.map((intent) => {
+      if (!resolvedIdempotencyKey || intent.idempotencyKey !== resolvedIdempotencyKey) {
+        return intent;
+      }
+      return {
+        ...intent,
+        status: "committed" as const,
+        resolvedId: job.id,
+        updatedAt: now,
+      };
+    });
+
+    const idempotencyKeys = { ...manifest.idempotencyKeys };
+    const existingJobKeyRecord = resolvedIdempotencyKey
+      ? idempotencyKeys[resolvedIdempotencyKey]
+      : undefined;
+    if (resolvedIdempotencyKey && existingJobKeyRecord) {
+      idempotencyKeys[resolvedIdempotencyKey] = {
+        ...existingJobKeyRecord,
+        status: "committed",
+        resolvedId: job.id,
+        updatedAt: now,
+      };
     }
+
+    const scenes = manifest.scenes.map((scene) => {
+      if (scene.id !== job.scene_id) return scene;
+      if (scene.videoPath && job.node_type !== "video") return scene;
+      if (job.status === "queued" || job.status === "running") {
+        return { ...scene, status: "generating" as const };
+      }
+      if (job.status === "failed") {
+        return { ...scene, status: "failed" as const };
+      }
+      if (job.status === "cancelled") {
+        return { ...scene, status: "cancelled" as const };
+      }
+      return scene;
+    });
+
     return {
-      ...intent,
-      status: "committed" as const,
-      resolvedId: job.id,
-      updatedAt: now,
+      ...manifest,
+      jobs: {
+        ...manifest.jobs,
+        [job.id]: mappedJob,
+      },
+      pendingIntents,
+      idempotencyKeys,
+      scenes,
     };
   });
-
-  const idempotencyKeys = { ...manifest.idempotencyKeys };
-  const existingJobKeyRecord = resolvedIdempotencyKey
-    ? idempotencyKeys[resolvedIdempotencyKey]
-    : undefined;
-  if (resolvedIdempotencyKey && existingJobKeyRecord) {
-    idempotencyKeys[resolvedIdempotencyKey] = {
-      ...existingJobKeyRecord,
-      status: "committed",
-      resolvedId: job.id,
-      updatedAt: now,
-    };
-  }
-
-  const scenes = manifest.scenes.map((scene) => {
-    if (scene.id !== job.scene_id) return scene;
-    if (scene.videoPath && job.node_type !== "video") return scene;
-    if (job.status === "queued" || job.status === "running") {
-      return { ...scene, status: "generating" as const };
-    }
-    if (job.status === "failed") {
-      return { ...scene, status: "failed" as const };
-    }
-    if (job.status === "cancelled") {
-      return { ...scene, status: "cancelled" as const };
-    }
-    return scene;
-  });
-
-  const updated: ProjectManifest = {
-    ...manifest,
-    jobs: {
-      ...manifest.jobs,
-      [job.id]: mappedJob,
-    },
-    pendingIntents,
-    idempotencyKeys,
-    scenes,
-  };
-
-  await writeManifest(workspaceDir, updated);
-  return updated;
 }
 
 export interface RegisterVerifiedAssetInput {
@@ -533,6 +608,7 @@ export interface RegisterVerifiedAssetInput {
   jobId: string | null;
   kind: ManifestAsset["kind"];
   nodeType?: NodeType;
+  candidate?: boolean;
   relativePath: string;
   contentType: string;
   expectedSha256?: string;
@@ -563,45 +639,43 @@ export async function registerVerifiedAsset(
     );
   }
 
-  const manifest = await readManifest(workspaceDir);
-  const entry: ManifestAsset = {
-    assetId: input.assetId,
-    projectId: input.projectId,
-    sceneId: input.sceneId,
-    jobId: input.jobId,
-    kind: input.kind,
-    relativePath: relPath,
-    contentType: input.contentType,
-    sizeBytes: bytes.byteLength,
-    sha256: actualSha256,
-    verified: true,
-    downloadedAt: input.downloadedAt ?? new Date().toISOString(),
-    uploadedAt: input.uploadedAt ?? null,
-  };
+  return updateManifest(workspaceDir, (manifest) => {
+    const entry: ManifestAsset = {
+      assetId: input.assetId,
+      projectId: input.projectId,
+      sceneId: input.sceneId,
+      jobId: input.jobId,
+      kind: input.kind,
+      relativePath: relPath,
+      contentType: input.contentType,
+      sizeBytes: bytes.byteLength,
+      sha256: actualSha256,
+      verified: true,
+      downloadedAt: input.downloadedAt ?? new Date().toISOString(),
+      uploadedAt: input.uploadedAt ?? null,
+    };
 
-  const scenes = manifest.scenes.map((scene) => {
-    if (!input.sceneId || scene.id !== input.sceneId) return scene;
-    const next = { ...scene };
-    if (input.nodeType === "start") next.startImagePath = relPath;
-    else if (input.nodeType === "end") next.endImagePath = relPath;
-    else if (input.nodeType === "video" || input.kind === "video") {
-      next.videoPath = relPath;
-      next.status = "ready";
-    }
-    return next;
+    const scenes = manifest.scenes.map((scene) => {
+      if (input.candidate || !input.sceneId || scene.id !== input.sceneId) return scene;
+      const next = { ...scene };
+      if (input.nodeType === "start") next.startImagePath = relPath;
+      else if (input.nodeType === "end") next.endImagePath = relPath;
+      else if (input.nodeType === "video" || input.kind === "video") {
+        next.videoPath = relPath;
+        next.status = "ready";
+      }
+      return next;
+    });
+
+    return {
+      ...manifest,
+      assets: {
+        ...manifest.assets,
+        [input.assetId]: entry,
+      },
+      scenes,
+    };
   });
-
-  const updated: ProjectManifest = {
-    ...manifest,
-    assets: {
-      ...manifest.assets,
-      [input.assetId]: entry,
-    },
-    scenes,
-  };
-
-  await writeManifest(workspaceDir, updated);
-  return updated;
 }
 
 /** Registers a verified final export artifact in `project.json`. */

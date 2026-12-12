@@ -3,6 +3,7 @@ import { retryScene } from "../workflow/recovery.js";
 import {
   asNumber,
   asString,
+  asStringArray,
   buildCommandRuntime,
   CliError,
   parseCommandArgs,
@@ -12,6 +13,8 @@ export async function runRetryCommand(argv: string[]): Promise<Record<string, un
   const parsed = parseCommandArgs(argv, {
     scene: { type: "string" },
     node: { type: "string" },
+    agent: { type: "string" },
+    "exclude-agent": { type: "string", multiple: true },
     "poll-interval-ms": { type: "string" },
     "timeout-ms": { type: "string" },
     "no-wait": { type: "boolean" },
@@ -22,7 +25,7 @@ export async function runRetryCommand(argv: string[]): Promise<Record<string, un
   if (runtime.flags.help) {
     return {
       usage:
-        "desk retry --workspace <dir> --scene <sceneId> [--node <start|end|video>] [--poll-interval-ms <ms>] [--timeout-ms <ms>] [--no-wait] [--review-candidates]",
+        "desk retry --workspace <dir> --scene <sceneId> [--node <start|end|video>] [--agent <id>] [--exclude-agent <id>] [--poll-interval-ms <ms>] [--timeout-ms <ms>] [--no-wait] [--review-candidates]",
     };
   }
 
@@ -39,12 +42,23 @@ export async function runRetryCommand(argv: string[]): Promise<Record<string, un
     );
   }
 
+  const preferredAgent = asString(parsed.values.agent);
+  const excludeAgentIds = asStringArray(parsed.values["exclude-agent"]);
+  if (preferredAgent && excludeAgentIds.includes(preferredAgent)) {
+    throw new CliError(
+      "invalid_arguments",
+      `--agent '${preferredAgent}' cannot also be passed to --exclude-agent.`,
+    );
+  }
+
   const client = await runtime.getClient();
   const result = await retryScene({
     workspaceDir: runtime.flags.workspaceDir,
     client,
     sceneId,
     nodeType: nodeRaw as NodeType | undefined,
+    preferredAgent,
+    excludeAgentIds,
     wait: !parsed.values["no-wait"],
     reviewCandidates: Boolean(parsed.values["review-candidates"]),
     pollIntervalMs: asNumber(parsed.values["poll-interval-ms"], "poll-interval-ms"),
@@ -57,6 +71,11 @@ export async function runRetryCommand(argv: string[]): Promise<Record<string, un
     sceneId: result.sceneId,
     nodeType: result.nodeType,
     idempotencyKey: result.idempotencyKey,
+    status: result.job?.status ?? result.status ?? null,
+    assigned_agent: result.job?.assigned_agent ?? null,
+    error_code: result.job?.error_code ?? null,
+    error_message: result.job?.error_message ?? null,
+    retryable: result.job?.retryable ?? false,
     job: result.job,
     downloadedAssets: result.downloadedAssets,
   };

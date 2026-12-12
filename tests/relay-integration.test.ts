@@ -830,7 +830,10 @@ test(
       });
       const polledFrames = await client.getJob(createdProject.id, framesJob.id);
       assert.equal(polledFrames.status, "failed");
-      assert.equal(polledFrames.error_code, "invalid_params");
+      assert.ok(
+        polledFrames.error_code === "invalid_input" || polledFrames.error_code === "invalid_params",
+        `Expected invalid_input or invalid_params, got ${polledFrames.error_code}`,
+      );
       assert.ok(polledFrames.error_message?.includes("reference_file_paths max 2 for video"));
 
       await assert.rejects(

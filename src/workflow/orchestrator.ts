@@ -4,7 +4,7 @@ import {
   readManifest,
   reconcileJob,
   recordIntent,
-  writeManifest,
+  updateManifest,
 } from "../manifest.js";
 import type {
   CreateJobRequest,
@@ -18,6 +18,7 @@ import type {
 import { downloadVerifyAndRegisterAsset } from "./mediaVerify.js";
 import {
   buildCreateJobPayload,
+  resolveNodeTargetCount,
   sleep,
   withTransientRetry,
 } from "./payloads.js";
@@ -32,6 +33,8 @@ export interface OrchestrateOptions {
   /** When true, dispatch and download only `start`/`end` keyframes and stop before `video`. */
   keyframesOnly?: boolean;
   reviewCandidates?: boolean;
+  /** When true, wait for all workers of active candidate jobs instead of returning early at >2/3. */
+  noEarlyReview?: boolean;
   /** Optional hook/limit on transient createJob retries (default: 4). */
   maxCreateRetries?: number;
 }
@@ -104,6 +107,32 @@ export function getRequiredNodes(
   return useStartEnd ? ["start", "end", "video"] : ["video"];
 }
 
+/** Returns true when received candidates strictly exceed 2/3 of expected count. */
+export function isEarlyReviewReady(receivedCount: number, expectedCount: number): boolean {
+  if (receivedCount <= 0 || expectedCount <= 0) return false;
+  return receivedCount * 3 > expectedCount * 2;
+}
+
+/** Returns jobs belonging to the current unapproved/non-failed round for `(sceneId, nodeType)`. */
+export function getCurrentRoundJobsForNode(
+  manifest: ProjectManifest,
+  sceneId: string,
+  nodeType: NodeType,
+): ManifestJob[] {
+  const matching = Object.values(manifest.jobs)
+    .filter((j) => j.sceneId === sceneId && j.nodeType === nodeType)
+    .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+  let startIndex = 0;
+  for (let i = matching.length - 1; i >= 0; i -= 1) {
+    const job = matching[i]!;
+    if (job.status === "failed" || job.status === "cancelled" || job.phase === "rejected") {
+      startIndex = i + 1;
+      break;
+    }
+  }
+  return matching.slice(startIndex);
+}
+
 /** Returns the most recent job recorded for `(sceneId, nodeType)`. */
 export function getLatestJobForNode(
   manifest: ProjectManifest,
@@ -142,40 +171,39 @@ export async function syncSceneStatuses(
   workspaceDir: string,
   requiredNodes: NodeType[],
 ): Promise<ProjectManifest> {
-  const manifest = await readManifest(workspaceDir);
-  let changed = false;
+  return updateManifest(workspaceDir, (manifest) => {
+    let changed = false;
 
-  const nextScenes = manifest.scenes.map((scene) => {
-    let nextStatus = scene.status;
-    if (isNodeLocallyVerified(manifest, scene, "video")) {
-      nextStatus = "ready";
-    } else {
-      const latestJobs = requiredNodes
-        .map((n) => getLatestJobForNode(manifest, scene.id, n))
-        .filter((j): j is ManifestJob => Boolean(j));
-
-      if (latestJobs.some((j) => j.status === "queued" || j.status === "running")) {
-        nextStatus = "generating";
-      } else if (latestJobs.some((j) => j.status === "failed")) {
-        nextStatus = "failed";
-      } else if (latestJobs.some((j) => j.status === "cancelled")) {
-        nextStatus = "cancelled";
+    const nextScenes = manifest.scenes.map((scene) => {
+      let nextStatus = scene.status;
+      if (isNodeLocallyVerified(manifest, scene, "video")) {
+        nextStatus = "ready";
       } else {
-        nextStatus = "planned";
+        const latestJobs = requiredNodes
+          .map((n) => getLatestJobForNode(manifest, scene.id, n))
+          .filter((j): j is ManifestJob => Boolean(j));
+
+        if (latestJobs.some((j) => j.status === "queued" || j.status === "running")) {
+          nextStatus = "generating";
+        } else if (latestJobs.some((j) => j.status === "failed")) {
+          nextStatus = "failed";
+        } else if (latestJobs.some((j) => j.status === "cancelled")) {
+          nextStatus = "cancelled";
+        } else {
+          nextStatus = "planned";
+        }
       }
-    }
 
-    if (nextStatus !== scene.status) {
-      changed = true;
-      return { ...scene, status: nextStatus };
-    }
-    return scene;
+      if (nextStatus !== scene.status) {
+        changed = true;
+        return { ...scene, status: nextStatus };
+      }
+      return scene;
+    });
+
+    if (!changed) return null;
+    return { ...manifest, scenes: nextScenes };
   });
-
-  if (!changed) return manifest;
-  const updated = { ...manifest, scenes: nextScenes };
-  await writeManifest(workspaceDir, updated);
-  return updated;
 }
 
 /**
@@ -219,9 +247,11 @@ export async function dispatchAndPollSceneJobs(
   for (;;) {
     manifest = await readManifest(workspaceDir);
 
-    // 1. Download any succeeded jobs whose assets are not yet locally verified
+    // 1. Download any succeeded jobs (or running reviewCandidates jobs) whose assets are not yet locally verified
     for (const job of Object.values(manifest.jobs)) {
-      if (job.status !== "succeeded") continue;
+      if (job.status !== "succeeded" && !(job.status === "running" && job.reviewCandidates)) {
+        continue;
+      }
       for (const assetId of job.assetIds) {
         const alreadyVerified = manifest.assets[assetId]?.verified;
         if (alreadyVerified) continue;
@@ -242,22 +272,56 @@ export async function dispatchAndPollSceneJobs(
 
     let frameReviewPending = manifest.scenes.some((scene) =>
       (["start", "end"] as const).some((nodeType) => {
-        const job = getLatestJobForNode(manifest, scene.id, nodeType);
-        return job?.reviewCandidates && (
-          job.status === "queued" || job.status === "running" ||
-          (job.status === "succeeded" && !isNodeLocallyVerified(manifest, scene, nodeType))
+        if (isNodeLocallyVerified(manifest, scene, nodeType)) return false;
+        const roundJobs = getCurrentRoundJobsForNode(manifest, scene.id, nodeType);
+        return roundJobs.some((job) =>
+          job.reviewCandidates && (
+            job.status === "queued" || job.status === "running" || job.status === "succeeded"
+          ),
         );
       }),
     );
 
-    // 2. Dispatch any ready nodes whose dependencies are satisfied
+    // 2. Dispatch any ready nodes whose dependencies are satisfied (or top-up if target count increased)
     for (const scene of manifest.scenes) {
       for (const nodeType of requiredNodes) {
         if (isNodeLocallyVerified(manifest, scene, nodeType)) continue;
 
         const latest = getLatestJobForNode(manifest, scene.id, nodeType);
+        const roundJobs = getCurrentRoundJobsForNode(manifest, scene.id, nodeType);
+        const targetCount = resolveNodeTargetCount(manifest, scene, nodeType, options.reviewCandidates);
+
         if (latest) {
-          // Active, failed, or cancelled nodes are not auto-re-dispatched here
+          if (roundJobs.length === 0) {
+            // Active, failed, or cancelled nodes without a current round are not auto-re-dispatched here
+            continue;
+          }
+          const canTopUp = Boolean(
+            options.reviewCandidates ||
+            roundJobs.some((j) => j.reviewCandidates || j.status === "queued" || j.status === "running"),
+          );
+          if (!canTopUp) continue;
+          const sentCount = roundJobs.reduce((sum, j) => sum + (j.workerCount ?? 1), 0);
+          const missingCount = targetCount - sentCount;
+          if (missingCount <= 0) {
+            continue;
+          }
+          const topUpJob = await dispatchSingleNodeJob({
+            workspaceDir,
+            client,
+            projectId,
+            manifest,
+            scene,
+            nodeType,
+            capabilities,
+            maxCreateRetries: options.maxCreateRetries,
+            reviewCandidates: options.reviewCandidates,
+            countOverride: missingCount,
+            topUp: true,
+          });
+          dispatchedJobIds.push(topUpJob.id);
+          if (topUpJob.review_candidates && nodeType !== "video") frameReviewPending = true;
+          manifest = await readManifest(workspaceDir);
           continue;
         }
 
@@ -286,16 +350,74 @@ export async function dispatchAndPollSceneJobs(
           capabilities,
           maxCreateRetries: options.maxCreateRetries,
           reviewCandidates: options.reviewCandidates,
+          keyframes: options.keyframes,
         });
         dispatchedJobIds.push(job.id);
-        if (job.review_candidates) frameReviewPending = true;
+        if (job.review_candidates && nodeType !== "video") frameReviewPending = true;
         manifest = await readManifest(workspaceDir);
       }
     }
 
     manifest = await syncSceneStatuses(workspaceDir, requiredNodes);
 
-    // 3. Collect remaining active jobs to poll
+    // 3. Check if any reviewCandidates node is ready for early (>2/3) or completed review
+    if (options.reviewCandidates) {
+      let shouldPauseForReview = false;
+      const seenUpdates = new Map<string, number>();
+      for (const scene of manifest.scenes) {
+        for (const nodeType of requiredNodes) {
+          if (isNodeLocallyVerified(manifest, scene, nodeType)) continue;
+          const roundJobs = getCurrentRoundJobsForNode(manifest, scene.id, nodeType).filter(
+            (j) => j.reviewCandidates,
+          );
+          if (roundJobs.length === 0) continue;
+          const expectedCount = roundJobs.reduce((sum, j) => sum + (j.workerCount ?? 1), 0);
+          const verifiedIds = roundJobs
+            .flatMap((j) => j.assetIds)
+            .filter((id) => manifest.assets[id]?.verified);
+          if (verifiedIds.length === 0) continue;
+
+          const hasActive = roundJobs.some((j) => j.status === "queued" || j.status === "running");
+          const hasSucceeded = roundJobs.some((j) => j.status === "succeeded");
+          const maxSeen = Math.max(0, ...roundJobs.map((j) => j.earlyReviewSeenCount ?? 0));
+
+          const completedReviewReady = !hasActive && hasSucceeded;
+          const earlyReviewReady =
+            !options.noEarlyReview &&
+            hasActive &&
+            isEarlyReviewReady(verifiedIds.length, expectedCount) &&
+            verifiedIds.length > maxSeen;
+
+          if (completedReviewReady || earlyReviewReady) {
+            shouldPauseForReview = true;
+            if (earlyReviewReady) {
+              for (const rj of roundJobs) {
+                if (rj.status === "running" || rj.status === "queued") {
+                  seenUpdates.set(rj.jobId, verifiedIds.length);
+                }
+              }
+            }
+          }
+        }
+      }
+      if (seenUpdates.size > 0) {
+        manifest = await updateManifest(workspaceDir, (current) => {
+          const nextJobs = { ...current.jobs };
+          for (const [jId, seenCount] of seenUpdates) {
+            const existing = nextJobs[jId];
+            if (existing) {
+              nextJobs[jId] = { ...existing, earlyReviewSeenCount: seenCount };
+            }
+          }
+          return { ...current, jobs: nextJobs };
+        });
+      }
+      if (shouldPauseForReview) {
+        break;
+      }
+    }
+
+    // 4. Collect remaining active jobs to poll
     const activeJobs = Object.values(manifest.jobs).filter(
       (j) => j.status === "queued" || j.status === "running",
     );
@@ -403,6 +525,11 @@ export interface DispatchSingleNodeJobOptions {
   payloadOverride?: CreateJobRequest;
   idempotencyKey?: string;
   maxCreateRetries?: number;
+  countOverride?: number;
+  topUp?: boolean;
+  keyframes?: boolean;
+  preferredAgent?: string;
+  excludeAgentIds?: string[];
 }
 
 /**
@@ -422,6 +549,19 @@ export async function dispatchSingleNodeJob(
       nodeType,
       options.capabilities,
       options.reviewCandidates,
+      options.countOverride !== undefined ||
+      options.topUp !== undefined ||
+      options.keyframes !== undefined ||
+      options.preferredAgent !== undefined ||
+      options.excludeAgentIds !== undefined
+        ? {
+            countOverride: options.countOverride,
+            topUp: options.topUp,
+            keyframes: options.keyframes,
+            preferredAgent: options.preferredAgent,
+            excludeAgentIds: options.excludeAgentIds,
+          }
+        : undefined,
     );
   const idempotencyKey =
     options.idempotencyKey ??
