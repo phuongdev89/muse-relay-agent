@@ -409,6 +409,7 @@ test(
       // -----------------------------------------------------------------------
       // 3. Job Creation (202 { job_id }), Idempotent Replay & Conflict
       // -----------------------------------------------------------------------
+      await client.updateConfig(createdProject.id, { image_count: 1 });
       manifest = await readManifest(ws);
       const scene1 = manifest.scenes[0]!;
       const startJobPayload = buildCreateJobPayload(manifest, scene1, "start", caps);

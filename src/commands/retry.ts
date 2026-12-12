@@ -1,5 +1,5 @@
 import type { NodeType } from "../types.js";
-import { retryScene } from "../workflow/recovery.js";
+import { retryScenes } from "../workflow/recovery.js";
 import {
   asNumber,
   asString,
@@ -11,8 +11,10 @@ import {
 
 export async function runRetryCommand(argv: string[]): Promise<Record<string, unknown>> {
   const parsed = parseCommandArgs(argv, {
-    scene: { type: "string" },
+    scene: { type: "string", multiple: true },
+    scenes: { type: "string", multiple: true },
     node: { type: "string" },
+    count: { type: "string" },
     agent: { type: "string" },
     "exclude-agent": { type: "string", multiple: true },
     "poll-interval-ms": { type: "string" },
@@ -25,13 +27,20 @@ export async function runRetryCommand(argv: string[]): Promise<Record<string, un
   if (runtime.flags.help) {
     return {
       usage:
-        "desk retry --workspace <dir> --scene <sceneId> [--node <start|end|video>] [--agent <id>] [--exclude-agent <id>] [--poll-interval-ms <ms>] [--timeout-ms <ms>] [--no-wait] [--review-candidates]",
+        "desk retry --workspace <dir> (--scene <sceneId> ... | --scenes <id1,id2,...>) [--node <start|end|video>] [--count <n>] [--agent <id>] [--exclude-agent <id>] [--poll-interval-ms <ms>] [--timeout-ms <ms>] [--no-wait] [--review-candidates]",
     };
   }
 
-  const sceneId = asString(parsed.values.scene);
-  if (!sceneId) {
-    throw new CliError("invalid_arguments", "Missing required --scene <sceneId> for `retry`.");
+  const sceneArgs = asStringArray(parsed.values.scene);
+  const scenesCsvArgs = asStringArray(parsed.values.scenes).flatMap((raw) =>
+    raw.split(",").map((s) => s.trim()).filter(Boolean),
+  );
+  const sceneIds = [...new Set([...sceneArgs, ...scenesCsvArgs])];
+  if (sceneIds.length === 0) {
+    throw new CliError(
+      "invalid_arguments",
+      "Missing required --scene <sceneId> or --scenes <id1,id2,...> for `retry`.",
+    );
   }
 
   const nodeRaw = asString(parsed.values.node);
@@ -40,6 +49,14 @@ export async function runRetryCommand(argv: string[]): Promise<Record<string, un
       "invalid_arguments",
       `Invalid --node '${nodeRaw}'; expected 'start', 'end', or 'video'.`,
     );
+  }
+
+  const countOverride = asNumber(parsed.values.count, "count");
+  if (
+    countOverride !== undefined &&
+    (!Number.isInteger(countOverride) || countOverride < 1 || countOverride > 10)
+  ) {
+    throw new CliError("invalid_arguments", "--count must be an integer between 1 and 10.");
   }
 
   const preferredAgent = asString(parsed.values.agent);
@@ -52,11 +69,12 @@ export async function runRetryCommand(argv: string[]): Promise<Record<string, un
   }
 
   const client = await runtime.getClient();
-  const result = await retryScene({
+  const batch = await retryScenes({
     workspaceDir: runtime.flags.workspaceDir,
     client,
-    sceneId,
+    sceneIds,
     nodeType: nodeRaw as NodeType | undefined,
+    countOverride,
     preferredAgent,
     excludeAgentIds,
     wait: !parsed.values["no-wait"],
@@ -65,18 +83,58 @@ export async function runRetryCommand(argv: string[]): Promise<Record<string, un
     timeoutMs: asNumber(parsed.values["timeout-ms"], "timeout-ms"),
   });
 
+  if (sceneIds.length === 1) {
+    const single = batch.results[0]!;
+    if (single.dispatchError !== undefined) {
+      throw single.dispatchError;
+    }
+    return {
+      workspaceDir: runtime.flags.workspaceDir,
+      projectId: batch.manifest.projectId,
+      sceneId: single.sceneId,
+      nodeType: single.nodeType ?? null,
+      idempotencyKey: single.idempotencyKey ?? null,
+      status: single.job?.status ?? single.status ?? null,
+      assigned_agent: single.job?.assigned_agent ?? single.assigned_agent ?? null,
+      error_code: single.job?.error_code ?? single.error_code ?? null,
+      error_message: single.job?.error_message ?? single.error_message ?? null,
+      retryable: single.job?.retryable ?? single.retryable ?? false,
+      job: single.job ?? null,
+      downloadedAssets: single.downloadedAssets,
+      timedOut: batch.timedOut,
+      results: [
+        {
+          sceneId: single.sceneId,
+          nodeType: single.nodeType ?? null,
+          idempotencyKey: single.idempotencyKey ?? null,
+          status: single.job?.status ?? single.status ?? null,
+          assigned_agent: single.job?.assigned_agent ?? single.assigned_agent ?? null,
+          error_code: single.job?.error_code ?? single.error_code ?? null,
+          error_message: single.job?.error_message ?? single.error_message ?? null,
+          retryable: single.job?.retryable ?? single.retryable ?? false,
+          job: single.job ?? null,
+          downloadedAssets: single.downloadedAssets,
+        },
+      ],
+    };
+  }
+
   return {
     workspaceDir: runtime.flags.workspaceDir,
-    projectId: result.manifest.projectId,
-    sceneId: result.sceneId,
-    nodeType: result.nodeType,
-    idempotencyKey: result.idempotencyKey,
-    status: result.job?.status ?? result.status ?? null,
-    assigned_agent: result.job?.assigned_agent ?? null,
-    error_code: result.job?.error_code ?? null,
-    error_message: result.job?.error_message ?? null,
-    retryable: result.job?.retryable ?? false,
-    job: result.job,
-    downloadedAssets: result.downloadedAssets,
+    projectId: batch.manifest.projectId,
+    timedOut: batch.timedOut,
+    results: batch.results.map((entry) => ({
+      sceneId: entry.sceneId,
+      nodeType: entry.nodeType ?? null,
+      idempotencyKey: entry.idempotencyKey ?? null,
+      status: entry.job?.status ?? entry.status ?? null,
+      assigned_agent: entry.job?.assigned_agent ?? entry.assigned_agent ?? null,
+      error_code: entry.job?.error_code ?? entry.error_code ?? null,
+      error_message: entry.job?.error_message ?? entry.error_message ?? null,
+      retryable: entry.job?.retryable ?? entry.retryable ?? false,
+      job: entry.job ?? null,
+      downloadedAssets: entry.downloadedAssets,
+      ...(entry.error ? { error: entry.error } : {}),
+    })),
   };
 }

@@ -128,8 +128,10 @@ export async function runProjectConfigCommand(argv: string[]): Promise<Record<st
         ? current.productionConfig
         : {
             ...current.productionConfig,
+            ...(aspectRatio ? { aspectRatio } : {}),
             ...(imageCount !== undefined ? { imageCount } : {}),
             ...(videoCount !== undefined ? { videoCount } : {}),
+            ...(videoDuration !== undefined ? { videoDuration } : {}),
           };
 
     return {

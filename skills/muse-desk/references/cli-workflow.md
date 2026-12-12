@@ -55,8 +55,8 @@ Validation rules enforced by `planProject`:
 | `desk plan` | `ok`, `storyboardRevision`, `totalDurationSeconds`, `scenes[]`, `storyboardFiles` | `storyboardRevision >= 1`, `scenes.length` matches split, `storyboard/*` paths written |
 | `desk group send` | `ok`, `message.id`, `wokenAgents[]`, `replies[]` | `wokenAgents` contains targeted agent ID when `--mention` is used; `[]` when omitted |
 | `desk resume` | `ok`, `recoveredIntents[]`, `dispatchedJobIds[]`, `downloadedAssets[]`, `failedJobs[]`, `cancelledJobs[]`, `timedOut` | `failedJobs: []`, `cancelledJobs: []`, `timedOut: false`, all `scenes[].status === "ready"` (or `start`/`end` downloaded when `--keyframes-only` is set) |
-| `desk retry` | `ok`, `sceneId`, `nodeType`, `idempotencyKey`, `job.status`, `downloadedAssets[]` | `job.status: "succeeded"`, new `idempotencyKey` prefix `retry-<sceneId>-<nodeType>-...` |
-| `desk status --sync` | `ok`, `synced`, `scenes[]`, `jobs`, `pendingIntents[]` | `jobs.queued === 0 && jobs.running === 0`, `pendingIntents: []` |
+| `desk retry` | `ok`, `sceneId` / `results[]`, `nodeType`, `idempotencyKey`, `status`, `assigned_agent`, `downloadedAssets[]`, `error_code` | Single-scene returns top-level fields + `results[]`; multi-scene (`--scenes` / repeated `--scene`) dispatches in parallel, polls together, and returns per-scene `results[]` |
+| `desk status --sync` | `ok`, `synced`, `productionConfig`, `scenes[]`, `jobs`, `pendingIntents[]` | `productionConfig` synced from Relay, `jobs.queued === 0 && jobs.running === 0`, `pendingIntents: []` |
 | `desk export` | `ok`, `localPath`, `absolutePath`, `qaReportPath`, `assetId`, `webUrl`, `qaReport.passed`, `ffprobe` | `qaReport.passed: true`, `qaReport.durationDeltaSeconds <= qaReport.frameToleranceSeconds`, `assetId` non-null; supports `--transition <none\|fade\|dissolve\|wipeleft>`, `--transition-duration <sec>`, `--trim-start <sec>` |
 
 ---
@@ -102,7 +102,7 @@ Note on audio & subtitles: if you place custom `.wav`/`.mp3`/`.aac`/`.m4a`/`.ogg
 | `bootstrap.sh` reports `missing_prerequisites` | Show the user the exact install hint (`error.details.installHints`) for Node >= 22, `git`, `ffmpeg`, or `ffprobe`. |
 | `desk resume` interrupted mid-run or network dropped after `POST /jobs` | Re-run `desk resume --workspace <dir>`. Pending `create_job` intents match remote `idempotency_key` or replay with the same key—never creates duplicate jobs. |
 | `desk resume` reports `timedOut: true` | Jobs are still `queued` or `running` on Relay. Re-run `desk resume --workspace <dir>` to continue polling without re-dispatching. |
-| `desk resume` reports entries in `failedJobs` or `cancelledJobs` | Run `desk retry --workspace <dir> --scene <sceneId> --node <start\|end\|video>` for each failed node. |
+| `desk resume` reports entries in `failedJobs` or `cancelledJobs` | Run `desk retry --workspace <dir> --scenes <id1,id2,...> --node <start\|end\|video>` (or `--scene`) to retry failed nodes safely in parallel within one process. |
 | `desk retry` errors with `non-terminal job still active on Relay` | The previous job is still `queued` or `running`. Run `desk resume --workspace <dir>` to poll it to completion (or cancel it via Relay before retrying). |
 | `desk plan` errors with `Storyboard is already synced at revision N` | Pass `--force` to intentionally increment from `expected_revision: N` to `N + 1`. |
 | `desk plan` or `desk resume` errors with `409` revision conflict | Run `desk status --workspace <dir> --sync` to pull the authoritative Relay revision before retrying `plan --force`. |

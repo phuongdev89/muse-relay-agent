@@ -151,6 +151,21 @@ export class MockDeskGatewayClient implements DeskGatewayClient {
   private readonly pollsToComplete: number;
   private readonly useFfmpeg: boolean;
   private readonly initialAgents?: MockAgent[];
+  private stateQueue: Promise<void> = Promise.resolve();
+
+  private async withStateLock<T>(fn: () => Promise<T>): Promise<T> {
+    const prev = this.stateQueue;
+    let release!: () => void;
+    this.stateQueue = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    await prev;
+    try {
+      return await fn();
+    } finally {
+      release();
+    }
+  }
 
   constructor(options: MockAdapterOptions) {
     this.statePath = path.resolve(options.statePath);
@@ -386,6 +401,13 @@ export class MockDeskGatewayClient implements DeskGatewayClient {
     const entry = this.requireProject(state, projectId);
     const now = new Date().toISOString();
     if (request.aspect_ratio) entry.project.aspect_ratio = request.aspect_ratio;
+    entry.project.production_config = {
+      ...entry.project.production_config,
+      ...(request.aspect_ratio ? { aspect_ratio: request.aspect_ratio } : {}),
+      ...(request.image_count !== undefined ? { image_count: request.image_count } : {}),
+      ...(request.video_count !== undefined ? { video_count: request.video_count } : {}),
+      ...(request.video_duration !== undefined ? { video_duration: request.video_duration } : {}),
+    };
     entry.project.state_revision += 1;
     entry.project.updated_at = now;
     await this.saveState(state);
@@ -459,6 +481,7 @@ export class MockDeskGatewayClient implements DeskGatewayClient {
     request: CreateJobRequest,
     idempotencyKey: string,
   ): Promise<GatewayJob> {
+    return this.withStateLock(async () => {
     if (!idempotencyKey?.trim()) {
       throw new GatewayError(400, {
         code: "missing_idempotency_key",
@@ -550,6 +573,11 @@ export class MockDeskGatewayClient implements DeskGatewayClient {
     }
     const assignedAgent = { id: chosenAgent.id, name: chosenAgent.name };
 
+    const effectiveCount =
+      request.count ??
+      (request.job_type === "video"
+        ? entry.project.production_config?.video_count ?? 1
+        : entry.project.production_config?.image_count ?? (request.review_candidates ? 4 : 1));
     const job: GatewayJob = {
       id: jobId,
       project_id: projectId,
@@ -560,9 +588,9 @@ export class MockDeskGatewayClient implements DeskGatewayClient {
       idempotency_key: idempotencyKey,
       asset_ids: [],
       ...(request.review_candidates
-        ? { review_candidates: true, worker_count: request.count ?? 1 }
-        : request.count && request.count > 1
-          ? { worker_count: request.count }
+        ? { review_candidates: true, worker_count: effectiveCount }
+        : effectiveCount > 1
+          ? { worker_count: effectiveCount }
           : {}),
       error_code: null,
       error_message: null,
@@ -597,6 +625,7 @@ export class MockDeskGatewayClient implements DeskGatewayClient {
     }
 
     return structuredClone(job);
+    });
   }
 
   async listJobs(
@@ -624,6 +653,7 @@ export class MockDeskGatewayClient implements DeskGatewayClient {
   }
 
   async getJob(projectId: string, jobId: string): Promise<GatewayJob> {
+    return this.withStateLock(async () => {
     const state = await this.loadState();
     const entry = this.requireProject(state, projectId);
     const job = entry.jobs[jobId];
@@ -641,6 +671,7 @@ export class MockDeskGatewayClient implements DeskGatewayClient {
     }
 
     return structuredClone(job);
+    });
   }
 
   async selectFrame(projectId: string, jobId: string, assetId: string): Promise<void> {

@@ -573,6 +573,7 @@ export interface RetrySceneOptions {
   client: DeskGatewayClient;
   sceneId: string;
   nodeType?: NodeType;
+  countOverride?: number;
   preferredAgent?: string;
   excludeAgentIds?: string[];
   wait?: boolean;
@@ -593,6 +594,43 @@ export interface RetrySceneResult {
   downloadedAssets: string[];
 }
 
+export interface RetryScenesOptions {
+  workspaceDir: string;
+  client: DeskGatewayClient;
+  sceneIds: string[];
+  nodeType?: NodeType;
+  countOverride?: number;
+  preferredAgent?: string;
+  excludeAgentIds?: string[];
+  wait?: boolean;
+  reviewCandidates?: boolean;
+  pollIntervalMs?: number;
+  timeoutMs?: number;
+}
+
+export interface RetrySceneEntryResult {
+  sceneId: string;
+  nodeType?: NodeType;
+  job?: GatewayJob;
+  idempotencyKey?: string;
+  status?: string;
+  nodeStatus?: string;
+  assigned_agent?: GatewayJob["assigned_agent"];
+  error_code?: string | null;
+  error_message?: string | null;
+  retryable?: boolean;
+  error?: string | { code?: string; message?: string } | null;
+  downloadedAssets: string[];
+  /** Internal: set when pre-dispatch validation or dispatch threw an error. */
+  dispatchError?: unknown;
+}
+
+export interface RetryScenesResult {
+  manifest: ProjectManifest;
+  timedOut: boolean;
+  results: RetrySceneEntryResult[];
+}
+
 /**
  * Intentionally retries a failed, cancelled, or specific scene node using a
  * brand-new `idempotencyKey`, ONLY after verifying on Relay that no active
@@ -601,33 +639,75 @@ export interface RetrySceneResult {
 export async function retryScene(
   options: RetrySceneOptions,
 ): Promise<RetrySceneResult> {
-  const { workspaceDir, client, sceneId } = options;
+  const batch = await retryScenes({
+    ...options,
+    sceneIds: [options.sceneId],
+  });
+  const entry = batch.results[0]!;
+  if (entry.dispatchError !== undefined) {
+    throw entry.dispatchError;
+  }
+  return {
+    manifest: batch.manifest,
+    sceneId: entry.sceneId,
+    nodeType: entry.nodeType ?? options.nodeType ?? "video",
+    ...(entry.job ? { job: entry.job } : {}),
+    ...(entry.idempotencyKey ? { idempotencyKey: entry.idempotencyKey } : {}),
+    ...(entry.status !== undefined ? { status: entry.status } : {}),
+    ...(entry.nodeStatus !== undefined ? { nodeStatus: entry.nodeStatus } : {}),
+    ...(entry.error !== undefined ? { error: entry.error } : {}),
+    downloadedAssets: entry.downloadedAssets,
+  };
+}
+
+/**
+ * Retries one or more `(scene, node)` targets in parallel using one shared
+ * polling loop and lock-protected atomic `project.json` updates.
+ */
+export async function retryScenes(
+  options: RetryScenesOptions,
+): Promise<RetryScenesResult> {
+  const { workspaceDir, client } = options;
+  const uniqueSceneIds = [...new Set(options.sceneIds.map((id) => id.trim()).filter(Boolean))];
+  if (uniqueSceneIds.length === 0) {
+    throw new Error("At least one sceneId is required for retry.");
+  }
+
   let manifest = await readManifest(workspaceDir);
   if (!manifest.projectId) {
     throw new Error("Workspace has no remote projectId.");
   }
 
   const projectId = manifest.projectId;
-  const scene = manifest.scenes.find((s) => s.id === sceneId);
-  if (!scene) {
-    throw new Error(`Scene '${sceneId}' does not exist in project storyboard.`);
+  // Sync project snapshot (including productionConfig) from Relay before dispatching
+  const project = await withTransientRetry(() => client.getProject(projectId));
+  manifest = await reconcileProjectSnapshot(workspaceDir, project);
+
+  for (const sceneId of uniqueSceneIds) {
+    if (!manifest.scenes.some((s) => s.id === sceneId)) {
+      throw new Error(`Scene '${sceneId}' does not exist in project storyboard.`);
+    }
   }
 
   const capabilities = await withTransientRetry(() => client.getCapabilities());
   const requiredNodes = getRequiredNodes(capabilities);
 
-  // Check authoritative Relay job list for this scene BEFORE creating a new job
-  const remoteSceneJobs = await listAllJobs(client, projectId, { scene_id: sceneId });
-  for (const job of remoteSceneJobs) {
-    await reconcileJob(workspaceDir, job);
+  // Check authoritative Relay job list BEFORE creating any new jobs
+  const targetSceneSet = new Set(uniqueSceneIds);
+  const remoteAllJobs = await listAllJobs(client, projectId);
+  for (const job of remoteAllJobs) {
+    if (job.scene_id && targetSceneSet.has(job.scene_id)) {
+      await reconcileJob(workspaceDir, job);
+    }
   }
   manifest = await readManifest(workspaceDir);
 
-  const targetNode =
-    options.nodeType ??
-    pickNodeToRetry(manifest, sceneId, requiredNodes, remoteSceneJobs);
-
   if (manifest.orchestrator === "cinema_manager") {
+    if (options.countOverride !== undefined || options.reviewCandidates) {
+      throw new Error(
+        "Cinema Manager orchestrator does not support --count or --review-candidates on retry; switch orchestrator to 'desk' or omit those flags.",
+      );
+    }
     const retryCm = client.retryCinemaManagerNode?.bind(client);
     if (!retryCm) {
       throw new Error("This Gateway client does not support Cinema Manager node retry.");
@@ -639,135 +719,230 @@ export async function retryScene(
             ...(options.excludeAgentIds?.length ? { excludeAgentIds: options.excludeAgentIds } : {}),
           }
         : undefined;
-    const retryResponse = await withTransientRetry(() =>
-      retryOptions
-        ? retryCm(projectId, sceneId, targetNode, retryOptions)
-        : retryCm(projectId, sceneId, targetNode),
+
+    const cmSettled = await Promise.allSettled(
+      uniqueSceneIds.map(async (sceneId) => {
+        const remoteSceneJobs = remoteAllJobs.filter((j) => j.scene_id === sceneId);
+        const targetNode =
+          options.nodeType ??
+          pickNodeToRetry(manifest, sceneId, requiredNodes, remoteSceneJobs);
+        const retryResponse = await withTransientRetry(() =>
+          retryOptions
+            ? retryCm(projectId, sceneId, targetNode, retryOptions)
+            : retryCm(projectId, sceneId, targetNode),
+        );
+        return { sceneId, targetNode, retryResponse };
+      }),
     );
-    const nodeStatus =
-      retryResponse && typeof retryResponse === "object"
-        ? (retryResponse.node_status ?? retryResponse.status)
-        : undefined;
-    const retryError =
-      retryResponse && typeof retryResponse === "object"
-        ? retryResponse.error
-        : undefined;
+
     const synced = await syncProjectSnapshot({
       workspaceDir,
       client,
-      downloadSucceededAssets: false,
+      downloadSucceededAssets: options.wait !== false,
     });
-    const latestJob =
-      Object.values(synced.manifest.jobs)
+
+    const results: RetrySceneEntryResult[] = cmSettled.map((outcome, idx) => {
+      const sceneId = uniqueSceneIds[idx]!;
+      if (outcome.status === "rejected") {
+        const msg = outcome.reason instanceof Error ? outcome.reason.message : String(outcome.reason);
+        return {
+          sceneId,
+          status: "error",
+          error: msg,
+          error_message: msg,
+          downloadedAssets: [],
+          dispatchError: outcome.reason,
+        };
+      }
+      const { targetNode, retryResponse } = outcome.value;
+      const nodeStatus =
+        retryResponse && typeof retryResponse === "object"
+          ? (retryResponse.node_status ?? retryResponse.status)
+          : undefined;
+      const retryError =
+        retryResponse && typeof retryResponse === "object"
+          ? retryResponse.error
+          : undefined;
+      const latestJob = Object.values(synced.manifest.jobs)
         .filter((j) => j.sceneId === sceneId && j.nodeType === targetNode)
         .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
         .pop();
-    const job: GatewayJob | undefined = latestJob
-      ? {
-          id: latestJob.jobId,
-          project_id: projectId,
-          scene_id: sceneId,
-          job_type: (targetNode === "video" ? "video" : "image"),
-          node_type: targetNode,
-          status: latestJob.status,
-          idempotency_key: latestJob.idempotencyKey,
-          assigned_agent: latestJob.assignedAgent ?? null,
-          asset_ids: latestJob.assetIds,
-          error_code: latestJob.errorCode ?? null,
-          error_message: latestJob.errorMessage ?? null,
-          retryable: latestJob.retryable ?? false,
-          cancel_requested: false,
-          created_at: latestJob.createdAt,
-          updated_at: latestJob.updatedAt,
-        }
-      : undefined;
-    return {
-      manifest: synced.manifest,
-      sceneId,
-      nodeType: targetNode,
-      ...(job
-        ? { job, idempotencyKey: job.idempotency_key, status: job.status }
-        : { ...(nodeStatus !== undefined ? { status: nodeStatus } : {}) }),
-      ...(nodeStatus !== undefined ? { nodeStatus } : {}),
-      ...(retryError !== undefined && retryError !== null ? { error: retryError } : {}),
-      downloadedAssets: synced.assetsDownloaded,
-    };
-  }
-
-  // Verify no non-terminal job is still running/queued for (sceneId, targetNode)
-  const activeRemote = remoteSceneJobs.filter(
-    (j) =>
-      j.node_type === targetNode &&
-      (j.status === "queued" || j.status === "running"),
-  );
-  if (activeRemote.length > 0) {
-    const activeIds = activeRemote.map((j) => `${j.id} (${j.status})`).join(", ");
-    throw new Error(
-      `Cannot retry scene '${sceneId}' node '${targetNode}': non-terminal job still active on Relay [${activeIds}]. Cancel it before retrying.`,
-    );
-  }
-
-  // Also explicitly verify any locally tracked active jobs for this node via getJob
-  for (const localJob of Object.values(manifest.jobs)) {
-    if (
-      localJob.sceneId === sceneId &&
-      localJob.nodeType === targetNode &&
-      (localJob.status === "queued" || localJob.status === "running")
-    ) {
-      const fresh = await withTransientRetry(() =>
-        client.getJob(projectId, localJob.jobId),
+      const job: GatewayJob | undefined = latestJob
+        ? {
+            id: latestJob.jobId,
+            project_id: projectId,
+            scene_id: sceneId,
+            job_type: targetNode === "video" ? "video" : "image",
+            node_type: targetNode,
+            status: latestJob.status,
+            idempotency_key: latestJob.idempotencyKey,
+            assigned_agent: latestJob.assignedAgent ?? null,
+            asset_ids: latestJob.assetIds,
+            error_code: latestJob.errorCode ?? null,
+            error_message: latestJob.errorMessage ?? null,
+            retryable: latestJob.retryable ?? false,
+            cancel_requested: false,
+            created_at: latestJob.createdAt,
+            updated_at: latestJob.updatedAt,
+          }
+        : undefined;
+      const sceneDownloadedAssets = synced.assetsDownloaded.filter(
+        (relPath) =>
+          relPath.startsWith(`assets/${sceneId}/`) ||
+          Object.values(synced.manifest.assets).some(
+            (a) => a.sceneId === sceneId && a.relativePath === relPath,
+          ),
       );
-      await reconcileJob(workspaceDir, fresh);
-      if (fresh.status === "queued" || fresh.status === "running") {
+      return {
+        sceneId,
+        nodeType: targetNode,
+        ...(job
+          ? {
+              job,
+              idempotencyKey: job.idempotency_key,
+              status: job.status,
+              assigned_agent: job.assigned_agent ?? null,
+              error_code: job.error_code,
+              error_message: job.error_message,
+              retryable: job.retryable,
+            }
+          : { ...(nodeStatus !== undefined ? { status: nodeStatus } : {}) }),
+        ...(nodeStatus !== undefined ? { nodeStatus } : {}),
+        ...(retryError !== undefined && retryError !== null ? { error: retryError } : {}),
+        downloadedAssets: sceneDownloadedAssets,
+      };
+    });
+
+    return { manifest: synced.manifest, timedOut: false, results };
+  }
+
+  // Desk orchestrator: validate & dispatch all (scene, node) targets in parallel
+  const dispatchSettled = await Promise.allSettled(
+    uniqueSceneIds.map(async (sceneId) => {
+      const remoteSceneJobs = remoteAllJobs.filter((j) => j.scene_id === sceneId);
+      const targetNode =
+        options.nodeType ??
+        pickNodeToRetry(manifest, sceneId, requiredNodes, remoteSceneJobs);
+
+      // Verify no non-terminal job is still running/queued for (sceneId, targetNode)
+      const activeRemote = remoteSceneJobs.filter(
+        (j) =>
+          j.node_type === targetNode &&
+          (j.status === "queued" || j.status === "running"),
+      );
+      if (activeRemote.length > 0) {
+        const activeIds = activeRemote.map((j) => `${j.id} (${j.status})`).join(", ");
         throw new Error(
-          `Cannot retry scene '${sceneId}' node '${targetNode}': job '${fresh.id}' is currently '${fresh.status}'. Cancel it first.`,
+          `Cannot retry scene '${sceneId}' node '${targetNode}': non-terminal job still active on Relay [${activeIds}]. Cancel it before retrying.`,
         );
       }
-    }
-  }
 
-  manifest = await readManifest(workspaceDir);
-  const refreshedScene = manifest.scenes.find((s) => s.id === sceneId)!;
+      // Explicitly verify any locally tracked active jobs for this node via getJob
+      for (const localJob of Object.values(manifest.jobs)) {
+        if (
+          localJob.sceneId === sceneId &&
+          localJob.nodeType === targetNode &&
+          (localJob.status === "queued" || localJob.status === "running")
+        ) {
+          const fresh = await withTransientRetry(() =>
+            client.getJob(projectId, localJob.jobId),
+          );
+          await reconcileJob(workspaceDir, fresh);
+          if (fresh.status === "queued" || fresh.status === "running") {
+            throw new Error(
+              `Cannot retry scene '${sceneId}' node '${targetNode}': job '${fresh.id}' is currently '${fresh.status}'. Cancel it first.`,
+            );
+          }
+        }
+      }
 
-  if (targetNode === "end" && manifest.brief.studioType !== "ingredients" &&
-      !isNodeLocallyVerified(manifest, refreshedScene, "start")) {
-    throw new Error(
-      `Cannot retry End for '${sceneId}' while its Start frame has no verified asset.`,
-    );
-  }
+      const refreshedManifest = await readManifest(workspaceDir);
+      const refreshedScene = refreshedManifest.scenes.find((s) => s.id === sceneId)!;
 
-  // Enforce prerequisite keyframes if retrying `video`
-  if (targetNode === "video" && capabilities.video.supports_start_end_frames) {
-    const missingPrereqs = requiredNodes
-      .filter((n) => n !== "video")
-      .filter((n) => {
-        const p = n === "start" ? refreshedScene.startImagePath : refreshedScene.endImagePath;
-        return !p;
+      if (
+        targetNode === "end" &&
+        refreshedManifest.brief.studioType !== "ingredients" &&
+        !isNodeLocallyVerified(refreshedManifest, refreshedScene, "start")
+      ) {
+        throw new Error(
+          `Cannot retry End for '${sceneId}' while its Start frame has no verified asset.`,
+        );
+      }
+
+      if (
+        targetNode === "video" &&
+        refreshedManifest.brief.studioType !== "ingredients" &&
+        capabilities.video.supports_start_end_frames
+      ) {
+        const missingPrereqs = requiredNodes
+          .filter((n) => n !== "video")
+          .filter((n) => {
+            const p = n === "start" ? refreshedScene.startImagePath : refreshedScene.endImagePath;
+            return !p;
+          });
+        if (missingPrereqs.length > 0) {
+          throw new Error(
+            `Cannot retry video for '${sceneId}' while prerequisite node(s) [${missingPrereqs.join(", ")}] have no verified asset. Retry the missing keyframe node first.`,
+          );
+        }
+      }
+
+      const newKey = createIdempotencyKey(`retry-${sceneId}-${targetNode}`);
+      const job = await dispatchSingleNodeJob({
+        workspaceDir,
+        client,
+        projectId,
+        manifest: refreshedManifest,
+        scene: refreshedScene,
+        nodeType: targetNode,
+        capabilities,
+        idempotencyKey: newKey,
+        countOverride: options.countOverride,
+        reviewCandidates: options.reviewCandidates,
+        preferredAgent: options.preferredAgent,
+        excludeAgentIds: options.excludeAgentIds,
       });
-    if (missingPrereqs.length > 0) {
-      throw new Error(
-        `Cannot retry video for '${sceneId}' while prerequisite node(s) [${missingPrereqs.join(", ")}] have no verified asset. Retry the missing keyframe node first.`,
-      );
-    }
-  }
 
-  // Allocate a BRAND NEW idempotency key for this intentional retry
-  const newKey = createIdempotencyKey(`retry-${sceneId}-${targetNode}`);
-  let currentJob = await dispatchSingleNodeJob({
-    workspaceDir,
-    client,
-    projectId,
-    manifest,
-    scene: refreshedScene,
-    nodeType: targetNode,
-    capabilities,
-    idempotencyKey: newKey,
-    reviewCandidates: options.reviewCandidates,
-    preferredAgent: options.preferredAgent,
-    excludeAgentIds: options.excludeAgentIds,
+      return { sceneId, targetNode, newKey, job };
+    }),
+  );
+
+  const entries: RetrySceneEntryResult[] = dispatchSettled.map((outcome, idx) => {
+    const sceneId = uniqueSceneIds[idx]!;
+    if (outcome.status === "rejected") {
+      const err = outcome.reason;
+      const msg = err instanceof Error ? err.message : String(err);
+      const code =
+        err && typeof err === "object" && "code" in err && typeof (err as { code: unknown }).code === "string"
+          ? (err as { code: string }).code
+          : null;
+      return {
+        sceneId,
+        status: "error",
+        error: msg,
+        error_code: code,
+        error_message: msg,
+        retryable: false,
+        downloadedAssets: [],
+        dispatchError: err,
+      };
+    }
+    const { targetNode, newKey, job } = outcome.value;
+    return {
+      sceneId,
+      nodeType: targetNode,
+      idempotencyKey: newKey,
+      job,
+      status: job.status,
+      assigned_agent: job.assigned_agent ?? null,
+      error_code: job.error_code,
+      error_message: job.error_message,
+      retryable: job.retryable,
+      downloadedAssets: [],
+    };
   });
 
-  const downloadedAssets: string[] = [];
+  let timedOut = false;
   if (options.wait !== false) {
     const pollIntervalMs = Math.max(
       50,
@@ -777,29 +952,51 @@ export async function retryScene(
     const deadline = Date.now() + timeoutMs;
 
     while (
-      (currentJob.status === "queued" || currentJob.status === "running") &&
+      entries.some((e) => e.job && (e.job.status === "queued" || e.job.status === "running")) &&
       Date.now() < deadline
     ) {
       await sleep(Math.min(pollIntervalMs, Math.max(10, deadline - Date.now())));
-      currentJob = await withTransientRetry(() =>
-        client.getJob(projectId, currentJob.id),
+      const activeEntries = entries.filter(
+        (e) => e.job && (e.job.status === "queued" || e.job.status === "running"),
       );
-      await reconcileJob(workspaceDir, currentJob);
+      const polledJobs = await Promise.all(
+        activeEntries.map((entry) =>
+          withTransientRetry(() => client.getJob(projectId, entry.job!.id)),
+        ),
+      );
+      for (let i = 0; i < activeEntries.length; i += 1) {
+        const entry = activeEntries[i]!;
+        const freshJob = polledJobs[i]!;
+        entry.job = freshJob;
+        entry.status = freshJob.status;
+        entry.assigned_agent = freshJob.assigned_agent ?? null;
+        entry.error_code = freshJob.error_code;
+        entry.error_message = freshJob.error_message;
+        entry.retryable = freshJob.retryable;
+        await reconcileJob(workspaceDir, freshJob);
+      }
     }
 
-    if (currentJob.status === "succeeded") {
-      for (const assetId of currentJob.asset_ids) {
-        const { relativePath } = await downloadVerifyAndRegisterAsset({
-          workspaceDir,
-          client,
-          projectId,
-          assetId,
-          sceneId,
-          jobId: currentJob.id,
-          nodeType: targetNode,
-          candidate: currentJob.review_candidates,
-        });
-        downloadedAssets.push(relativePath);
+    timedOut = entries.some(
+      (e) => e.job && (e.job.status === "queued" || e.job.status === "running"),
+    );
+
+    // Download and verify assets for all succeeded jobs
+    for (const entry of entries) {
+      if (entry.job?.status === "succeeded" && entry.nodeType) {
+        for (const assetId of entry.job.asset_ids) {
+          const { relativePath } = await downloadVerifyAndRegisterAsset({
+            workspaceDir,
+            client,
+            projectId,
+            assetId,
+            sceneId: entry.sceneId,
+            jobId: entry.job.id,
+            nodeType: entry.nodeType,
+            candidate: entry.job.review_candidates,
+          });
+          entry.downloadedAssets.push(relativePath);
+        }
       }
     }
   }
@@ -808,11 +1005,8 @@ export async function retryScene(
 
   return {
     manifest,
-    sceneId,
-    nodeType: targetNode,
-    job: currentJob,
-    idempotencyKey: newKey,
-    downloadedAssets,
+    timedOut,
+    results: entries,
   };
 }
 

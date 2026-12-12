@@ -192,8 +192,10 @@ export interface ProjectManifest {
   manager?: GatewayProject["manager"];
   studio_type?: StudioType;
   productionConfig?: {
+    aspectRatio?: string;
     imageCount?: number;
     videoCount?: number;
+    videoDuration?: number;
   };
   stateRevision: number;
   storyboardRevision: number;
@@ -324,6 +326,12 @@ export interface GatewayProject {
   storyboard_revision: number;
   web_url: string;
   group_id: string | null;
+  production_config?: {
+    aspect_ratio?: string;
+    image_count?: number;
+    video_count?: number;
+    video_duration?: number;
+  };
   openai_agent_id?: string;
   muse_recipients?: string[];
   scenes: StoryboardScene[];
