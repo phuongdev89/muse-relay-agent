@@ -14,6 +14,7 @@ import {
   readManifest,
   reconcileJob,
   reconcileProjectSnapshot,
+  retryScene,
   writeManifest,
 } from "../src/index.js";
 
@@ -588,6 +589,167 @@ test("MockDeskGatewayClient enforces quota/non-Gmail priority over preference, f
     assert.equal(polled3.error_code, "invalid_input");
     assert.equal(polled3.retryable, false);
   } finally {
+    await rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test("cinema_manager retryScene forwards --agent and --exclude-agent to retryCinemaManagerNode and preserves assigned_agent", async () => {
+  const tmp = await makeTempDir("desk-cm-retry-");
+  const ws = path.join(tmp, "ws");
+  const originalFetch = globalThis.fetch;
+  const retryBodies: Array<Record<string, unknown>> = [];
+
+  try {
+    await initWorkspace(ws, {
+      title: "CM Retry",
+      topic: "Workshop",
+      summary: "8s",
+      targetDurationSeconds: 8,
+      aspectRatio: "16:9",
+      referenceFiles: [],
+      createdAt: "2026-12-12T00:00:00.000Z",
+    });
+    const manifest = await readManifest(ws);
+    manifest.projectId = "proj-cm-1";
+    manifest.orchestrator = "cinema_manager";
+    manifest.scenes = [
+      {
+        id: "scene-1",
+        index: 0,
+        durationSeconds: 8,
+        startPrompt: "Start",
+        endPrompt: "End",
+        videoPrompt: "Video",
+        status: "failed",
+      },
+    ];
+    await writeManifest(ws, manifest);
+
+    const projectPayload = {
+      id: "proj-cm-1",
+      name: "CM Retry",
+      topic: "Workshop",
+      orchestrator: "cinema_manager",
+      status: "running",
+      state_revision: 3,
+      created_at: "2026-12-12T00:00:00.000Z",
+      updated_at: "2026-12-12T00:00:05.000Z",
+      state: {
+        storyboard: {
+          scenes: [
+            {
+              id: "scene-1",
+              durationSeconds: 8,
+              startPrompt: "Start",
+              endPrompt: "End",
+              videoPrompt: "Video",
+            },
+          ],
+        },
+        scenes: [
+          {
+            id: "scene-1",
+            plan: {
+              id: "scene-1",
+              durationSeconds: 8,
+              startPrompt: "Start",
+              endPrompt: "End",
+              videoPrompt: "Video",
+            },
+          },
+        ],
+      },
+    };
+
+    const jobPayload = {
+      id: "job-cm-video-1",
+      project_id: "proj-cm-1",
+      scene_id: "scene-1",
+      kind: "video",
+      node_type: "video",
+      status: "queued",
+      idempotency_key: "cm-idem-1",
+      assigned_agent: { id: "agent-corp", name: "Corp Agent" },
+      result_asset_ids: [],
+      error: null,
+      cancellation_requested: false,
+      created_at: "2026-12-12T00:00:05.000Z",
+      updated_at: "2026-12-12T00:00:05.000Z",
+    };
+
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const pathname = new URL(url).pathname;
+      const method = (init?.method ?? "GET").toUpperCase();
+
+      if (method === "GET" && pathname.endsWith("/capabilities")) {
+        return new Response(
+          JSON.stringify({
+            orchestrators: ["desk", "cinema_manager"],
+            video: { supports_start_end_frames: true },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (method === "GET" && pathname.endsWith("/projects/proj-cm-1/jobs")) {
+        return new Response(JSON.stringify({ jobs: [jobPayload] }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (method === "GET" && pathname.endsWith("/projects/proj-cm-1")) {
+        return new Response(JSON.stringify({ project: projectPayload }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (method === "POST" && pathname.endsWith("/projects/proj-cm-1/retry")) {
+        const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        retryBodies.push(body);
+        return new Response(
+          JSON.stringify({ ok: true, target_key: body.target_key, node_status: "queued" }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (method === "GET" && pathname.endsWith("/projects/proj-cm-1/assets")) {
+        return new Response(JSON.stringify({ items: [] }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response(JSON.stringify({ error: { code: "not_found" } }), {
+        status: 404,
+        headers: { "content-type": "application/json" },
+      });
+    }) as typeof fetch;
+
+    const client = new HttpDeskGatewayClient({
+      baseUrl: "http://mock-gateway.local",
+      token: "test-token",
+    });
+
+    const result = await retryScene({
+      workspaceDir: ws,
+      client,
+      sceneId: "scene-1",
+      nodeType: "video",
+      preferredAgent: "agent-pref",
+      excludeAgentIds: ["agent-bad-1", "agent-bad-2"],
+    });
+
+    assert.equal(retryBodies.length, 1);
+    assert.deepEqual(retryBodies[0], {
+      target_key: "0:video",
+      preferred_agent: "agent-pref",
+      exclude_agent_ids: ["agent-bad-1", "agent-bad-2"],
+    });
+    assert.deepEqual(result.job?.assigned_agent, {
+      id: "agent-corp",
+      name: "Corp Agent",
+    });
+    assert.equal(result.job?.status, "queued");
+  } finally {
+    globalThis.fetch = originalFetch;
     await rm(tmp, { recursive: true, force: true });
   }
 });

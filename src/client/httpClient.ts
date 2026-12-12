@@ -608,13 +608,22 @@ export class HttpDeskGatewayClient implements DeskGatewayClient {
     projectId: string,
     sceneId: string,
     nodeType: string,
+    options?: {
+      preferredAgent?: string;
+      excludeAgentIds?: string[];
+    },
   ): Promise<CinemaManagerRetryResponse> {
     const sceneIndex = await this.resolveSceneIndex(projectId, sceneId);
     const targetKey = `${sceneIndex}:${toServerNodeKey(nodeType)}`;
+    const body: Record<string, unknown> = {
+      target_key: targetKey,
+      ...(options?.preferredAgent ? { preferred_agent: options.preferredAgent } : {}),
+      ...(options?.excludeAgentIds?.length ? { exclude_agent_ids: options.excludeAgentIds } : {}),
+    };
     return await this.requestJson<CinemaManagerRetryResponse>(
       "POST",
       `/projects/${encodeURIComponent(projectId)}/retry`,
-      { body: { target_key: targetKey } },
+      { body },
     );
   }
 

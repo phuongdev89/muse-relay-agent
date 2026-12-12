@@ -144,6 +144,10 @@ export interface DeskGatewayClient {
     projectId: string,
     sceneId: string,
     nodeType: string,
+    options?: {
+      preferredAgent?: string;
+      excludeAgentIds?: string[];
+    },
   ): Promise<CinemaManagerRetryResponse | void>;
 
   cancelJob(projectId: string, jobId: string): Promise<GatewayJob>;

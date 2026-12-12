@@ -632,7 +632,18 @@ export async function retryScene(
     if (!retryCm) {
       throw new Error("This Gateway client does not support Cinema Manager node retry.");
     }
-    const retryResponse = await withTransientRetry(() => retryCm(projectId, sceneId, targetNode));
+    const retryOptions =
+      options.preferredAgent || options.excludeAgentIds?.length
+        ? {
+            ...(options.preferredAgent ? { preferredAgent: options.preferredAgent } : {}),
+            ...(options.excludeAgentIds?.length ? { excludeAgentIds: options.excludeAgentIds } : {}),
+          }
+        : undefined;
+    const retryResponse = await withTransientRetry(() =>
+      retryOptions
+        ? retryCm(projectId, sceneId, targetNode, retryOptions)
+        : retryCm(projectId, sceneId, targetNode),
+    );
     const nodeStatus =
       retryResponse && typeof retryResponse === "object"
         ? (retryResponse.node_status ?? retryResponse.status)
@@ -660,6 +671,7 @@ export async function retryScene(
           node_type: targetNode,
           status: latestJob.status,
           idempotency_key: latestJob.idempotencyKey,
+          assigned_agent: latestJob.assignedAgent ?? null,
           asset_ids: latestJob.assetIds,
           error_code: latestJob.errorCode ?? null,
           error_message: latestJob.errorMessage ?? null,
