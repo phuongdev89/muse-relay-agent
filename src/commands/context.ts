@@ -42,6 +42,7 @@ export interface GlobalCliFlags {
   gatewayMode?: GatewayMode;
   mockStatePath?: string;
   compact: boolean;
+  quiet: boolean;
   help: boolean;
 }
 
@@ -68,6 +69,7 @@ export const GLOBAL_OPTIONS: ParseArgsOptionConfig = {
   config: { type: "string", short: "c" },
   "env-file": { type: "string" },
   compact: { type: "boolean" },
+  quiet: { type: "boolean", short: "q" },
   help: { type: "boolean", short: "h" },
 };
 
@@ -179,6 +181,7 @@ export async function buildCommandRuntime(
       gatewayMode: gatewayRaw as GatewayMode | undefined,
       mockStatePath: mockStateOverride,
       compact: Boolean(values.compact),
+      quiet: Boolean(values.quiet),
       help: Boolean(values.help),
     },
     config,

@@ -569,6 +569,12 @@ export async function reconcileJob(
       errorMessage: job.error_message,
       retryable: job.retryable,
       assignedAgent: normalizeAssignedAgent(job.assigned_agent),
+      ...(job.subTasks !== undefined
+        ? { subTasks: job.subTasks.map((t) => ({ ...t })) }
+        : {}),
+      ...(job.agentDistribution !== undefined
+        ? { agentDistribution: { ...job.agentDistribution } }
+        : {}),
       createdAt: job.created_at,
       updatedAt: job.updated_at,
       startedAt: job.started_at ?? null,

@@ -34,6 +34,7 @@ import {
   sleep,
   withTransientRetry,
 } from "./payloads.js";
+import { JobProgressTracker, manifestJobToGatewayJob } from "./progressLogger.js";
 
 export interface SyncSnapshotOptions {
   workspaceDir: string;
@@ -214,6 +215,8 @@ export interface ResumeProjectOptions {
   keyframesOnly?: boolean;
   reviewCandidates?: boolean;
   noEarlyReview?: boolean;
+  quiet?: boolean;
+  progressWriter?: (line: string) => void;
 }
 
 export interface ResumeProjectResult {
@@ -478,6 +481,29 @@ export async function resumeProject(
     if (currentSynced !== synced) downloadedAssets.push(...currentSynced.assetsDownloaded);
     let timedOut = false;
 
+    const progressTracker = new JobProgressTracker({
+      quiet: options.quiet,
+      writer: options.progressWriter,
+    });
+    const preExistingTerminalIds = new Set(
+      Object.values(synced.manifest.jobs)
+        .filter((j) => j.status !== "queued" && j.status !== "running")
+        .map((j) => j.jobId),
+    );
+    const trackedJobIds = new Set<string>();
+    const observeManagerJobs = (m: ProjectManifest): void => {
+      for (const job of Object.values(m.jobs)) {
+        const isActive = job.status === "queued" || job.status === "running";
+        if (isActive || trackedJobIds.has(job.jobId) || !preExistingTerminalIds.has(job.jobId)) {
+          trackedJobIds.add(job.jobId);
+          progressTracker.observe(manifestJobToGatewayJob(job));
+        }
+      }
+    };
+    if (!alreadyComplete) {
+      observeManagerJobs(currentSynced.manifest);
+    }
+
     for (;;) {
       const jobs = Object.values(currentSynced.manifest.jobs);
       const hasActiveJobs = jobs.some(
@@ -508,6 +534,7 @@ export async function resumeProject(
         downloadSucceededAssets: true,
       });
       downloadedAssets.push(...currentSynced.assetsDownloaded);
+      observeManagerJobs(currentSynced.manifest);
     }
 
     const requiredNodes = getRequiredNodes(
@@ -550,6 +577,8 @@ export async function resumeProject(
     timeoutMs: options.timeoutMs,
     keyframes: options.keyframes,
     keyframesOnly: options.keyframesOnly,
+    quiet: options.quiet,
+    progressWriter: options.progressWriter,
   });
 
   return {
@@ -580,6 +609,8 @@ export interface RetrySceneOptions {
   reviewCandidates?: boolean;
   pollIntervalMs?: number;
   timeoutMs?: number;
+  quiet?: boolean;
+  progressWriter?: (line: string) => void;
 }
 
 export interface RetrySceneResult {
@@ -606,6 +637,8 @@ export interface RetryScenesOptions {
   reviewCandidates?: boolean;
   pollIntervalMs?: number;
   timeoutMs?: number;
+  quiet?: boolean;
+  progressWriter?: (line: string) => void;
 }
 
 export interface RetrySceneEntryResult {
@@ -777,6 +810,10 @@ export async function retryScenes(
             status: latestJob.status,
             idempotency_key: latestJob.idempotencyKey,
             assigned_agent: latestJob.assignedAgent ?? null,
+            ...(latestJob.subTasks !== undefined ? { subTasks: latestJob.subTasks } : {}),
+            ...(latestJob.agentDistribution !== undefined
+              ? { agentDistribution: latestJob.agentDistribution }
+              : {}),
             asset_ids: latestJob.assetIds,
             error_code: latestJob.errorCode ?? null,
             error_message: latestJob.errorMessage ?? null,
@@ -944,6 +981,16 @@ export async function retryScenes(
 
   let timedOut = false;
   if (options.wait !== false) {
+    const progressTracker = new JobProgressTracker({
+      quiet: options.quiet,
+      writer: options.progressWriter,
+    });
+    for (const entry of entries) {
+      if (entry.job) {
+        progressTracker.observe(entry.job);
+      }
+    }
+
     const pollIntervalMs = Math.max(
       50,
       options.pollIntervalMs ?? capabilities.polling_interval_ms ?? 500,
@@ -973,6 +1020,7 @@ export async function retryScenes(
         entry.error_code = freshJob.error_code;
         entry.error_message = freshJob.error_message;
         entry.retryable = freshJob.retryable;
+        progressTracker.observe(freshJob);
         await reconcileJob(workspaceDir, freshJob);
       }
     }

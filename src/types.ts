@@ -11,6 +11,24 @@ export type SceneRole = "hook" | "setup" | "body" | "reward";
 export type JobType = "image" | "video";
 export type NodeType = "start" | "end" | "video";
 export type JobStatus = "queued" | "running" | "succeeded" | "failed" | "cancelled";
+export type SubTaskStatus =
+  | "queued"
+  | "running"
+  | "succeeded"
+  | "failed"
+  | "timeout"
+  | "reassigned";
+
+export interface GatewaySubTask {
+  index: number;
+  taskId: string;
+  agentId: string | null;
+  agentName: string | null;
+  status: SubTaskStatus;
+  updatedAt: string;
+  errorCode: string | null;
+  errorMessage: string | null;
+}
 export type AssetKind = "reference" | "image" | "video" | "audio" | "export";
 export type GroupMemberKind = "owner" | "agent";
 
@@ -146,6 +164,8 @@ export interface ManifestJob {
   errorMessage: string | null;
   retryable: boolean;
   assignedAgent: AssignedAgent | null;
+  subTasks?: GatewaySubTask[];
+  agentDistribution?: Record<string, number>;
   createdAt: string;
   updatedAt: string;
   startedAt: string | null;
@@ -401,6 +421,8 @@ export interface GatewayJob {
   retryable: boolean;
   cancel_requested: boolean;
   assigned_agent?: AssignedAgent | null;
+  subTasks?: GatewaySubTask[];
+  agentDistribution?: Record<string, number>;
   created_at: string;
   updated_at: string;
   started_at?: string | null;
