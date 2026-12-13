@@ -339,6 +339,9 @@ export async function recordIntent(
       ...(input.sceneId ? { sceneId: input.sceneId } : {}),
       ...(input.nodeType ? { nodeType: input.nodeType } : {}),
       ...(input.reviewCandidates ? { reviewCandidates: true } : {}),
+      ...(input.payload && typeof input.payload === "object" && (input.payload as { top_up?: unknown }).top_up === true
+        ? { topUp: true }
+        : {}),
       status: "pending",
       createdAt: now,
       updatedAt: now,
@@ -438,8 +441,14 @@ function mergeProjectSnapshot(manifest: ProjectManifest, project: GatewayProject
             stateChange: scene.state_change,
             referenceAssetIds: scene.reference_asset_ids ?? prev?.referenceAssetIds ?? [],
             startImagePath: prev?.startImagePath,
+            ...(prev?.startSelectedJobId ? { startSelectedJobId: prev.startSelectedJobId } : {}),
+            ...(prev?.startSelectedRoundJobIds ? { startSelectedRoundJobIds: prev.startSelectedRoundJobIds } : {}),
             endImagePath: prev?.endImagePath,
+            ...(prev?.endSelectedJobId ? { endSelectedJobId: prev.endSelectedJobId } : {}),
+            ...(prev?.endSelectedRoundJobIds ? { endSelectedRoundJobIds: prev.endSelectedRoundJobIds } : {}),
             videoPath: prev?.videoPath,
+            ...(prev?.videoSelectedJobId ? { videoSelectedJobId: prev.videoSelectedJobId } : {}),
+            ...(prev?.videoSelectedRoundJobIds ? { videoSelectedRoundJobIds: prev.videoSelectedRoundJobIds } : {}),
             ...(prev?.imageCount !== undefined ? { imageCount: prev.imageCount } : {}),
             ...(prev?.videoCount !== undefined ? { videoCount: prev.videoCount } : {}),
             status: prev?.status ?? "planned",
@@ -512,8 +521,14 @@ export async function reconcileStoryboard(
       stateChange: scene.state_change,
       referenceAssetIds: scene.reference_asset_ids ?? prev?.referenceAssetIds ?? [],
       startImagePath: prev?.startImagePath,
+      ...(prev?.startSelectedJobId ? { startSelectedJobId: prev.startSelectedJobId } : {}),
+      ...(prev?.startSelectedRoundJobIds ? { startSelectedRoundJobIds: prev.startSelectedRoundJobIds } : {}),
       endImagePath: prev?.endImagePath,
+      ...(prev?.endSelectedJobId ? { endSelectedJobId: prev.endSelectedJobId } : {}),
+      ...(prev?.endSelectedRoundJobIds ? { endSelectedRoundJobIds: prev.endSelectedRoundJobIds } : {}),
       videoPath: prev?.videoPath,
+      ...(prev?.videoSelectedJobId ? { videoSelectedJobId: prev.videoSelectedJobId } : {}),
+      ...(prev?.videoSelectedRoundJobIds ? { videoSelectedRoundJobIds: prev.videoSelectedRoundJobIds } : {}),
       ...(prev?.imageCount !== undefined ? { imageCount: prev.imageCount } : {}),
       ...(prev?.videoCount !== undefined ? { videoCount: prev.videoCount } : {}),
       status: prev?.status ?? "planned",
@@ -545,6 +560,10 @@ export async function reconcileJob(
       manifest.pendingIntents.find((i) => i.resolvedId === job.id)?.idempotencyKey ||
       "";
 
+    const matchingIntent = resolvedIdempotencyKey
+      ? manifest.pendingIntents.find((i) => i.idempotencyKey === resolvedIdempotencyKey || i.resolvedId === job.id)
+      : manifest.pendingIntents.find((i) => i.resolvedId === job.id);
+
     const mappedJob: ManifestJob = {
       jobId: job.id,
       projectId: job.project_id,
@@ -559,6 +578,10 @@ export async function reconcileJob(
       ...(job.review_candidates || existingJob?.reviewCandidates
         ? { reviewCandidates: true }
         : {}),
+      ...(job.top_up || existingJob?.topUp || matchingIntent?.topUp
+        ? { topUp: true }
+        : {}),
+      ...(existingJob?.stale ? { stale: true } : {}),
       ...(job.worker_count !== undefined || existingJob?.workerCount !== undefined
         ? { workerCount: job.worker_count ?? existingJob?.workerCount }
         : {}),
@@ -607,7 +630,7 @@ export async function reconcileJob(
     }
 
     const scenes = manifest.scenes.map((scene) => {
-      if (scene.id !== job.scene_id) return scene;
+      if (scene.id !== job.scene_id || existingJob?.stale) return scene;
       if (scene.videoPath && job.node_type !== "video") return scene;
       if (job.status === "queued" || job.status === "running") {
         return { ...scene, status: "generating" as const };
