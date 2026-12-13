@@ -27,7 +27,7 @@ export async function runRetryCommand(argv: string[]): Promise<Record<string, un
   if (runtime.flags.help) {
     return {
       usage:
-        "desk retry --workspace <dir> (--scene <sceneId> ... | --scenes <id1,id2,...>) [--node <start|end|video>] [--count <n>] [--agent <id>] [--exclude-agent <id>] [--poll-interval-ms <ms>] [--timeout-ms <ms>] [--no-wait] [--review-candidates]",
+        "desk retry --workspace <dir> (--scene <sceneId> ... | --scenes <id1,id2,...>) [--node <start|end|video>] [--count <n>] [--agent <id>] [--exclude-agent <id>] [--poll-interval-ms <ms>] [--timeout-ms <ms>] [--no-wait] [--review-candidates] [--quiet|-q]",
     };
   }
 
@@ -81,6 +81,7 @@ export async function runRetryCommand(argv: string[]): Promise<Record<string, un
     reviewCandidates: Boolean(parsed.values["review-candidates"]),
     pollIntervalMs: asNumber(parsed.values["poll-interval-ms"], "poll-interval-ms"),
     timeoutMs: asNumber(parsed.values["timeout-ms"], "timeout-ms"),
+    quiet: runtime.flags.quiet,
   });
 
   if (sceneIds.length === 1) {
@@ -88,6 +89,8 @@ export async function runRetryCommand(argv: string[]): Promise<Record<string, un
     if (single.dispatchError !== undefined) {
       throw single.dispatchError;
     }
+    const clonedTopJob = single.job ? structuredClone(single.job) : null;
+    const clonedResultJob = single.job ? structuredClone(single.job) : null;
     return {
       workspaceDir: runtime.flags.workspaceDir,
       projectId: batch.manifest.projectId,
@@ -95,12 +98,20 @@ export async function runRetryCommand(argv: string[]): Promise<Record<string, un
       nodeType: single.nodeType ?? null,
       idempotencyKey: single.idempotencyKey ?? null,
       status: single.job?.status ?? single.status ?? null,
-      assigned_agent: single.job?.assigned_agent ?? single.assigned_agent ?? null,
+      assigned_agent: single.job?.assigned_agent
+        ? { ...single.job.assigned_agent }
+        : (single.assigned_agent ? { ...single.assigned_agent } : null),
       error_code: single.job?.error_code ?? single.error_code ?? null,
       error_message: single.job?.error_message ?? single.error_message ?? null,
       retryable: single.job?.retryable ?? single.retryable ?? false,
-      job: single.job ?? null,
-      downloadedAssets: single.downloadedAssets,
+      job: clonedTopJob,
+      ...(single.job?.subTasks !== undefined
+        ? { subTasks: structuredClone(single.job.subTasks) }
+        : {}),
+      ...(single.job?.agentDistribution !== undefined
+        ? { agentDistribution: { ...single.job.agentDistribution } }
+        : {}),
+      downloadedAssets: [...single.downloadedAssets],
       timedOut: batch.timedOut,
       results: [
         {
@@ -108,12 +119,20 @@ export async function runRetryCommand(argv: string[]): Promise<Record<string, un
           nodeType: single.nodeType ?? null,
           idempotencyKey: single.idempotencyKey ?? null,
           status: single.job?.status ?? single.status ?? null,
-          assigned_agent: single.job?.assigned_agent ?? single.assigned_agent ?? null,
+          assigned_agent: single.job?.assigned_agent
+            ? { ...single.job.assigned_agent }
+            : (single.assigned_agent ? { ...single.assigned_agent } : null),
           error_code: single.job?.error_code ?? single.error_code ?? null,
           error_message: single.job?.error_message ?? single.error_message ?? null,
           retryable: single.job?.retryable ?? single.retryable ?? false,
-          job: single.job ?? null,
-          downloadedAssets: single.downloadedAssets,
+          job: clonedResultJob,
+          ...(single.job?.subTasks !== undefined
+            ? { subTasks: structuredClone(single.job.subTasks) }
+            : {}),
+          ...(single.job?.agentDistribution !== undefined
+            ? { agentDistribution: { ...single.job.agentDistribution } }
+            : {}),
+          downloadedAssets: [...single.downloadedAssets],
         },
       ],
     };
@@ -128,12 +147,20 @@ export async function runRetryCommand(argv: string[]): Promise<Record<string, un
       nodeType: entry.nodeType ?? null,
       idempotencyKey: entry.idempotencyKey ?? null,
       status: entry.job?.status ?? entry.status ?? null,
-      assigned_agent: entry.job?.assigned_agent ?? entry.assigned_agent ?? null,
+      assigned_agent: entry.job?.assigned_agent
+        ? { ...entry.job.assigned_agent }
+        : (entry.assigned_agent ? { ...entry.assigned_agent } : null),
       error_code: entry.job?.error_code ?? entry.error_code ?? null,
       error_message: entry.job?.error_message ?? entry.error_message ?? null,
       retryable: entry.job?.retryable ?? entry.retryable ?? false,
-      job: entry.job ?? null,
-      downloadedAssets: entry.downloadedAssets,
+      job: entry.job ? structuredClone(entry.job) : null,
+      ...(entry.job?.subTasks !== undefined
+        ? { subTasks: structuredClone(entry.job.subTasks) }
+        : {}),
+      ...(entry.job?.agentDistribution !== undefined
+        ? { agentDistribution: { ...entry.job.agentDistribution } }
+        : {}),
+      downloadedAssets: [...entry.downloadedAssets],
       ...(entry.error ? { error: entry.error } : {}),
     })),
   };

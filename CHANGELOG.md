@@ -1,5 +1,22 @@
 # Changelog
 
+## [Unreleased] - `feat/worker-progress-cli`
+
+### Added & Changed
+- **Real-time worker & sub-task progress stream on `stderr` (`src/workflow/progressLogger.ts`, `src/workflow/orchestrator.ts`, `src/workflow/recovery.ts`, `src/commands/context.ts`, `src/cli.ts`):**
+  - Added `JobProgressTracker` to stream deduplicated, line-buffered timestamped sub-task updates (`#1..#N`) and progress/distribution summaries immediately to `stderr` during wait loops in `resume` and `retry`, while keeping `stdout` strictly as one final JSON object.
+  - Added `--quiet` / `-q` global flag to suppress progress output on `stderr` (with wait-mode progress enabled by default; skipped for `--no-wait` and `--sync-only`).
+  - Falls back cleanly for older Gateways lacking `subTasks` or `agentDistribution`.
+- **Gateway Job DTO & timeout snapshot (`src/types.ts`, `src/client/httpClient.ts`, `src/manifest.ts`, `src/commands/resume.ts`, `src/commands/retry.ts`, `contracts/desk-v1.openapi.yaml`):**
+  - Mapped optional `subTasks` and `agentDistribution` on `GatewayJob` / `ManifestJob` and updated `contracts/desk-v1.openapi.yaml`.
+  - Preserved the latest `subTasks` and `agentDistribution` snapshot in `retry` and `resume` (`activeJobs`) JSON outputs when `--timeout-ms` expires.
+- **Tests (`tests/worker-progress.test.ts`):**
+  - Added unit and CLI integration tests covering snapshot deduplication, 1-based sub-task formatting, worker transitions (`queued`, `running`, `reassigned`, `succeeded`, `failed`, `timeout`), `--quiet`, `--no-wait`, `--sync-only`, `--timeout-ms` snapshot preservation, spawned `stderr`-before-`stdout` streaming, and old-Gateway compatibility.
+
+### Notes
+- No database or schema migration in `muse-relay-agent` (local file-based `project.json` manifest).
+- Windows `.cmd` bootstrap wrapper test (`tests/bootstrap.test.ts`) is skipped on Linux.
+
 ## [Unreleased] - `feat/desk-retry-sync-qa`
 
 ### Added & Changed

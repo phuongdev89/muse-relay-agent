@@ -15,6 +15,7 @@ import {
   type GatewayGroup,
   type GatewayJob,
   type GatewayProject,
+  type GatewaySubTask,
   type GroupListResponse,
   type GroupMessage,
   type GroupMessageCursor,
@@ -28,6 +29,7 @@ import {
   type PutStoryboardResponse,
   type SceneRole,
   type StoryboardScene,
+  type SubTaskStatus,
   type UpdateGroupRequest,
   type UpdateProjectRequest,
   type UploadAssetRequest,
@@ -182,6 +184,17 @@ interface RelayJob {
   }>;
   review_candidates?: boolean;
   worker_count?: number;
+  subTasks?: Array<{
+    index?: unknown;
+    taskId?: unknown;
+    agentId?: unknown;
+    agentName?: unknown;
+    status?: unknown;
+    updatedAt?: unknown;
+    errorCode?: unknown;
+    errorMessage?: unknown;
+  }>;
+  agentDistribution?: Record<string, unknown>;
   error: { code: string; message?: string; retryable: boolean } | null;
   created_at: string;
   updated_at: string;
@@ -1290,11 +1303,68 @@ function mapStoryboardSceneToRelay(scene: StoryboardScene): RelayScene {
   };
 }
 
+const VALID_SUBTASK_STATUSES = new Set<SubTaskStatus>([
+  "queued",
+  "running",
+  "succeeded",
+  "failed",
+  "timeout",
+  "reassigned",
+]);
+
+function normalizeSubTaskStatus(value: unknown): SubTaskStatus {
+  if (typeof value === "string" && VALID_SUBTASK_STATUSES.has(value as SubTaskStatus)) {
+    return value as SubTaskStatus;
+  }
+  return "queued";
+}
+
+function normalizeNonEmptyStringOrNull(value: unknown): string | null {
+  return typeof value === "string" && value.trim().length > 0 ? value.trim() : null;
+}
+
+function normalizeSubTasks(
+  raw: RelayJob["subTasks"],
+  fallbackUpdatedAt: string,
+): GatewaySubTask[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  return raw
+    .filter((item): item is NonNullable<typeof item> => Boolean(item) && typeof item === "object")
+    .map((item, idx) => ({
+      index: typeof item.index === "number" && Number.isFinite(item.index) ? item.index : idx,
+      taskId: typeof item.taskId === "string" ? item.taskId : String(item.taskId ?? ""),
+      agentId: normalizeNonEmptyStringOrNull(item.agentId),
+      agentName: normalizeNonEmptyStringOrNull(item.agentName),
+      status: normalizeSubTaskStatus(item.status),
+      updatedAt:
+        typeof item.updatedAt === "string" && item.updatedAt.trim().length > 0
+          ? item.updatedAt
+          : fallbackUpdatedAt,
+      errorCode: normalizeNonEmptyStringOrNull(item.errorCode),
+      errorMessage: normalizeNonEmptyStringOrNull(item.errorMessage),
+    }));
+}
+
+function normalizeAgentDistribution(
+  raw: RelayJob["agentDistribution"],
+): Record<string, number> | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const dist: Record<string, number> = {};
+  for (const [key, val] of Object.entries(raw)) {
+    if (typeof val === "number" && Number.isFinite(val)) {
+      dist[key] = val;
+    }
+  }
+  return dist;
+}
+
 function mapRelayJob(job: RelayJob): GatewayJob {
   const isTerminal =
     job.status === "succeeded" ||
     job.status === "failed" ||
     job.status === "cancelled";
+  const subTasks = normalizeSubTasks(job.subTasks, job.updated_at);
+  const agentDistribution = normalizeAgentDistribution(job.agentDistribution);
   return {
     id: job.id,
     project_id: job.project_id,
@@ -1316,6 +1386,8 @@ function mapRelayJob(job: RelayJob): GatewayJob {
     retryable: Boolean(job.error?.retryable),
     cancel_requested: Boolean(job.cancellation_requested),
     assigned_agent: normalizeAssignedAgent(job.assigned_agent),
+    ...(subTasks !== undefined ? { subTasks } : {}),
+    ...(agentDistribution !== undefined ? { agentDistribution } : {}),
     created_at: job.created_at,
     updated_at: job.updated_at,
     started_at: null,

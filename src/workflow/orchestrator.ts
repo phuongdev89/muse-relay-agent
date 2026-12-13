@@ -22,6 +22,7 @@ import {
   sleep,
   withTransientRetry,
 } from "./payloads.js";
+import { JobProgressTracker, manifestJobToGatewayJob } from "./progressLogger.js";
 
 export interface OrchestrateOptions {
   workspaceDir: string;
@@ -37,6 +38,10 @@ export interface OrchestrateOptions {
   noEarlyReview?: boolean;
   /** Optional hook/limit on transient createJob retries (default: 4). */
   maxCreateRetries?: number;
+  /** Suppress real-time stderr progress logs during polling. */
+  quiet?: boolean;
+  /** Optional custom stderr writer (primarily for tests). */
+  progressWriter?: (line: string) => void;
 }
 
 export interface OrchestrateResult {
@@ -242,6 +247,15 @@ export async function dispatchAndPollSceneJobs(
   const downloadedAssets: string[] = [];
   const invalidParamsRetriedNodes = new Set<string>();
   const projectId = manifest.projectId;
+  const progressTracker = new JobProgressTracker({
+    quiet: options.quiet,
+    writer: options.progressWriter,
+  });
+  for (const existingJob of Object.values(manifest.jobs)) {
+    if (existingJob.status === "queued" || existingJob.status === "running") {
+      progressTracker.observe(manifestJobToGatewayJob(existingJob));
+    }
+  }
   let timedOut = false;
 
   for (;;) {
@@ -320,6 +334,7 @@ export async function dispatchAndPollSceneJobs(
             topUp: true,
           });
           dispatchedJobIds.push(topUpJob.id);
+          progressTracker.observe(topUpJob);
           if (topUpJob.review_candidates && nodeType !== "video") frameReviewPending = true;
           manifest = await readManifest(workspaceDir);
           continue;
@@ -353,6 +368,7 @@ export async function dispatchAndPollSceneJobs(
           keyframes: options.keyframes,
         });
         dispatchedJobIds.push(job.id);
+        progressTracker.observe(job);
         if (job.review_candidates && nodeType !== "video") frameReviewPending = true;
         manifest = await readManifest(workspaceDir);
       }
@@ -436,6 +452,7 @@ export async function dispatchAndPollSceneJobs(
       const updatedJob = await withTransientRetry(() =>
         client.getJob(projectId, active.jobId),
       );
+      progressTracker.observe(updatedJob);
       if (hasJobChanged(active, updatedJob)) {
         await reconcileJob(workspaceDir, updatedJob);
         if (
@@ -487,6 +504,7 @@ export async function dispatchAndPollSceneJobs(
                   maxCreateRetries: options.maxCreateRetries,
                 });
                 dispatchedJobIds.push(retried.id);
+                progressTracker.observe(retried);
               }
             }
           }
@@ -591,6 +609,11 @@ function hasJobChanged(prev: ManifestJob, next: GatewayJob): boolean {
     prev.updatedAt !== next.updated_at ||
     prev.cancelRequested !== next.cancel_requested ||
     prev.assetIds.length !== next.asset_ids.length ||
-    prev.errorCode !== next.error_code
+    prev.errorCode !== next.error_code ||
+    (prev.assignedAgent?.id ?? null) !== (next.assigned_agent?.id ?? null) ||
+    (prev.assignedAgent?.name ?? null) !== (next.assigned_agent?.name ?? null) ||
+    JSON.stringify(prev.subTasks ?? null) !== JSON.stringify(next.subTasks ?? null) ||
+    JSON.stringify(prev.agentDistribution ?? null) !==
+      JSON.stringify(next.agentDistribution ?? null)
   );
 }

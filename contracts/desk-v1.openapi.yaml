@@ -956,6 +956,45 @@ components:
       type: string
       enum: [queued, running, succeeded, failed, cancelled]
 
+    SubTaskStatus:
+      type: string
+      enum: [queued, running, succeeded, failed, timeout, reassigned]
+
+    SubTask:
+      type: object
+      required:
+        - index
+        - taskId
+        - agentId
+        - agentName
+        - status
+        - updatedAt
+        - errorCode
+        - errorMessage
+      properties:
+        index:
+          type: integer
+          minimum: 0
+          description: Zero-based sub-task index within the parent job.
+        taskId:
+          type: string
+          description: Stable identifier for this sub-task across polls.
+        agentId:
+          type: [string, "null"]
+          description: Assigned worker agent ID, or null when queued.
+        agentName:
+          type: [string, "null"]
+          description: Assigned worker agent display name, or null when queued.
+        status:
+          $ref: "#/components/schemas/SubTaskStatus"
+        updatedAt:
+          type: string
+          format: date-time
+        errorCode:
+          type: [string, "null"]
+        errorMessage:
+          type: [string, "null"]
+
     AssetKind:
       type: string
       enum: [reference, image, video, audio, export]
@@ -1417,6 +1456,17 @@ components:
               type: string
             name:
               type: string
+        subTasks:
+          type: array
+          description: Optional per-task worker assignment and status snapshots ordered by index.
+          items:
+            $ref: "#/components/schemas/SubTask"
+        agentDistribution:
+          type: object
+          description: Optional active task counts keyed by worker agent name.
+          additionalProperties:
+            type: integer
+            minimum: 0
         created_at:
           type: string
           format: date-time

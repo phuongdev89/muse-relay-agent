@@ -24,7 +24,7 @@ export async function runResumeCommand(argv: string[]): Promise<Record<string, u
   if (runtime.flags.help) {
     return {
       usage:
-        "desk resume --workspace <dir> [--sync-only] [--poll-interval-ms <ms>] [--timeout-ms <ms>] [--no-keyframes] [--keyframes-only] [--review-candidates] [--no-early-review|--wait-all]",
+        "desk resume --workspace <dir> [--sync-only] [--poll-interval-ms <ms>] [--timeout-ms <ms>] [--no-keyframes] [--keyframes-only] [--review-candidates] [--no-early-review|--wait-all] [--quiet|-q]",
     };
   }
 
@@ -41,6 +41,7 @@ export async function runResumeCommand(argv: string[]): Promise<Record<string, u
     keyframesOnly: Boolean(
       parsed.values["keyframes-only"] || parsed.values["stop-after-keyframes"],
     ),
+    quiet: runtime.flags.quiet,
   });
 
   const collectCandidates = (nodeTypes: NodeType[]) =>
@@ -89,6 +90,23 @@ export async function runResumeCommand(argv: string[]): Promise<Record<string, u
     dispatchedJobIds: result.dispatchedJobIds,
     downloadedAssets: result.downloadedAssets,
     timedOut: result.timedOut,
+    ...(result.timedOut
+      ? {
+          activeJobs: Object.values(result.manifest.jobs)
+            .filter((job) => job.status === "queued" || job.status === "running")
+            .map((job) => ({
+              jobId: job.jobId,
+              sceneId: job.sceneId,
+              nodeType: job.nodeType,
+              status: job.status,
+              assignedAgent: job.assignedAgent ? { ...job.assignedAgent } : null,
+              ...(job.subTasks !== undefined ? { subTasks: structuredClone(job.subTasks) } : {}),
+              ...(job.agentDistribution !== undefined
+                ? { agentDistribution: { ...job.agentDistribution } }
+                : {}),
+            })),
+        }
+      : {}),
     frameCandidates: collectCandidates(["start", "end"]),
     videoCandidates: collectCandidates(["video"]),
     failedJobs: result.failedJobs.map((j) => ({
