@@ -1,8 +1,47 @@
 import { readManifest, registerVerifiedAsset, resolveWorkspacePath, updateManifest } from "../manifest.js";
+import type { ManifestScene, NodeType, ProjectManifest } from "../types.js";
 import { verifyMediaFile } from "../workflow/mediaVerify.js";
-import { getCurrentRoundJobsForNode, isEarlyReviewReady } from "../workflow/orchestrator.js";
+import {
+  getCurrentRoundJobsForNode,
+  getRequiredNodes,
+  isEarlyReviewReady,
+  syncSceneStatuses,
+} from "../workflow/orchestrator.js";
 import { withTransientRetry } from "../workflow/payloads.js";
 import { asString, buildCommandRuntime, CliError, parseCommandArgs } from "./context.js";
+
+function selectedPathForNode(scene: ManifestScene | undefined, nodeType: NodeType): string | undefined {
+  if (!scene) return undefined;
+  return nodeType === "start"
+    ? scene.startImagePath
+    : nodeType === "end"
+      ? scene.endImagePath
+      : scene.videoPath;
+}
+
+function selectedRoundIdsForNode(scene: ManifestScene | undefined, nodeType: NodeType): string[] {
+  if (!scene) return [];
+  if (nodeType === "start") {
+    return scene.startSelectedRoundJobIds ?? (scene.startSelectedJobId ? [scene.startSelectedJobId] : []);
+  }
+  if (nodeType === "end") {
+    return scene.endSelectedRoundJobIds ?? (scene.endSelectedJobId ? [scene.endSelectedJobId] : []);
+  }
+  return scene.videoSelectedRoundJobIds ?? (scene.videoSelectedJobId ? [scene.videoSelectedJobId] : []);
+}
+
+function downstreamNodesToReset(
+  studioType: ProjectManifest["brief"]["studioType"],
+  nodeType: NodeType,
+): NodeType[] {
+  if (nodeType === "start") {
+    return studioType === "ingredients" ? [] : ["end", "video"];
+  }
+  if (nodeType === "end") {
+    return ["video"];
+  }
+  return [];
+}
 
 export async function runSelectFrameCommand(argv: string[]): Promise<Record<string, unknown>> {
   const parsed = parseCommandArgs(argv, {
@@ -52,12 +91,66 @@ export async function runSelectFrameCommand(argv: string[]): Promise<Record<stri
   }
 
   const asset = manifest.assets[assetId!];
-  if (!projectId || !job || !asset?.verified || (job.status !== "succeeded" && job.status !== "running") ||
-      !job.reviewCandidates || !job.assetIds.includes(assetId!) ||
-      (job.nodeType !== "start" && job.nodeType !== "end" && job.nodeType !== "video") ||
-      !inCurrentRound) {
+  const scene = job ? manifest.scenes.find((s) => s.id === job.sceneId) : undefined;
+  const validNodeType = Boolean(
+    job && (job.nodeType === "start" || job.nodeType === "end" || job.nodeType === "video"),
+  );
+  const validAssetScope = Boolean(
+    projectId &&
+      job &&
+      scene &&
+      asset?.verified &&
+      asset.projectId === projectId &&
+      asset.sceneId === job.sceneId &&
+      (job.status === "succeeded" || job.status === "running") &&
+      job.reviewCandidates &&
+      job.assetIds.includes(assetId!) &&
+      validNodeType,
+  );
+  if (!validAssetScope || !job || !scene || !asset || !projectId) {
     throw new CliError("frame_candidate_not_found", "Select a verified candidate from the current keyframe or video candidate round.");
   }
+
+  const selected = selectedPathForNode(scene, job.nodeType);
+  const approvedRoundIds = selectedRoundIdsForNode(scene, job.nodeType);
+  const isSameApprovedAsset = Boolean(selected && selected === asset.relativePath);
+  if (isSameApprovedAsset && (inCurrentRound || approvedRoundIds.length === 0 || approvedRoundIds.includes(jobId))) {
+    const client = await runtime.getClient();
+    const selectFrame = client.selectFrame?.bind(client);
+    if (!selectFrame) throw new CliError("frame_selection_unsupported", "This Gateway client does not support candidate selection.");
+    await verifyMediaFile(resolveWorkspacePath(workspaceDir, asset.relativePath), asset.contentType, asset.sha256);
+    await withTransientRetry(() => selectFrame(projectId, jobId, assetId!));
+    return {
+      jobId,
+      assetId,
+      sceneId: job.sceneId,
+      nodeType: job.nodeType,
+      path: asset.relativePath,
+      replaced: false,
+      resetNodes: [] as NodeType[],
+    };
+  }
+
+  if (!inCurrentRound) {
+    throw new CliError(
+      "frame_candidate_stale",
+      "Candidate belongs to a superseded, cancelled, failed, or rejected round.",
+    );
+  }
+
+  if (selected && selected !== asset.relativePath) {
+    const existingApprovedAsset = Object.values(manifest.assets).find(
+      (entry) => entry.sceneId === scene.id && entry.relativePath === selected && entry.verified,
+    );
+    const inSameApprovedRound =
+      approvedRoundIds.length > 0
+        ? roundJobs.some((r) => approvedRoundIds.includes(r.jobId))
+        : Boolean(existingApprovedAsset?.jobId && roundJobs.some((r) => r.jobId === existingApprovedAsset.jobId));
+    if (inSameApprovedRound) {
+      throw new CliError("frame_already_selected", "This node already has an approved asset.");
+    }
+  }
+
   const hasActiveRoundJob = roundJobs.some((r) => r.status === "running" || r.status === "queued");
   if (hasActiveRoundJob) {
     const reviewRoundJobs = roundJobs.filter((r) => r.reviewCandidates);
@@ -72,41 +165,93 @@ export async function runSelectFrameCommand(argv: string[]): Promise<Record<stri
       );
     }
   }
-  const scene = manifest.scenes.find((scene) => scene.id === job.sceneId);
-  const selected =
-    job.nodeType === "start"
-      ? scene?.startImagePath
-      : job.nodeType === "end"
-        ? scene?.endImagePath
-        : scene?.videoPath;
-  if (selected && selected !== asset.relativePath) {
-    throw new CliError("frame_already_selected", "This node already has an approved asset.");
-  }
 
   const client = await runtime.getClient();
   const selectFrame = client.selectFrame?.bind(client);
   if (!selectFrame) throw new CliError("frame_selection_unsupported", "This Gateway client does not support candidate selection.");
   await verifyMediaFile(resolveWorkspacePath(workspaceDir, asset.relativePath), asset.contentType, asset.sha256);
+  // Keep previously approved assets untouched until Gateway confirms the new selection.
   await withTransientRetry(() => selectFrame(projectId, jobId, assetId!));
   await registerVerifiedAsset(workspaceDir, {
     ...asset,
     nodeType: job.nodeType,
     expectedSha256: asset.sha256,
   });
+
   const now = new Date().toISOString();
+  const roundJobIds = roundJobs.map((rj) => rj.jobId);
+  const replaced = Boolean(selected && selected !== asset.relativePath);
+  const resetNodes = replaced ? downstreamNodesToReset(manifest.brief.studioType, job.nodeType) : [];
+  const resetNodeSet = new Set<NodeType>(resetNodes);
+
   await updateManifest(workspaceDir, (current) => {
     const nextJobs = { ...current.jobs };
-    let jobsUpdated = false;
-    for (const rj of getCurrentRoundJobsForNode(current, job.sceneId, job.nodeType)) {
-      if (rj.jobId === jobId && rj.status === "running") {
-        nextJobs[rj.jobId] = { ...rj, status: "succeeded", completedAt: now, updatedAt: now };
-        jobsUpdated = true;
-      } else if (rj.jobId !== jobId && (rj.status === "running" || rj.status === "queued")) {
-        nextJobs[rj.jobId] = { ...rj, status: "cancelled", completedAt: now, updatedAt: now };
-        jobsUpdated = true;
+    const currentRoundSet = new Set(roundJobIds);
+    for (const [id, existingJob] of Object.entries(nextJobs)) {
+      if (existingJob.sceneId !== job.sceneId) continue;
+      if (existingJob.nodeType === job.nodeType) {
+        if (!currentRoundSet.has(id)) {
+          if (!existingJob.stale) {
+            nextJobs[id] = { ...existingJob, stale: true };
+          }
+          continue;
+        }
+        if (id === jobId && existingJob.status === "running") {
+          nextJobs[id] = { ...existingJob, status: "succeeded", completedAt: now, updatedAt: now };
+        } else if (id !== jobId && (existingJob.status === "running" || existingJob.status === "queued")) {
+          nextJobs[id] = { ...existingJob, status: "cancelled", completedAt: now, updatedAt: now };
+        }
+      } else if (resetNodeSet.has(existingJob.nodeType) && !existingJob.stale) {
+        nextJobs[id] = {
+          ...existingJob,
+          stale: true,
+          ...(existingJob.status === "running" || existingJob.status === "queued"
+            ? { status: "cancelled" as const, completedAt: now, updatedAt: now }
+            : {}),
+        };
       }
     }
-    return jobsUpdated ? { ...current, jobs: nextJobs } : null;
+
+    const nextScenes = current.scenes.map((curScene) => {
+      if (curScene.id !== job.sceneId) return curScene;
+      const updatedScene: ManifestScene = { ...curScene };
+      if (job.nodeType === "start") {
+        updatedScene.startSelectedJobId = jobId;
+        updatedScene.startSelectedRoundJobIds = roundJobIds;
+      } else if (job.nodeType === "end") {
+        updatedScene.endSelectedJobId = jobId;
+        updatedScene.endSelectedRoundJobIds = roundJobIds;
+      } else {
+        updatedScene.videoSelectedJobId = jobId;
+        updatedScene.videoSelectedRoundJobIds = roundJobIds;
+      }
+      if (resetNodeSet.has("end")) {
+        delete updatedScene.endImagePath;
+        delete updatedScene.endSelectedJobId;
+        delete updatedScene.endSelectedRoundJobIds;
+      }
+      if (resetNodeSet.has("video")) {
+        delete updatedScene.videoPath;
+        delete updatedScene.videoSelectedJobId;
+        delete updatedScene.videoSelectedRoundJobIds;
+      }
+      return updatedScene;
+    });
+
+    return { ...current, jobs: nextJobs, scenes: nextScenes };
   });
-  return { jobId, assetId, sceneId: job.sceneId, nodeType: job.nodeType, path: asset.relativePath };
+
+  const caps = await withTransientRetry(() => client.getCapabilities()).catch(() => undefined);
+  const requiredNodes = caps ? getRequiredNodes(caps) : (["start", "end", "video"] as NodeType[]);
+  await syncSceneStatuses(workspaceDir, requiredNodes);
+
+  return {
+    jobId,
+    assetId,
+    sceneId: job.sceneId,
+    nodeType: job.nodeType,
+    path: asset.relativePath,
+    replaced,
+    resetNodes,
+  };
 }

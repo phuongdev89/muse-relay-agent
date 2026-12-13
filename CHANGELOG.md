@@ -1,5 +1,14 @@
 # Changelog
 
+## [Unreleased] - `feat/select-frame-new-round`
+
+### Fixed & Added
+- **CLI `select-frame` new-round replacement, downstream reset, & snapshot sync (`src/commands/selectFrame.ts`, `src/workflow/orchestrator.ts`, `src/workflow/recovery.ts`, `src/manifest.ts`, `src/client/httpClient.ts`, `src/client/mockAdapter.ts`, `src/types.ts`):**
+  - Updated `getCurrentRoundJobsForNode` and `getLatestJobForNode` to separate non-`topUp` rounds (`topUp` vs fresh retry) and exclude `stale` jobs so superseded rounds and reset downstream jobs never block `select-frame` or `resume`.
+  - Updated `desk select-frame` to keep approved assets intact during new-round review, allow replacement with verified candidates from the current newer round, reject stale old-round candidates (`frame_candidate_stale`), reject wrong project/scene/node scopes (`frame_candidate_not_found`), preserve idempotency, keep same-round swaps blocked (`frame_already_selected`), and enforce early-review (> 2/3) before committing locally.
+  - Reset dependent downstream manifest nodes (`start` -> `end` & `video`; `end` -> `video`) and recomputed `scene.status` after successful replacement, and extended `HttpDeskGatewayClient` + `syncProjectSnapshot` to reconcile canonical `start_frame`, `end_frame`, and `video` states (and `MockDeskGatewayClient` for full parity).
+  - Added mock CLI, partial crash sync/resume recovery, and live Gateway HTTP E2E coverage in `tests/select-frame-new-round.test.ts`.
+
 ## [Unreleased] - `feat/worker-progress-cli`
 
 ### Added & Changed

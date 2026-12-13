@@ -121,72 +121,144 @@ export async function syncProjectSnapshot(
     }
   }
 
-  // Reconcile canonical scene.video (asset_id / file_path) from Canvas/project snapshot
+  // Reconcile canonical node selections (`start_frame`, `end_frame`, `video`) from Gateway snapshot
+  const canonicalNodeConfigs = [
+    {
+      nodeType: "start" as const,
+      getRemote: (s: (typeof project.scenes)[number]) => s.start_frame,
+      getPath: (s: ProjectManifest["scenes"][number]) => s.startImagePath,
+      applyPath: (s: ProjectManifest["scenes"][number], p: string | undefined, ref?: NonNullable<(typeof project.scenes)[number]["start_frame"]>) => ({
+        ...s,
+        startImagePath: p,
+        ...(p && ref?.selected_job_id ? { startSelectedJobId: ref.selected_job_id } : {}),
+        ...(p && ref?.selected_round_job_ids ? { startSelectedRoundJobIds: ref.selected_round_job_ids } : {}),
+        ...(!p ? { startSelectedJobId: undefined, startSelectedRoundJobIds: undefined } : {}),
+      }),
+    },
+    {
+      nodeType: "end" as const,
+      getRemote: (s: (typeof project.scenes)[number]) => s.end_frame,
+      getPath: (s: ProjectManifest["scenes"][number]) => s.endImagePath,
+      applyPath: (s: ProjectManifest["scenes"][number], p: string | undefined, ref?: NonNullable<(typeof project.scenes)[number]["end_frame"]>) => ({
+        ...s,
+        endImagePath: p,
+        ...(p && ref?.selected_job_id ? { endSelectedJobId: ref.selected_job_id } : {}),
+        ...(p && ref?.selected_round_job_ids ? { endSelectedRoundJobIds: ref.selected_round_job_ids } : {}),
+        ...(!p ? { endSelectedJobId: undefined, endSelectedRoundJobIds: undefined } : {}),
+      }),
+    },
+    {
+      nodeType: "video" as const,
+      getRemote: (s: (typeof project.scenes)[number]) => s.video,
+      getPath: (s: ProjectManifest["scenes"][number]) => s.videoPath,
+      applyPath: (s: ProjectManifest["scenes"][number], p: string | undefined, ref?: NonNullable<(typeof project.scenes)[number]["video"]>) => ({
+        ...s,
+        videoPath: p,
+        ...(p && ref?.selected_job_id ? { videoSelectedJobId: ref.selected_job_id } : {}),
+        ...(p && ref?.selected_round_job_ids ? { videoSelectedRoundJobIds: ref.selected_round_job_ids } : {}),
+        ...(!p ? { videoSelectedJobId: undefined, videoSelectedRoundJobIds: undefined } : {}),
+      }),
+    },
+  ];
+
   manifest = await readManifest(workspaceDir);
-  const videoPathUpdates = new Map<string, string | undefined>();
+  const nodePathUpdates = new Map<string, { path: string | undefined; remoteRef?: { selected_job_id?: string | null; selected_round_job_ids?: string[] } }>();
+  const staleNodes = new Map<string, string | null | undefined>();
+
   for (const scene of project.scenes) {
-    if (scene.video === undefined) continue;
-    const canonicalAssetId = scene.video?.asset_id?.trim();
-    const canonicalFilePath = scene.video?.file_path?.trim();
+    for (const cfg of canonicalNodeConfigs) {
+      const remoteRef = cfg.getRemote(scene);
+      if (remoteRef === undefined) continue;
 
-    let targetAssetId: string | undefined;
-    let targetAsset = canonicalAssetId
-      ? remoteById.get(canonicalAssetId)
-      : undefined;
+      const canonicalAssetId = remoteRef?.asset_id?.trim();
+      const canonicalFilePath = remoteRef?.file_path?.trim();
 
-    if (canonicalAssetId) {
-      targetAssetId = canonicalAssetId;
-    } else if (canonicalFilePath) {
-      targetAsset = remoteAssets.find(
-        (a) =>
-          a.file_path === canonicalFilePath ||
-          a.storage_path === canonicalFilePath,
-      );
-      targetAssetId = targetAsset?.id;
-    }
+      let targetAssetId: string | undefined;
+      let targetAsset = canonicalAssetId
+        ? remoteById.get(canonicalAssetId)
+        : undefined;
 
-    if (targetAssetId) {
-      if (
-        options.downloadSucceededAssets !== false &&
-        !manifest.assets[targetAssetId]?.verified
-      ) {
-        const { relativePath } = await downloadVerifyAndRegisterAsset({
-          workspaceDir,
-          client,
-          projectId,
-          assetId: targetAssetId,
-          sceneId: scene.id,
-          jobId: targetAsset?.job_id ?? null,
-          nodeType: "video",
-          remoteAsset: targetAsset,
-        });
-        assetsDownloaded.push(relativePath);
-        manifest = await readManifest(workspaceDir);
-      } else {
-        const verifiedAsset = manifest.assets[targetAssetId];
-        if (verifiedAsset?.verified) {
-          const expectedPath = verifiedAsset.relativePath;
-          const mScene = manifest.scenes.find((s) => s.id === scene.id);
-          if (mScene && mScene.videoPath !== expectedPath) {
-            videoPathUpdates.set(scene.id, expectedPath);
+      if (canonicalAssetId) {
+        targetAssetId = canonicalAssetId;
+      } else if (canonicalFilePath) {
+        targetAsset = remoteAssets.find(
+          (a) =>
+            a.file_path === canonicalFilePath ||
+            a.storage_path === canonicalFilePath,
+        );
+        targetAssetId = targetAsset?.id;
+      }
+
+      const updateKey = `${scene.id}:${cfg.nodeType}`;
+      if (targetAssetId) {
+        if (
+          options.downloadSucceededAssets !== false &&
+          !manifest.assets[targetAssetId]?.verified
+        ) {
+          const { relativePath } = await downloadVerifyAndRegisterAsset({
+            workspaceDir,
+            client,
+            projectId,
+            assetId: targetAssetId,
+            sceneId: scene.id,
+            jobId: targetAsset?.job_id ?? remoteRef?.selected_job_id ?? null,
+            nodeType: cfg.nodeType,
+            remoteAsset: targetAsset,
+          });
+          assetsDownloaded.push(relativePath);
+          manifest = await readManifest(workspaceDir);
+          if (remoteRef?.selected_job_id) {
+            nodePathUpdates.set(updateKey, { path: relativePath, remoteRef });
+          }
+        } else {
+          const verifiedAsset = manifest.assets[targetAssetId];
+          if (verifiedAsset?.verified) {
+            const expectedPath = verifiedAsset.relativePath;
+            const mScene = manifest.scenes.find((s) => s.id === scene.id);
+            if (mScene && cfg.getPath(mScene) !== expectedPath) {
+              nodePathUpdates.set(updateKey, { path: expectedPath, remoteRef });
+              if (cfg.getPath(mScene) !== undefined) {
+                staleNodes.set(updateKey, remoteRef?.selected_job_id);
+              }
+            }
           }
         }
-      }
-    } else {
-      // Canvas unselected/cleared the clip or canonical asset is missing
-      const mScene = manifest.scenes.find((s) => s.id === scene.id);
-      if (mScene && mScene.videoPath !== undefined) {
-        videoPathUpdates.set(scene.id, undefined);
+      } else if (!canonicalAssetId && !canonicalFilePath) {
+        // Gateway explicitly cleared/reset this node (e.g. Canvas unselect or downstream invalidation)
+        const mScene = manifest.scenes.find((s) => s.id === scene.id);
+        if (mScene && cfg.getPath(mScene) !== undefined) {
+          nodePathUpdates.set(updateKey, { path: undefined, remoteRef });
+          staleNodes.set(updateKey, null);
+        }
       }
     }
   }
-  if (videoPathUpdates.size > 0) {
-    await updateManifest(workspaceDir, (current) => ({
-      ...current,
-      scenes: current.scenes.map((s) =>
-        videoPathUpdates.has(s.id) ? { ...s, videoPath: videoPathUpdates.get(s.id) } : s,
-      ),
-    }));
+
+  if (nodePathUpdates.size > 0 || staleNodes.size > 0) {
+    await updateManifest(workspaceDir, (current) => {
+      const nextJobs = { ...current.jobs };
+      for (const [id, existingJob] of Object.entries(nextJobs)) {
+        const key = `${existingJob.sceneId}:${existingJob.nodeType}`;
+        if (!staleNodes.has(key) || existingJob.stale) continue;
+        const activeSelectionJobId = staleNodes.get(key);
+        if (!activeSelectionJobId || existingJob.jobId !== activeSelectionJobId) {
+          nextJobs[id] = { ...existingJob, stale: true };
+        }
+      }
+
+      const nextScenes = current.scenes.map((s) => {
+        let updatedScene = s;
+        for (const cfg of canonicalNodeConfigs) {
+          const upd = nodePathUpdates.get(`${s.id}:${cfg.nodeType}`);
+          if (upd) {
+            updatedScene = cfg.applyPath(updatedScene, upd.path, upd.remoteRef);
+          }
+        }
+        return updatedScene;
+      });
+
+      return { ...current, jobs: nextJobs, scenes: nextScenes };
+    });
   }
 
   const caps = await withTransientRetry(() => client.getCapabilities()).catch(

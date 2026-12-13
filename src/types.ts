@@ -75,10 +75,16 @@ export interface ManifestScene {
   referenceAssetIds: string[];
   /** Local relative path for start keyframe (e.g. `assets/scene-1/start.png`) */
   startImagePath?: string;
+  startSelectedJobId?: string;
+  startSelectedRoundJobIds?: string[];
   /** Local relative path for end keyframe (e.g. `assets/scene-1/end.png`) */
   endImagePath?: string;
+  endSelectedJobId?: string;
+  endSelectedRoundJobIds?: string[];
   /** Local relative path for video clip (e.g. `assets/scene-1/clip.mp4`) */
   videoPath?: string;
+  videoSelectedJobId?: string;
+  videoSelectedRoundJobIds?: string[];
   imageCount?: number;
   videoCount?: number;
   status: ManifestSceneStatus;
@@ -103,6 +109,7 @@ export interface PendingIntent {
   nodeType?: NodeType;
   resolvedId?: string;
   reviewCandidates?: boolean;
+  topUp?: boolean;
   status: PendingIntentStatus;
   error?: string;
   createdAt: string;
@@ -158,6 +165,8 @@ export interface ManifestJob {
   cancelRequested: boolean;
   assetIds: string[];
   reviewCandidates?: boolean;
+  topUp?: boolean;
+  stale?: boolean;
   workerCount?: number;
   earlyReviewSeenCount?: number;
   errorCode: string | null;
@@ -297,9 +306,23 @@ export interface StoryboardScene {
   screen_direction?: string;
   state_change?: string;
   reference_asset_ids?: string[];
+  start_frame?: {
+    asset_id?: string | null;
+    file_path?: string | null;
+    selected_job_id?: string | null;
+    selected_round_job_ids?: string[];
+  };
+  end_frame?: {
+    asset_id?: string | null;
+    file_path?: string | null;
+    selected_job_id?: string | null;
+    selected_round_job_ids?: string[];
+  };
   video?: {
     asset_id?: string | null;
     file_path?: string | null;
+    selected_job_id?: string | null;
+    selected_round_job_ids?: string[];
   };
 }
 
@@ -415,6 +438,7 @@ export interface GatewayJob {
     [key: string]: unknown;
   }>;
   review_candidates?: boolean;
+  top_up?: boolean;
   worker_count?: number;
   error_code: string | null;
   error_message: string | null;

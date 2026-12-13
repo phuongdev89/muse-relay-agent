@@ -125,8 +125,8 @@ export function getCurrentRoundJobsForNode(
   nodeType: NodeType,
 ): ManifestJob[] {
   const matching = Object.values(manifest.jobs)
-    .filter((j) => j.sceneId === sceneId && j.nodeType === nodeType)
-    .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+    .filter((j) => j.sceneId === sceneId && j.nodeType === nodeType && !j.stale)
+    .sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.jobId.localeCompare(b.jobId));
   let startIndex = 0;
   for (let i = matching.length - 1; i >= 0; i -= 1) {
     const job = matching[i]!;
@@ -134,19 +134,23 @@ export function getCurrentRoundJobsForNode(
       startIndex = i + 1;
       break;
     }
+    if (i > 0 && !job.topUp) {
+      startIndex = i;
+      break;
+    }
   }
   return matching.slice(startIndex);
 }
 
-/** Returns the most recent job recorded for `(sceneId, nodeType)`. */
+/** Returns the most recent active/current job recorded for `(sceneId, nodeType)`. */
 export function getLatestJobForNode(
   manifest: ProjectManifest,
   sceneId: string,
   nodeType: NodeType,
 ): ManifestJob | undefined {
   const matching = Object.values(manifest.jobs)
-    .filter((j) => j.sceneId === sceneId && j.nodeType === nodeType)
-    .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+    .filter((j) => j.sceneId === sceneId && j.nodeType === nodeType && !j.stale)
+    .sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.jobId.localeCompare(b.jobId));
   return matching[matching.length - 1];
 }
 
@@ -350,7 +354,9 @@ export async function dispatchAndPollSceneJobs(
           const prereqsReady = requiredNodes
             .filter((n) => n !== "video")
             .every((prereq) => isNodeLocallyVerified(manifest, scene, prereq));
-          if (!prereqsReady) continue;
+          if (!prereqsReady) {
+            continue;
+          }
         }
 
         if (nodeType !== "video" && frameReviewPending) continue;

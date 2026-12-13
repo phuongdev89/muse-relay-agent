@@ -96,16 +96,32 @@ interface RelayScene {
   referenceAssetIds?: string[];
   startFrame?: {
     prompt?: string;
+    selected?: {
+      asset_id?: string | null;
+      file_path?: string | null;
+      [key: string]: unknown;
+    } | null;
+    selectedJobId?: string | null;
+    selectedRoundJobIds?: string[];
     [key: string]: unknown;
   };
   endFrame?: {
     prompt?: string;
+    selected?: {
+      asset_id?: string | null;
+      file_path?: string | null;
+      [key: string]: unknown;
+    } | null;
+    selectedJobId?: string | null;
+    selectedRoundJobIds?: string[];
     [key: string]: unknown;
   };
   video?: {
     asset_id?: string | null;
     file_path?: string | null;
     customVideoPrompt?: string;
+    selectedJobId?: string | null;
+    selectedRoundJobIds?: string[];
     [key: string]: unknown;
   };
 }
@@ -183,6 +199,7 @@ interface RelayJob {
     [key: string]: unknown;
   }>;
   review_candidates?: boolean;
+  top_up?: boolean;
   worker_count?: number;
   subTasks?: Array<{
     index?: unknown;
@@ -1086,11 +1103,15 @@ function mapRelayProject(project: RelayProject, originBase: string): GatewayProj
           record.plan && typeof record.plan === "object"
             ? { ...record.plan }
             : { ...record };
-        if (record.startFrame !== undefined && base.startFrame === undefined) {
-          base.startFrame = record.startFrame;
+        if (record.startFrame !== undefined) {
+          base.startFrame = base.startFrame
+            ? { ...base.startFrame, ...record.startFrame }
+            : record.startFrame;
         }
-        if (record.endFrame !== undefined && base.endFrame === undefined) {
-          base.endFrame = record.endFrame;
+        if (record.endFrame !== undefined) {
+          base.endFrame = base.endFrame
+            ? { ...base.endFrame, ...record.endFrame }
+            : record.endFrame;
         }
         if (record.video !== undefined) {
           base.video = base.video
@@ -1132,8 +1153,14 @@ function mapRelayProject(project: RelayProject, originBase: string): GatewayProj
             ...(startPrompt !== undefined ? { startPrompt } : {}),
             ...(endPrompt !== undefined ? { endPrompt } : {}),
             ...(videoPrompt !== undefined ? { videoPrompt } : {}),
-            ...(sbScene.video === undefined && stateScene.video !== undefined
-              ? { video: stateScene.video }
+            ...(stateScene.startFrame !== undefined
+              ? { startFrame: { ...sbScene.startFrame, ...stateScene.startFrame } }
+              : {}),
+            ...(stateScene.endFrame !== undefined
+              ? { endFrame: { ...sbScene.endFrame, ...stateScene.endFrame } }
+              : {}),
+            ...(stateScene.video !== undefined
+              ? { video: { ...sbScene.video, ...stateScene.video } }
               : {}),
           };
         })
@@ -1268,6 +1295,46 @@ function mapRelaySceneToStoryboardScene(
     ...(Array.isArray(scene.referenceAssetIds)
       ? { reference_asset_ids: scene.referenceAssetIds }
       : {}),
+    ...(scene.startFrame && typeof scene.startFrame === "object"
+      ? {
+          start_frame: {
+            asset_id:
+              typeof scene.startFrame.selected?.asset_id === "string"
+                ? scene.startFrame.selected.asset_id
+                : null,
+            file_path:
+              typeof scene.startFrame.selected?.file_path === "string"
+                ? scene.startFrame.selected.file_path
+                : null,
+            ...(typeof scene.startFrame.selectedJobId === "string"
+              ? { selected_job_id: scene.startFrame.selectedJobId }
+              : {}),
+            ...(Array.isArray(scene.startFrame.selectedRoundJobIds)
+              ? { selected_round_job_ids: scene.startFrame.selectedRoundJobIds.filter((v): v is string => typeof v === "string") }
+              : {}),
+          },
+        }
+      : {}),
+    ...(scene.endFrame && typeof scene.endFrame === "object"
+      ? {
+          end_frame: {
+            asset_id:
+              typeof scene.endFrame.selected?.asset_id === "string"
+                ? scene.endFrame.selected.asset_id
+                : null,
+            file_path:
+              typeof scene.endFrame.selected?.file_path === "string"
+                ? scene.endFrame.selected.file_path
+                : null,
+            ...(typeof scene.endFrame.selectedJobId === "string"
+              ? { selected_job_id: scene.endFrame.selectedJobId }
+              : {}),
+            ...(Array.isArray(scene.endFrame.selectedRoundJobIds)
+              ? { selected_round_job_ids: scene.endFrame.selectedRoundJobIds.filter((v): v is string => typeof v === "string") }
+              : {}),
+          },
+        }
+      : {}),
     ...(scene.video && typeof scene.video === "object"
       ? {
           video: {
@@ -1279,6 +1346,12 @@ function mapRelaySceneToStoryboardScene(
               typeof scene.video.file_path === "string"
                 ? scene.video.file_path
                 : null,
+            ...(typeof scene.video.selectedJobId === "string"
+              ? { selected_job_id: scene.video.selectedJobId }
+              : {}),
+            ...(Array.isArray(scene.video.selectedRoundJobIds)
+              ? { selected_round_job_ids: scene.video.selectedRoundJobIds.filter((v): v is string => typeof v === "string") }
+              : {}),
           },
         }
       : {}),
@@ -1381,6 +1454,7 @@ function mapRelayJob(job: RelayJob): GatewayJob {
       : job.worker_count !== undefined
         ? { worker_count: job.worker_count }
         : {}),
+    ...(job.top_up ? { top_up: true } : {}),
     error_code: job.error?.code ?? null,
     error_message: job.error?.message ?? job.error?.code ?? null,
     retryable: Boolean(job.error?.retryable),

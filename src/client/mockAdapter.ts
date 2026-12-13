@@ -18,6 +18,7 @@ import type {
   GroupMessage,
   GroupMessagesPage,
   JobListResponse,
+  NodeType,
   PostGroupMessageRequest,
   PostGroupMessageResponse,
   PutStoryboardRequest,
@@ -449,8 +450,17 @@ export class MockDeskGatewayClient implements DeskGatewayClient {
     }
 
     const now = new Date().toISOString();
+    const prevById = new Map(entry.project.scenes.map((s) => [s.id, s]));
     entry.project.topic = request.topic;
-    entry.project.scenes = structuredClone(request.scenes);
+    entry.project.scenes = structuredClone(request.scenes).map((scene) => {
+      const prev = prevById.get(scene.id);
+      return {
+        ...scene,
+        ...(scene.start_frame !== undefined ? {} : prev?.start_frame !== undefined ? { start_frame: structuredClone(prev.start_frame) } : {}),
+        ...(scene.end_frame !== undefined ? {} : prev?.end_frame !== undefined ? { end_frame: structuredClone(prev.end_frame) } : {}),
+        ...(scene.video !== undefined ? {} : prev?.video !== undefined ? { video: structuredClone(prev.video) } : {}),
+      };
+    });
     entry.project.storyboard_revision += 1;
     entry.project.state_revision += 1;
     entry.project.updated_at = now;
@@ -592,6 +602,7 @@ export class MockDeskGatewayClient implements DeskGatewayClient {
         : effectiveCount > 1
           ? { worker_count: effectiveCount }
           : {}),
+      ...(request.top_up ? { top_up: true } : {}),
       error_code: null,
       error_message: null,
       retryable: false,
@@ -693,12 +704,56 @@ export class MockDeskGatewayClient implements DeskGatewayClient {
     let roundStartIdx = 0;
     for (let i = targetJobsAsc.length - 1; i >= 0; i -= 1) {
       const row = targetJobsAsc[i]!;
-      if (row.status === "failed" || row.status === "cancelled") {
+      if (row.status === "failed" || row.status === "cancelled" || row.phase === "rejected") {
         roundStartIdx = i + 1;
+        break;
+      }
+      if (i > 0 && !row.top_up) {
+        roundStartIdx = i;
         break;
       }
     }
     const roundJobs = targetJobsAsc.slice(roundStartIdx).filter((j) => j.review_candidates);
+    const inCurrentRound = roundJobs.some((j) => j.id === job.id);
+
+    const mockScene = entry.project.scenes.find((s) => s.id === job.scene_id);
+    const nodeRefKey =
+      job.node_type === "start" ? "start_frame" : job.node_type === "end" ? "end_frame" : "video";
+    const existingRef = mockScene?.[nodeRefKey];
+    const existingAssetId = existingRef?.asset_id ?? null;
+    const selectedRoundSet = new Set(
+      existingRef?.selected_round_job_ids ?? (existingRef?.selected_job_id ? [existingRef.selected_job_id] : []),
+    );
+
+    if (
+      existingAssetId === assetId &&
+      (!existingRef?.selected_job_id || selectedRoundSet.has(job.id) || inCurrentRound)
+    ) {
+      return;
+    }
+
+    if (!inCurrentRound) {
+      throw new GatewayError(409, {
+        code: "frame_candidate_stale",
+        message: "Candidate belongs to a superseded, cancelled, failed, or rejected round.",
+        retryable: false,
+      });
+    }
+
+    if (existingAssetId && existingAssetId !== assetId) {
+      const inSameApprovedRound =
+        selectedRoundSet.size > 0
+          ? roundJobs.some((r) => selectedRoundSet.has(r.id))
+          : roundJobs.some((r) => r.asset_ids.includes(existingAssetId));
+      if (inSameApprovedRound) {
+        throw new GatewayError(409, {
+          code: "frame_already_selected",
+          message: "This node already has an approved asset.",
+          retryable: false,
+        });
+      }
+    }
+
     if (roundJobs.some((j) => j.status === "running" || j.status === "queued")) {
       const expectedCount = roundJobs.reduce((sum, j) => sum + (j.worker_count ?? 1), 0);
       const uniqueAssets = new Set(roundJobs.flatMap((j) => j.asset_ids));
@@ -710,7 +765,56 @@ export class MockDeskGatewayClient implements DeskGatewayClient {
         });
       }
     }
+
     const now = new Date().toISOString();
+    const chosenAsset = entry.assets[assetId];
+    const roundJobIds = roundJobs.map((j) => j.id);
+    if (mockScene) {
+      const nextRef = {
+        asset_id: assetId,
+        file_path: chosenAsset?.content_url ?? null,
+        selected_job_id: job.id,
+        selected_round_job_ids: roundJobIds,
+      };
+      if (job.node_type === "start") {
+        mockScene.start_frame = nextRef;
+      } else if (job.node_type === "end") {
+        mockScene.end_frame = nextRef;
+      } else {
+        mockScene.video = nextRef;
+      }
+
+      if (existingAssetId && existingAssetId !== assetId) {
+        const isIngredients = entry.project.studio_type === "ingredients";
+        const resetNodes = new Set<NodeType>(
+          job.node_type === "start" && !isIngredients
+            ? ["end", "video"]
+            : job.node_type === "end"
+              ? ["video"]
+              : [],
+        );
+        if (resetNodes.has("end")) {
+          mockScene.end_frame = { asset_id: null, file_path: null };
+        }
+        if (resetNodes.has("video")) {
+          mockScene.video = { asset_id: null, file_path: null };
+        }
+        for (const other of Object.values(entry.jobs)) {
+          if (
+            other.scene_id === job.scene_id &&
+            resetNodes.has(other.node_type) &&
+            (other.status === "queued" || other.status === "running")
+          ) {
+            other.status = "cancelled";
+            other.error_code = "cancelled_by_owner";
+            other.error_message = "Reset after upstream candidate change";
+            other.completed_at = now;
+            other.updated_at = now;
+          }
+        }
+      }
+    }
+
     if (job.status === "running") {
       job.status = "succeeded";
       job.completed_at = now;
@@ -1250,6 +1354,27 @@ export class MockDeskGatewayClient implements DeskGatewayClient {
     job.status = "succeeded";
     job.completed_at = now;
     job.updated_at = now;
+
+    if (!job.review_candidates && assetIds.length === 1) {
+      const scene = entry.project.scenes.find((s) => s.id === job.scene_id);
+      const promotedAssetId = assetIds[0]!;
+      const promotedAsset = entry.assets[promotedAssetId];
+      if (scene) {
+        const ref = {
+          asset_id: promotedAssetId,
+          file_path: promotedAsset?.content_url ?? null,
+          selected_job_id: job.id,
+          selected_round_job_ids: [job.id],
+        };
+        if (job.node_type === "start" && !scene.start_frame?.asset_id) {
+          scene.start_frame = ref;
+        } else if (job.node_type === "end" && !scene.end_frame?.asset_id) {
+          scene.end_frame = ref;
+        } else if (job.node_type === "video") {
+          scene.video = ref;
+        }
+      }
+    }
   }
 
   private async loadState(): Promise<MockPersistedState> {
