@@ -299,6 +299,7 @@ export interface RecordIntentInput {
   sceneId?: string;
   nodeType?: NodeType;
   reviewCandidates?: boolean;
+  skipCharacterReferences?: boolean;
 }
 
 /**
@@ -339,6 +340,7 @@ export async function recordIntent(
       payloadHash,
       ...(input.sceneId ? { sceneId: input.sceneId } : {}),
       ...(input.nodeType ? { nodeType: input.nodeType } : {}),
+      ...(input.skipCharacterReferences ? { skipCharacterReferences: true } : {}),
       ...(input.reviewCandidates ? { reviewCandidates: true } : {}),
       ...(input.payload && typeof input.payload === "object" && (input.payload as { top_up?: unknown }).top_up === true
         ? { topUp: true }

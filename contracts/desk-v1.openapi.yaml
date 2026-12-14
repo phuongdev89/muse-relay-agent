@@ -1745,6 +1745,9 @@ components:
         review_candidates:
           type: boolean
           description: For Start-End Frames image or video jobs, request distinct eligible workers and defer selection until QA approval (supports early selection at >2/3 completion).
+        skip_character_references:
+          type: boolean
+          description: Frames video only. When true, use the two selected keyframes without scoped character references for this job.
         top_up:
           type: boolean
           description: Allow dispatching an additional job for a node with an active/unapproved round when the requested candidate count increases mid-run.

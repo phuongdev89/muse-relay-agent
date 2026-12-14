@@ -568,7 +568,7 @@ export interface DispatchSingleNodeJobOptions {
  * the resulting `GatewayJob` into `project.json`.
  */
 export async function dispatchSingleNodeJob(
-  options: DispatchSingleNodeJobOptions & { reviewCandidates?: boolean },
+  options: DispatchSingleNodeJobOptions & { reviewCandidates?: boolean; skipCharacterReferences?: boolean },
 ): Promise<GatewayJob> {
   const { workspaceDir, client, projectId, manifest, scene, nodeType } = options;
   const payload =
@@ -593,6 +593,12 @@ export async function dispatchSingleNodeJob(
           }
         : undefined,
     );
+  if (options.skipCharacterReferences) {
+    if (payload.job_type !== "video" || payload.video_mode !== "frames") {
+      throw new Error("--skip-character-references only applies to frames video jobs.");
+    }
+    payload.skip_character_references = true;
+  }
   const idempotencyKey =
     options.idempotencyKey ??
     createIdempotencyKey(`job-${scene.id}-${nodeType}`);
@@ -603,6 +609,7 @@ export async function dispatchSingleNodeJob(
     sceneId: scene.id,
     nodeType,
     reviewCandidates: payload.review_candidates,
+    skipCharacterReferences: payload.skip_character_references,
     payload,
   });
 

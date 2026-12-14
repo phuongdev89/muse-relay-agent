@@ -448,6 +448,7 @@ export async function resumeProject(
           payload = legacyPayload;
         }
       }
+      if (intent.skipCharacterReferences) payload.skip_character_references = true;
       const replayedJob = await withTransientRetry(() =>
         client.createJob(projectId, payload, intent.idempotencyKey),
       );
@@ -728,6 +729,7 @@ export interface RetrySceneResult {
 }
 
 export interface RetryScenesOptions {
+  skipCharacterReferences?: boolean;
   workspaceDir: string;
   client: DeskGatewayClient;
   sceneIds: string[];
@@ -1041,6 +1043,7 @@ export async function retryScenes(
         capabilities,
         idempotencyKey: newKey,
         countOverride: options.countOverride,
+        skipCharacterReferences: options.skipCharacterReferences,
         reviewCandidates: effectiveReview,
         preferredAgent: options.preferredAgent,
         excludeAgentIds: options.excludeAgentIds,

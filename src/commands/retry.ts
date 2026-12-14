@@ -21,6 +21,7 @@ export async function runRetryCommand(argv: string[]): Promise<Record<string, un
     "poll-interval-ms": { type: "string" },
     "timeout-ms": { type: "string" },
     "no-wait": { type: "boolean" },
+    "skip-character-references": { type: "boolean" },
     "review-candidates": { type: "boolean" },
   });
 
@@ -28,7 +29,7 @@ export async function runRetryCommand(argv: string[]): Promise<Record<string, un
   if (runtime.flags.help) {
     return {
       usage:
-        "desk retry --workspace <dir> (--scene <sceneId> ... | --scenes <id1,id2,...>) [--node <start|end|video>] [--count <n>] [--agent <id>] [--exclude-agent <id>] [--poll-interval-ms <ms>] [--timeout-ms <ms>] [--no-wait] [--review-candidates] [--quiet|-q]",
+        "desk retry --workspace <dir> (--scene <sceneId> ... | --scenes <id1,id2,...>) [--node <start|end|video>] [--count <n>] [--agent <id>] [--exclude-agent <id>] [--poll-interval-ms <ms>] [--timeout-ms <ms>] [--no-wait] [--review-candidates] [--skip-character-references] [--quiet|-q]",
     };
   }
 
@@ -50,6 +51,11 @@ export async function runRetryCommand(argv: string[]): Promise<Record<string, un
       "invalid_arguments",
       `Invalid --node '${nodeRaw}'; expected 'start', 'end', or 'video'.`,
     );
+  }
+
+  const skipCharacterReferences = parsed.values["skip-character-references"] === true;
+  if (skipCharacterReferences && nodeRaw !== "video") {
+    throw new CliError("invalid_arguments", "--skip-character-references requires --node video in frames mode.");
   }
 
   const countOverride = asNumber(parsed.values.count, "count");
@@ -76,6 +82,7 @@ export async function runRetryCommand(argv: string[]): Promise<Record<string, un
     sceneIds,
     nodeType: nodeRaw as NodeType | undefined,
     countOverride,
+    skipCharacterReferences,
     preferredAgent,
     excludeAgentIds,
     wait: !parsed.values["no-wait"],
