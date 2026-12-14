@@ -23,7 +23,11 @@ import type {
   PostGroupMessageResponse,
   PutStoryboardRequest,
   PutStoryboardResponse,
+  ReviseChangedField,
+  ReviseSceneRequest,
+  ReviseSceneResponse,
   StoryboardAssetRef,
+  StoryboardScene,
   UpdateGroupRequest,
   UpdateProjectRequest,
   UploadAssetRequest,
@@ -299,6 +303,7 @@ export class MockDeskGatewayClient implements DeskGatewayClient {
       topic: request.topic.trim(),
       aspect_ratio: request.aspect_ratio ?? "16:9",
       orchestrator: request.orchestrator ?? "desk",
+      ...(request.studio_type ? { studio_type: request.studio_type } : {}),
       status: "active",
       state_revision: 0,
       storyboard_revision: 0,
@@ -484,6 +489,333 @@ export class MockDeskGatewayClient implements DeskGatewayClient {
 
     await this.saveState(state);
     return response;
+  }
+
+  async reviseScene(
+    projectId: string,
+    sceneId: string,
+    request: ReviseSceneRequest,
+  ): Promise<ReviseSceneResponse> {
+    return this.withStateLock(async () => {
+      const state = await this.loadState();
+      const entry = this.requireProject(state, projectId);
+
+      if (
+        typeof request.expected_revision !== "number" ||
+        !Number.isSafeInteger(request.expected_revision) ||
+        request.expected_revision < 0
+      ) {
+        throw new GatewayError(400, {
+          code: "invalid_expected_revision",
+          message: "expected_revision must be a non-negative integer",
+          retryable: false,
+        });
+      }
+
+      if (request.expected_revision !== entry.project.state_revision) {
+        throw new GatewayError(409, {
+          code: "revision_conflict",
+          message: `Expected state revision ${request.expected_revision} does not match current revision ${entry.project.state_revision}`,
+          retryable: false,
+          details: {
+            expected_revision: request.expected_revision,
+            current_revision: entry.project.state_revision,
+          },
+        });
+      }
+
+      const sceneIndex = entry.project.scenes.findIndex((s) => s.id === sceneId);
+      if (sceneIndex < 0) {
+        throw new GatewayError(404, {
+          code: "scene_not_found",
+          message: `Scene '${sceneId}' was not found in project '${projectId}'`,
+          retryable: false,
+          details: { scene_id: sceneId },
+        });
+      }
+
+      const hasRefReplace = request.reference_asset_ids !== undefined;
+      const hasRefAdd = request.add_reference_asset_ids !== undefined;
+      const hasRefRemove = request.remove_reference_asset_ids !== undefined;
+      const hasRefClear = request.clear_references === true;
+      const hasAnyEdit =
+        request.start_prompt !== undefined ||
+        request.end_prompt !== undefined ||
+        request.video_prompt !== undefined ||
+        request.duration_seconds !== undefined ||
+        request.continuity_notes !== undefined ||
+        hasRefReplace ||
+        hasRefAdd ||
+        hasRefRemove ||
+        hasRefClear;
+
+      if (!hasAnyEdit) {
+        throw new GatewayError(400, {
+          code: "invalid_request",
+          message: "At least one scene field must be provided to revise",
+          retryable: false,
+        });
+      }
+
+      if (hasRefReplace && hasRefClear) {
+        throw new GatewayError(400, {
+          code: "conflicting_reference_operations",
+          message: "Cannot combine reference_asset_ids with clear_references",
+          retryable: false,
+        });
+      }
+      if ((hasRefReplace || hasRefClear) && (hasRefAdd || hasRefRemove)) {
+        throw new GatewayError(400, {
+          code: "conflicting_reference_operations",
+          message:
+            "Cannot combine reference_asset_ids or clear_references with add_reference_asset_ids or remove_reference_asset_ids",
+          retryable: false,
+        });
+      }
+
+      const validatePrompt = (val: unknown, fieldName: string): string => {
+        if (typeof val !== "string" || val.trim().length === 0 || val.length > 4000) {
+          throw new GatewayError(400, {
+            code: "invalid_prompt",
+            message: `${fieldName} must be a non-empty string (max 4000 chars)`,
+            retryable: false,
+          });
+        }
+        return val.trim();
+      };
+
+      const nextStartPrompt =
+        request.start_prompt !== undefined
+          ? validatePrompt(request.start_prompt, "start_prompt")
+          : undefined;
+      const nextEndPrompt =
+        request.end_prompt !== undefined
+          ? validatePrompt(request.end_prompt, "end_prompt")
+          : undefined;
+      const nextVideoPrompt =
+        request.video_prompt !== undefined
+          ? validatePrompt(request.video_prompt, "video_prompt")
+          : undefined;
+
+      let nextDurationSeconds: number | undefined;
+      if (request.duration_seconds !== undefined) {
+        const supported = (await this.getCapabilities()).video.supported_durations_seconds;
+        if (
+          typeof request.duration_seconds !== "number" ||
+          !Number.isInteger(request.duration_seconds) ||
+          request.duration_seconds < 4 ||
+          request.duration_seconds > 10 ||
+          !supported.includes(request.duration_seconds)
+        ) {
+          throw new GatewayError(400, {
+            code: "invalid_duration_seconds",
+            message: `duration_seconds must be an integer in [${supported.join(", ")}]`,
+            retryable: false,
+            details: { supported_durations_seconds: supported },
+          });
+        }
+        nextDurationSeconds = request.duration_seconds;
+      }
+
+      let nextContinuityNotes: string | undefined;
+      if (request.continuity_notes !== undefined) {
+        if (typeof request.continuity_notes !== "string" || request.continuity_notes.length > 4000) {
+          throw new GatewayError(400, {
+            code: "invalid_continuity_notes",
+            message: "continuity_notes must be a string (max 4000 chars)",
+            retryable: false,
+          });
+        }
+        nextContinuityNotes = request.continuity_notes.trim();
+      }
+
+      const projectAssetIds = collectMockProjectAssetIds(entry);
+
+      const validateAssetIdFormat = (id: unknown): string => {
+        if (typeof id !== "string" || !isMockValidAssetId(id)) {
+          throw new GatewayError(400, {
+            code: "invalid_asset_id",
+            message: `Invalid asset ID '${String(id)}'`,
+            retryable: false,
+            details: { asset_id: id, scene_id: sceneId },
+          });
+        }
+        return id;
+      };
+
+      const assertProjectAssetOwned = (id: string): void => {
+        if (!projectAssetIds.has(id)) {
+          throw new GatewayError(404, {
+            code: "asset_not_found",
+            message: `Referenced asset '${id}' was not found in project '${projectId}'`,
+            retryable: false,
+            details: { asset_id: id, scene_id: sceneId },
+          });
+        }
+      };
+
+      const currentScene = entry.project.scenes[sceneIndex]!;
+      const prevRefs = dedupeOrdered(currentScene.reference_asset_ids ?? []);
+      let nextRefs = prevRefs;
+      const refsModified = hasRefClear || hasRefReplace || hasRefAdd || hasRefRemove;
+
+      if (hasRefClear) {
+        nextRefs = [];
+      } else if (hasRefReplace) {
+        if (!Array.isArray(request.reference_asset_ids)) {
+          throw new GatewayError(400, {
+            code: "invalid_reference_asset_ids",
+            message: "reference_asset_ids must be an array",
+            retryable: false,
+          });
+        }
+        const validated: string[] = [];
+        for (const rawId of request.reference_asset_ids) {
+          const id = validateAssetIdFormat(rawId);
+          assertProjectAssetOwned(id);
+          validated.push(id);
+        }
+        nextRefs = dedupeOrdered(validated);
+      } else if (hasRefAdd || hasRefRemove) {
+        if (hasRefAdd && !Array.isArray(request.add_reference_asset_ids)) {
+          throw new GatewayError(400, {
+            code: "invalid_reference_asset_ids",
+            message: "add_reference_asset_ids must be an array",
+            retryable: false,
+          });
+        }
+        if (hasRefRemove && !Array.isArray(request.remove_reference_asset_ids)) {
+          throw new GatewayError(400, {
+            code: "invalid_reference_asset_ids",
+            message: "remove_reference_asset_ids must be an array",
+            retryable: false,
+          });
+        }
+        const addIds = (request.add_reference_asset_ids ?? []).map((rawId) => {
+          const id = validateAssetIdFormat(rawId);
+          assertProjectAssetOwned(id);
+          return id;
+        });
+        const removeIds = (request.remove_reference_asset_ids ?? []).map(validateAssetIdFormat);
+        const removeSet = new Set(removeIds);
+        for (const id of addIds) {
+          if (removeSet.has(id)) {
+            throw new GatewayError(400, {
+              code: "conflicting_reference_operations",
+              message: `Asset '${id}' cannot appear in both add_reference_asset_ids and remove_reference_asset_ids`,
+              retryable: false,
+              details: { asset_id: id, scene_id: sceneId },
+            });
+          }
+        }
+        nextRefs = dedupeOrdered([
+          ...prevRefs.filter((id) => !removeSet.has(id)),
+          ...addIds,
+        ]);
+      }
+
+      if (refsModified) {
+        const maxRefs = entry.project.studio_type === "ingredients" ? 5 : 2;
+        if (nextRefs.length > maxRefs) {
+          throw new GatewayError(400, {
+            code: "reference_asset_limit_exceeded",
+            message: `Reference asset count (${nextRefs.length}) exceeds limit (${maxRefs}) for studio_type '${entry.project.studio_type ?? "start_end_frames"}'`,
+            retryable: false,
+            details: {
+              max_reference_assets: maxRefs,
+              received_count: nextRefs.length,
+              scene_id: sceneId,
+            },
+          });
+        }
+      }
+
+      const changedFields: ReviseChangedField[] = [];
+      const updatedScene: StoryboardScene = structuredClone(currentScene);
+
+      if (nextStartPrompt !== undefined && nextStartPrompt !== currentScene.start_prompt) {
+        updatedScene.start_prompt = nextStartPrompt;
+        changedFields.push("start_prompt");
+      }
+      if (nextEndPrompt !== undefined && nextEndPrompt !== currentScene.end_prompt) {
+        updatedScene.end_prompt = nextEndPrompt;
+        changedFields.push("end_prompt");
+      }
+      if (nextVideoPrompt !== undefined && nextVideoPrompt !== currentScene.video_prompt) {
+        updatedScene.video_prompt = nextVideoPrompt;
+        changedFields.push("video_prompt");
+      }
+      if (nextDurationSeconds !== undefined && nextDurationSeconds !== currentScene.duration_seconds) {
+        updatedScene.duration_seconds = nextDurationSeconds;
+        changedFields.push("duration_seconds");
+      }
+      if (nextContinuityNotes !== undefined) {
+        const prevNotes = currentScene.editorial_trim_notes ?? "";
+        if (nextContinuityNotes !== prevNotes) {
+          if (nextContinuityNotes.length > 0) {
+            updatedScene.editorial_trim_notes = nextContinuityNotes;
+          } else {
+            delete updatedScene.editorial_trim_notes;
+          }
+          changedFields.push("continuity_notes");
+        }
+      }
+      if (refsModified && !arraysEqual(prevRefs, nextRefs)) {
+        updatedScene.reference_asset_ids = nextRefs;
+        changedFields.push("reference_asset_ids");
+      }
+
+      const nodesSet = new Set<NodeType>();
+      for (const field of changedFields) {
+        if (field === "start_prompt") {
+          nodesSet.add("start");
+          nodesSet.add("end");
+          nodesSet.add("video");
+        } else if (field === "end_prompt") {
+          nodesSet.add("end");
+          nodesSet.add("video");
+        } else if (field === "video_prompt" || field === "duration_seconds") {
+          nodesSet.add("video");
+        } else if (field === "reference_asset_ids") {
+          if (entry.project.studio_type !== "ingredients") {
+            nodesSet.add("start");
+            nodesSet.add("end");
+          }
+          nodesSet.add("video");
+        }
+      }
+      const nodesToRetry = (["start", "end", "video"] as NodeType[]).filter((n) => nodesSet.has(n));
+
+      if (changedFields.length > 0) {
+        const now = new Date().toISOString();
+        entry.project.scenes[sceneIndex] = updatedScene;
+        entry.project.state_revision += 1;
+        entry.project.storyboard_revision += 1;
+        entry.project.updated_at = now;
+        entry.totalDurationSeconds = entry.project.scenes.reduce(
+          (sum, s) => sum + s.duration_seconds,
+          0,
+        );
+        await this.saveState(state);
+      }
+
+      const totalDurationSeconds = entry.project.scenes.reduce(
+        (sum, s) => sum + s.duration_seconds,
+        0,
+      );
+
+      return {
+        project_id: projectId,
+        scene_id: sceneId,
+        scene: structuredClone(entry.project.scenes[sceneIndex]!),
+        storyboard_revision: entry.project.storyboard_revision,
+        state_revision: entry.project.state_revision,
+        total_duration_seconds: totalDurationSeconds,
+        changed_fields: changedFields,
+        nodes_to_retry: nodesToRetry,
+        updated_at: entry.project.updated_at,
+      };
+    });
   }
 
   async createJob(
@@ -1635,4 +1967,48 @@ function paginateItems<T extends { id: string }>(
   const hasMore = startIdx + limit < items.length;
   const nextCursor = hasMore ? (sliced[sliced.length - 1]?.id ?? null) : null;
   return { items: sliced, nextCursor, hasMore };
+}
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const MOCK_ASSET_ID_RE = /^asset_[0-9a-f]{12}$/i;
+
+function isMockValidAssetId(id: string): boolean {
+  return UUID_RE.test(id) || MOCK_ASSET_ID_RE.test(id);
+}
+
+function dedupeOrdered(ids: string[]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const id of ids) {
+    if (!seen.has(id)) {
+      seen.add(id);
+      out.push(id);
+    }
+  }
+  return out;
+}
+
+function arraysEqual(a: string[], b: string[]): boolean {
+  return a.length === b.length && a.every((v, idx) => v === b[idx]);
+}
+
+function collectMockProjectAssetIds(entry: MockProjectState): Set<string> {
+  const ids = new Set<string>(Object.keys(entry.assets));
+  for (const job of Object.values(entry.jobs)) {
+    for (const id of job.asset_ids) {
+      ids.add(id);
+    }
+    for (const cand of job.candidates ?? []) {
+      const candId = cand.asset_id ?? cand.assetId;
+      if (typeof candId === "string" && candId) {
+        ids.add(candId);
+      }
+    }
+  }
+  for (const scene of entry.project.scenes) {
+    if (scene.start_frame?.asset_id) ids.add(scene.start_frame.asset_id);
+    if (scene.end_frame?.asset_id) ids.add(scene.end_frame.asset_id);
+    if (scene.video?.asset_id) ids.add(scene.video.asset_id);
+  }
+  return ids;
 }

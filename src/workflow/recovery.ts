@@ -1,3 +1,4 @@
+import { access } from "node:fs/promises";
 import path from "node:path";
 import type { DeskGatewayClient } from "../client/types.js";
 import {
@@ -7,6 +8,7 @@ import {
   reconcileJob,
   reconcileProjectSnapshot,
   registerVerifiedAsset,
+  resolveWorkspacePath,
   updateIntentStatus,
   updateManifest,
 } from "../manifest.js";
@@ -35,6 +37,7 @@ import {
   withTransientRetry,
 } from "./payloads.js";
 import { JobProgressTracker, manifestJobToGatewayJob } from "./progressLogger.js";
+import { syncStoryboardArtifactsFromManifest } from "./planner.js";
 
 export interface SyncSnapshotOptions {
   workspaceDir: string;
@@ -268,6 +271,20 @@ export async function syncProjectSnapshot(
     ? getRequiredNodes(caps)
     : (["start", "end", "video"] as NodeType[]);
   manifest = await syncSceneStatuses(workspaceDir, requiredNodes);
+
+  if (project.scenes.length > 0) {
+    const storyboardArtifacts = [
+      resolveWorkspacePath(workspaceDir, "storyboard/storyboard.json"),
+      resolveWorkspacePath(workspaceDir, "storyboard/script.md"),
+      resolveWorkspacePath(workspaceDir, "storyboard/characters.md"),
+    ];
+    const hasStoryboard = await Promise.any(
+      storyboardArtifacts.map((p) => access(p).then(() => true)),
+    ).catch(() => false);
+    if (hasStoryboard) {
+      await syncStoryboardArtifactsFromManifest(workspaceDir, manifest);
+    }
+  }
 
   return {
     manifest,

@@ -1,5 +1,18 @@
 # Changelog
 
+## [Unreleased] - `feat/desk-revise-scene`
+
+### Added & Changed
+- **Single-scene `desk revise` endpoint & CLI flags (`src/commands/plan.ts`, `src/cli.ts`, `src/types.ts`, `src/client/types.ts`, `src/client/httpClient.ts`, `src/client/mockAdapter.ts`):**
+  - Added `reviseScene` (`PATCH /api/desk/v1/projects/{id}/scenes/{sceneId}`) to `DeskGatewayClient`, `HttpDeskGatewayClient` (mapping `res.project` via `mapRelayProject`), and `MockDeskGatewayClient` (serialized under `withStateLock`, checking `expected_revision`, scene existence, asset UUID format & same-project ownership including output assets from other scenes, studio-type reference limits `2`/`5`, order-preserving deduplication, `changed_fields`, `nodes_to_retry`, and no-op handling).
+  - Extended `desk revise` with `--reference-asset-ids <csv>` (`""` clears), repeatable `--add-ref <assetId>` / `--remove-ref <assetId>`, `--clear-refs`, `--duration-seconds <int>`, `--continuity-notes <text>` (`""` clears), and `--expected-revision <int>`, with early conflict/empty-flag validation and capabilities duration checks.
+  - Updated `revise` output JSON with `sceneId`, `totalDurationSeconds`, `changedFields`, `nodesToRetry`, and `noop` without auto-retrying jobs.
+- **Single-scene manifest reconciliation, rollback safety & `status --sync` recovery (`src/manifest.ts`, `src/workflow/planner.ts`, `src/workflow/recovery.ts`):**
+  - Added `reconcileSceneRevision` (`src/manifest.ts`) and `reviseScene` (`src/workflow/planner.ts`; keeping `reviseScenePrompts` compatibility alias) with divergence check before patching, no file re-uploads or full `PUT /storyboard`, and atomic updates to `project.json` and `storyboard/{storyboard.json,script.md,characters.md}` (supporting current object, legacy `put_request`, root array, and camelCase scene keys).
+  - Snapshots the 4 local files before writing and performs best-effort atomic rollback with `local_sync_required` guidance on local write failures; updated `syncProjectSnapshot` (`desk status --sync`) to refresh `storyboard/*` artifacts alongside `project.json`.
+- **Contracts, Docs, Skill & Tests (`contracts/desk-v1.openapi.yaml`, `docs/cli-reference.md`, `skills/muse-desk/SKILL.md`, `skills/muse-desk/references/cli-workflow.md`, `tests/desk-revise-scene.test.ts`):**
+  - Documented `PATCH /projects/{id}/scenes/{sceneId}` and `ReviseSceneRequest` / `ReviseSceneResponse` schemas in OpenAPI, updated CLI reference and skill docs, and added isolated QA tests in `tests/desk-revise-scene.test.ts`.
+
 ## [Unreleased] - `feat/select-frame-new-round`
 
 ### Fixed & Added

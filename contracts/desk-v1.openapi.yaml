@@ -289,6 +289,45 @@ paths:
         default:
           $ref: "#/components/responses/ErrorDefault"
 
+  /projects/{id}/scenes/{sceneId}:
+    parameters:
+      - $ref: "#/components/parameters/ProjectId"
+      - $ref: "#/components/parameters/SceneId"
+    patch:
+      operationId: reviseScene
+      summary: Revise prompts, duration, continuity notes, or reference assets for one scene
+      description: Updates only the specified fields of a single storyboard scene with optimistic revision locking, preserving all other scenes, jobs, and existing selections, and reports which nodes are impacted (`nodes_to_retry`) without auto-dispatching jobs.
+      tags: [Storyboard]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ReviseSceneRequest"
+      responses:
+        "200":
+          description: Scene revised (or unchanged no-op) with changed_fields and nodes_to_retry
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ReviseSceneResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "422":
+          $ref: "#/components/responses/UnprocessableEntity"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        default:
+          $ref: "#/components/responses/ErrorDefault"
+
   /projects/{id}/jobs:
     parameters:
       - $ref: "#/components/parameters/ProjectId"
@@ -805,6 +844,12 @@ components:
   parameters:
     ProjectId:
       name: id
+      in: path
+      required: true
+      schema:
+        type: string
+    SceneId:
+      name: sceneId
       in: path
       required: true
       schema:
@@ -1343,6 +1388,103 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/StoryboardScene"
+        updated_at:
+          type: string
+          format: date-time
+
+    ReviseChangedField:
+      type: string
+      enum:
+        - start_prompt
+        - end_prompt
+        - video_prompt
+        - duration_seconds
+        - continuity_notes
+        - reference_asset_ids
+
+    ReviseSceneRequest:
+      type: object
+      required: [expected_revision]
+      properties:
+        expected_revision:
+          type: integer
+          minimum: 0
+        start_prompt:
+          type: string
+          minLength: 1
+          maxLength: 4000
+        end_prompt:
+          type: string
+          minLength: 1
+          maxLength: 4000
+        video_prompt:
+          type: string
+          minLength: 1
+          maxLength: 4000
+        duration_seconds:
+          type: integer
+          minimum: 4
+          maximum: 10
+        continuity_notes:
+          type: string
+          maxLength: 4000
+          description: Continuity/editorial trim notes; pass empty string to clear
+        reference_asset_ids:
+          type: array
+          description: Full replacement list of project asset IDs (empty array clears references); conflicts with clear_references, add_reference_asset_ids, remove_reference_asset_ids
+          items:
+            type: string
+            format: uuid
+        add_reference_asset_ids:
+          type: array
+          items:
+            type: string
+            format: uuid
+        remove_reference_asset_ids:
+          type: array
+          items:
+            type: string
+            format: uuid
+        clear_references:
+          type: boolean
+
+    ReviseSceneResponse:
+      type: object
+      required:
+        - project_id
+        - scene_id
+        - scene
+        - storyboard_revision
+        - state_revision
+        - total_duration_seconds
+        - changed_fields
+        - nodes_to_retry
+        - updated_at
+      properties:
+        project:
+          $ref: "#/components/schemas/Project"
+        project_id:
+          type: string
+        scene_id:
+          type: string
+        scene:
+          $ref: "#/components/schemas/StoryboardScene"
+        storyboard_revision:
+          type: integer
+          minimum: 0
+        state_revision:
+          type: integer
+          minimum: 0
+        total_duration_seconds:
+          type: number
+        changed_fields:
+          type: array
+          items:
+            $ref: "#/components/schemas/ReviseChangedField"
+        nodes_to_retry:
+          type: array
+          items:
+            $ref: "#/components/schemas/NodeType"
         updated_at:
           type: string
           format: date-time

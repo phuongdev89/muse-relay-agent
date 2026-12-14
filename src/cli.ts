@@ -50,7 +50,7 @@ function getTopLevelHelp(): Record<string, unknown> {
     commands: {
       init: "Initialize a local workspace for a new project (--title) or attach to an existing Relay project (--project-id)",
       plan: "Inspect capabilities, upload refs, write storyboard/*, and sync PUT /storyboard (--scenes-file, --force)",
-      revise: "Update prompts for one scene in an existing project (--scene, --start-prompt, --end-prompt, --video-prompt)",
+      revise: "Revise one scene in an existing project (--scene, --start-prompt, --end-prompt, --video-prompt, --duration-seconds, --continuity-notes, --reference-asset-ids, --add-ref, --remove-ref, --clear-refs, --expected-revision)",
       status: "Show workspace manifest status, optionally --sync with Relay snapshot",
       resume: "Recover crashed intents, sync Relay snapshot, dispatch/poll remaining scene jobs, download & verify assets (--sync-only, --poll-interval-ms, --timeout-ms, --quiet)",
       "character-reference": "Generate, attach, update prompt, or clear images in the canvas reference node",

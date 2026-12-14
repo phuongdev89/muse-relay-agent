@@ -20,6 +20,8 @@ import type {
   PostGroupMessageResponse,
   PutStoryboardRequest,
   PutStoryboardResponse,
+  ReviseSceneRequest,
+  ReviseSceneResponse,
   UpdateGroupRequest,
   UpdateProjectRequest,
   UploadAssetRequest,
@@ -125,6 +127,12 @@ export interface DeskGatewayClient {
     projectId: string,
     request: PutStoryboardRequest,
   ): Promise<PutStoryboardResponse>;
+
+  reviseScene(
+    projectId: string,
+    sceneId: string,
+    request: ReviseSceneRequest,
+  ): Promise<ReviseSceneResponse>;
 
   createJob(
     projectId: string,

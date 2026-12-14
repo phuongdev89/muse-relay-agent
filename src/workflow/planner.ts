@@ -1,12 +1,15 @@
 import { createHash } from "node:crypto";
-import { readdir, readFile } from "node:fs/promises";
+import { readdir, readFile, unlink } from "node:fs/promises";
 import path from "node:path";
+import { CliError } from "../commands/context.js";
 import { GatewayError, type DeskGatewayClient } from "../client/types.js";
 import { atomicWriteFile, atomicWriteJson } from "../fsAtomic.js";
 import {
   createIdempotencyKey,
   deterministicIdempotencyKey,
+  getManifestPath,
   readManifest,
+  reconcileSceneRevision,
   reconcileStoryboard,
   recordIntent,
   registerVerifiedAsset,
@@ -17,9 +20,13 @@ import {
 } from "../manifest.js";
 import type {
   GatewayCapabilities,
+  ManifestScene,
+  NodeType,
   ProjectManifest,
   PutStoryboardRequest,
   PutStoryboardResponse,
+  ReviseChangedField,
+  ReviseSceneRequest,
   SceneRole,
   StoryboardAssetRef,
   StoryboardScene,
@@ -364,6 +371,147 @@ export async function planProject(
   };
 }
 
+export interface ReviseSceneOptions {
+  workspaceDir: string;
+  client: DeskGatewayClient;
+  sceneId: string;
+  expectedRevision?: number;
+  start_prompt?: string;
+  end_prompt?: string;
+  video_prompt?: string;
+  duration_seconds?: number;
+  continuity_notes?: string;
+  reference_asset_ids?: string[];
+  add_reference_asset_ids?: string[];
+  remove_reference_asset_ids?: string[];
+  clear_references?: boolean;
+}
+
+export interface ReviseSceneResult {
+  manifest: ProjectManifest;
+  scene: StoryboardScene;
+  totalDurationSeconds: number;
+  changedFields: ReviseChangedField[];
+  nodesToRetry: NodeType[];
+  storyboardFiles: PlanProjectResult["storyboardFiles"];
+}
+
+/**
+ * Revises a single scene via `PATCH /projects/:id/scenes/:sceneId` with
+ * revision safety, single-scene manifest reconciliation, atomic storyboard
+ * updates, and rollback protection on local write failure.
+ */
+export async function reviseScene(
+  options: ReviseSceneOptions,
+): Promise<ReviseSceneResult> {
+  const { workspaceDir, client, sceneId } = options;
+  const manifest = await readManifest(workspaceDir);
+  const projectId = manifest.projectId;
+  if (!projectId) {
+    throw new Error("Workspace has no Relay project. Open the existing project before revising its scenes.");
+  }
+
+  if (options.duration_seconds !== undefined) {
+    if (
+      typeof options.duration_seconds !== "number" ||
+      !Number.isInteger(options.duration_seconds) ||
+      options.duration_seconds < 4 ||
+      options.duration_seconds > 10
+    ) {
+      throw new CliError(
+        "invalid_arguments",
+        `Duration ${options.duration_seconds}s must be an integer between 4 and 10.`,
+      );
+    }
+    const capabilities = await withTransientRetry(() => client.getCapabilities());
+    if (!capabilities.video.supported_durations_seconds.includes(options.duration_seconds)) {
+      throw new CliError(
+        "invalid_arguments",
+        `Duration ${options.duration_seconds}s is not supported by Relay capabilities [${capabilities.video.supported_durations_seconds.join(", ")}].`,
+      );
+    }
+  }
+
+  let expectedRevision: number;
+  if (options.expectedRevision !== undefined) {
+    expectedRevision = options.expectedRevision;
+  } else {
+    const snapshot = await withTransientRetry(() => client.getProject(projectId));
+    if (hasStoryboardDiverged(manifest.scenes, snapshot.scenes)) {
+      throw new GatewayError(409, {
+        code: "revision_conflict",
+        message: `Local storyboard has diverged from remote project '${projectId}' (remote state_revision=${snapshot.state_revision}). Run 'desk status --sync' before revising.`,
+        retryable: false,
+        details: {
+          local_state_revision: manifest.stateRevision,
+          remote_state_revision: snapshot.state_revision,
+        },
+      });
+    }
+    expectedRevision = snapshot.state_revision;
+  }
+
+  const request: ReviseSceneRequest = {
+    expected_revision: expectedRevision,
+    ...(options.start_prompt !== undefined ? { start_prompt: options.start_prompt } : {}),
+    ...(options.end_prompt !== undefined ? { end_prompt: options.end_prompt } : {}),
+    ...(options.video_prompt !== undefined ? { video_prompt: options.video_prompt } : {}),
+    ...(options.duration_seconds !== undefined ? { duration_seconds: options.duration_seconds } : {}),
+    ...(options.continuity_notes !== undefined ? { continuity_notes: options.continuity_notes } : {}),
+    ...(options.reference_asset_ids !== undefined ? { reference_asset_ids: options.reference_asset_ids } : {}),
+    ...(options.add_reference_asset_ids !== undefined
+      ? { add_reference_asset_ids: options.add_reference_asset_ids }
+      : {}),
+    ...(options.remove_reference_asset_ids !== undefined
+      ? { remove_reference_asset_ids: options.remove_reference_asset_ids }
+      : {}),
+    ...(options.clear_references !== undefined ? { clear_references: options.clear_references } : {}),
+  };
+
+  const response = await client.reviseScene(projectId, sceneId, request);
+
+  const trackedPaths = [
+    getManifestPath(workspaceDir),
+    resolveWorkspacePath(workspaceDir, "storyboard/storyboard.json"),
+    resolveWorkspacePath(workspaceDir, "storyboard/script.md"),
+    resolveWorkspacePath(workspaceDir, "storyboard/characters.md"),
+  ];
+  const snapshots = await snapshotLocalFiles(trackedPaths);
+
+  try {
+    const updatedManifest = await reconcileSceneRevision(workspaceDir, response);
+    const storyboardFiles = await syncStoryboardArtifactsFromManifest(
+      workspaceDir,
+      updatedManifest,
+      { targetSceneId: response.scene_id },
+    );
+    return {
+      manifest: updatedManifest,
+      scene: response.scene,
+      totalDurationSeconds: response.total_duration_seconds,
+      changedFields: response.changed_fields,
+      nodesToRetry: response.nodes_to_retry,
+      storyboardFiles,
+    };
+  } catch (err) {
+    await rollbackLocalFiles(snapshots);
+    const reason = err instanceof Error ? err.message : String(err);
+    throw new CliError(
+      "local_sync_required",
+      `Gateway updated scene '${sceneId}' (state_revision=${response.state_revision}), but local workspace update failed (${reason}). Local files were rolled back; run 'desk status --sync' to recover.`,
+      {
+        retryable: true,
+        details: {
+          project_id: projectId,
+          scene_id: sceneId,
+          state_revision: response.state_revision,
+          cause: reason,
+        },
+      },
+    );
+  }
+}
+
 export async function reviseScenePrompts(
   workspaceDir: string,
   client: DeskGatewayClient,
@@ -374,41 +522,17 @@ export async function reviseScenePrompts(
   scene: StoryboardScene;
   storyboardFiles: PlanProjectResult["storyboardFiles"];
 }> {
-  const manifest = await readManifest(workspaceDir);
-  const projectId = manifest.projectId;
-  if (!projectId) throw new Error("Workspace has no Relay project. Open the existing project before revising its scenes.");
-  const snapshot = await withTransientRetry(() => client.getProject(projectId));
-  const currentScene = snapshot.scenes.find((scene) => scene.id === sceneId);
-  if (!currentScene) throw new Error(`Scene '${sceneId}' was not found in this project's storyboard.`);
-  const scene = { ...currentScene, ...prompts };
-  const scenes = snapshot.scenes.map((current) => current.id === sceneId ? scene : current);
-  const totalDurationSeconds = scenes.reduce((seconds, current) => seconds + current.duration_seconds, 0);
-
-  const priorArtifacts = await readFile(resolveWorkspacePath(workspaceDir, "storyboard/storyboard.json"), "utf8")
-    .then((json) => JSON.parse(json) as {
-      assets?: StoryboardAssetRef[];
-      dependencyExplanation?: string;
-    })
-    .catch((error: NodeJS.ErrnoException) => {
-      if (error.code === "ENOENT") return undefined;
-      throw error;
-    });
-  const capabilities = await withTransientRetry(() => client.getCapabilities());
-  const response = await client.putStoryboard(projectId, {
-    expected_revision: snapshot.state_revision,
-    topic: snapshot.topic,
-    total_duration_seconds: totalDurationSeconds,
-    scenes,
+  const result = await reviseScene({
+    workspaceDir,
+    client,
+    sceneId,
+    ...prompts,
   });
-  const updatedManifest = await reconcileStoryboard(workspaceDir, response);
-  const storyboardFiles = await writeStoryboardArtifacts(workspaceDir, updatedManifest, {
-    capabilities,
-    totalDurationSeconds,
-    dependencyExplanation: priorArtifacts?.dependencyExplanation ?? "",
-    assets: priorArtifacts?.assets ?? [],
-    scenes: response.scenes,
-  });
-  return { manifest: updatedManifest, scene, storyboardFiles };
+  return {
+    manifest: result.manifest,
+    scene: result.scene,
+    storyboardFiles: result.storyboardFiles,
+  };
 }
 
 async function discoverReferenceFiles(
@@ -690,21 +814,14 @@ async function loadCustomScenesFile(
   return { scenes, totalDurationSeconds, category, dependencyExplanation, assets };
 }
 
-async function writeStoryboardArtifacts(
-  workspaceDir: string,
+function renderStoryboardMarkdown(
   manifest: ProjectManifest,
   data: {
-    capabilities: GatewayCapabilities;
     totalDurationSeconds: number;
-    dependencyExplanation: string;
     assets: StoryboardAssetRef[];
     scenes: StoryboardScene[];
   },
-): Promise<{ script: string; characters: string; storyboard: string }> {
-  const scriptRel = "storyboard/script.md";
-  const charsRel = "storyboard/characters.md";
-  const sbRel = "storyboard/storyboard.json";
-
+): { scriptMarkdown: string; charactersMarkdown: string } {
   const scriptLines: string[] = [
     `# ${manifest.brief.title}`,
     "",
@@ -757,13 +874,36 @@ async function writeStoryboardArtifacts(
   }
   charLines.push("");
 
+  return {
+    scriptMarkdown: `${scriptLines.join("\n")}\n`,
+    charactersMarkdown: `${charLines.join("\n")}\n`,
+  };
+}
+
+async function writeStoryboardArtifacts(
+  workspaceDir: string,
+  manifest: ProjectManifest,
+  data: {
+    capabilities: GatewayCapabilities;
+    totalDurationSeconds: number;
+    dependencyExplanation: string;
+    assets: StoryboardAssetRef[];
+    scenes: StoryboardScene[];
+  },
+): Promise<{ script: string; characters: string; storyboard: string }> {
+  const scriptRel = "storyboard/script.md";
+  const charsRel = "storyboard/characters.md";
+  const sbRel = "storyboard/storyboard.json";
+
+  const { scriptMarkdown, charactersMarkdown } = renderStoryboardMarkdown(manifest, data);
+
   await atomicWriteFile(
     resolveWorkspacePath(workspaceDir, scriptRel),
-    `${scriptLines.join("\n")}\n`,
+    scriptMarkdown,
   );
   await atomicWriteFile(
     resolveWorkspacePath(workspaceDir, charsRel),
-    `${charLines.join("\n")}\n`,
+    charactersMarkdown,
   );
   await atomicWriteJson(resolveWorkspacePath(workspaceDir, sbRel), {
     projectId: manifest.projectId,
@@ -781,4 +921,307 @@ async function writeStoryboardArtifacts(
     characters: charsRel,
     storyboard: sbRel,
   };
+}
+
+/** Converts a local `ManifestScene` into a canonical `StoryboardScene`. */
+export function manifestSceneToStoryboardScene(scene: ManifestScene): StoryboardScene {
+  return {
+    id: scene.id,
+    name: scene.name,
+    role: scene.role,
+    duration_seconds: scene.durationSeconds,
+    ...(scene.editorialTrimNotes !== undefined ? { editorial_trim_notes: scene.editorialTrimNotes } : {}),
+    start_prompt: scene.startPrompt,
+    end_prompt: scene.endPrompt,
+    video_prompt: scene.videoPrompt,
+    ...(scene.scaleAnchorDesc !== undefined ? { scale_anchor_desc: scene.scaleAnchorDesc } : {}),
+    ...(scene.stateChange !== undefined ? { state_change: scene.stateChange } : {}),
+    reference_asset_ids: [...scene.referenceAssetIds],
+  };
+}
+
+/**
+ * Updates `storyboard/script.md`, `storyboard/characters.md`, and `storyboard/storyboard.json`
+ * from the reconciled `ProjectManifest`, preserving existing `storyboard.json` shape
+ * (object, legacy `put_request` wrapper, root array, or camelCase scene keys) and metadata.
+ */
+export async function syncStoryboardArtifactsFromManifest(
+  workspaceDir: string,
+  manifest: ProjectManifest,
+  options?: { targetSceneId?: string },
+): Promise<{ script: string; characters: string; storyboard: string }> {
+  const scriptRel = "storyboard/script.md";
+  const charsRel = "storyboard/characters.md";
+  const sbRel = "storyboard/storyboard.json";
+  const sbAbs = resolveWorkspacePath(workspaceDir, sbRel);
+
+  let existingRaw: unknown;
+  try {
+    const rawText = await readFile(sbAbs, "utf8");
+    existingRaw = JSON.parse(rawText);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
+      throw err;
+    }
+  }
+
+  const scenes = manifest.scenes.map(manifestSceneToStoryboardScene);
+  const totalDurationSeconds = scenes.reduce((sum, s) => sum + s.duration_seconds, 0);
+  const { json: updatedSbJson, assets } = patchLocalStoryboardJson(
+    existingRaw,
+    manifest,
+    scenes,
+    totalDurationSeconds,
+    options,
+  );
+  const { scriptMarkdown, charactersMarkdown } = renderStoryboardMarkdown(manifest, {
+    totalDurationSeconds,
+    assets,
+    scenes,
+  });
+
+  await atomicWriteFile(resolveWorkspacePath(workspaceDir, scriptRel), scriptMarkdown);
+  await atomicWriteFile(resolveWorkspacePath(workspaceDir, charsRel), charactersMarkdown);
+  await atomicWriteJson(sbAbs, updatedSbJson);
+
+  return {
+    script: scriptRel,
+    characters: charsRel,
+    storyboard: sbRel,
+  };
+}
+
+function patchSceneRecord(
+  existing: Record<string, unknown>,
+  revised: StoryboardScene,
+): Record<string, unknown> {
+  const isCamel =
+    "startPrompt" in existing ||
+    "endPrompt" in existing ||
+    "videoPrompt" in existing ||
+    "durationSeconds" in existing ||
+    "referenceAssetIds" in existing ||
+    "editorialTrimNotes" in existing;
+  const next: Record<string, unknown> = { ...existing };
+
+  if (isCamel) {
+    next.id = revised.id;
+    if ("nameVi" in next && !("name" in next)) {
+      next.nameVi = revised.name;
+    } else {
+      next.name = revised.name;
+    }
+    next.role = revised.role;
+    next.durationSeconds = revised.duration_seconds;
+    next.startPrompt = revised.start_prompt;
+    next.endPrompt = revised.end_prompt;
+    next.videoPrompt = revised.video_prompt;
+    if (revised.editorial_trim_notes !== undefined) {
+      next.editorialTrimNotes = revised.editorial_trim_notes;
+    } else {
+      delete next.editorialTrimNotes;
+    }
+    if (revised.scale_anchor_desc !== undefined) {
+      next.scaleAnchorDesc = revised.scale_anchor_desc;
+    }
+    if (revised.state_change !== undefined) {
+      next.stateChange = revised.state_change;
+    }
+    next.referenceAssetIds = [...(revised.reference_asset_ids ?? [])];
+  } else {
+    next.id = revised.id;
+    next.name = revised.name;
+    next.role = revised.role;
+    next.duration_seconds = revised.duration_seconds;
+    next.start_prompt = revised.start_prompt;
+    next.end_prompt = revised.end_prompt;
+    next.video_prompt = revised.video_prompt;
+    if (revised.editorial_trim_notes !== undefined) {
+      next.editorial_trim_notes = revised.editorial_trim_notes;
+    } else {
+      delete next.editorial_trim_notes;
+    }
+    if (revised.scale_anchor_desc !== undefined) {
+      next.scale_anchor_desc = revised.scale_anchor_desc;
+    }
+    if (revised.state_change !== undefined) {
+      next.state_change = revised.state_change;
+    }
+    next.reference_asset_ids = [...(revised.reference_asset_ids ?? [])];
+  }
+
+  return next;
+}
+
+function patchSceneList(
+  existingScenes: unknown[],
+  canonicalScenes: StoryboardScene[],
+  targetSceneId?: string,
+): unknown[] {
+  if (targetSceneId) {
+    const revised = canonicalScenes.find((s) => s.id === targetSceneId);
+    if (!revised) return existingScenes;
+    return existingScenes.map((item) => {
+      if (!item || typeof item !== "object") return item;
+      const rec = item as Record<string, unknown>;
+      return rec.id === targetSceneId ? patchSceneRecord(rec, revised) : item;
+    });
+  }
+
+  const existingById = new Map<string, Record<string, unknown>>();
+  for (const item of existingScenes) {
+    if (item && typeof item === "object" && typeof (item as { id?: unknown }).id === "string") {
+      existingById.set((item as { id: string }).id, item as Record<string, unknown>);
+    }
+  }
+  return canonicalScenes.map((scene) => {
+    const prev = existingById.get(scene.id);
+    return prev ? patchSceneRecord(prev, scene) : scene;
+  });
+}
+
+function patchLocalStoryboardJson(
+  existingRaw: unknown,
+  manifest: ProjectManifest,
+  scenes: StoryboardScene[],
+  totalDurationSeconds: number,
+  options?: { targetSceneId?: string },
+): { json: unknown; assets: StoryboardAssetRef[] } {
+  const defaultObj = {
+    projectId: manifest.projectId,
+    topic: manifest.brief.topic,
+    totalDurationSeconds,
+    dependencyExplanation: "",
+    assets: [] as StoryboardAssetRef[],
+    scenes,
+    generatedAt: new Date().toISOString(),
+  };
+
+  if (existingRaw === undefined) {
+    return { json: defaultObj, assets: [] };
+  }
+
+  if (Array.isArray(existingRaw)) {
+    return {
+      json: patchSceneList(existingRaw, scenes, options?.targetSceneId),
+      assets: [],
+    };
+  }
+
+  if (existingRaw && typeof existingRaw === "object") {
+    const obj = existingRaw as Record<string, unknown>;
+    if (
+      obj.put_request &&
+      typeof obj.put_request === "object" &&
+      Array.isArray((obj.put_request as Record<string, unknown>).scenes)
+    ) {
+      const putReq = obj.put_request as Record<string, unknown>;
+      const assets = Array.isArray(putReq.assets)
+        ? (putReq.assets as StoryboardAssetRef[])
+        : [];
+      const nextPutReq: Record<string, unknown> = {
+        ...putReq,
+        total_duration_seconds: totalDurationSeconds,
+        scenes: patchSceneList(putReq.scenes as unknown[], scenes, options?.targetSceneId),
+      };
+      return {
+        json: {
+          ...obj,
+          put_request: nextPutReq,
+        },
+        assets,
+      };
+    }
+
+    if (Array.isArray(obj.scenes)) {
+      const assets = Array.isArray(obj.assets)
+        ? (obj.assets as StoryboardAssetRef[])
+        : [];
+      const nextObj: Record<string, unknown> = {
+        ...obj,
+        scenes: patchSceneList(obj.scenes, scenes, options?.targetSceneId),
+      };
+      if ("total_duration_seconds" in nextObj && !("totalDurationSeconds" in nextObj)) {
+        nextObj.total_duration_seconds = totalDurationSeconds;
+      } else {
+        nextObj.totalDurationSeconds = totalDurationSeconds;
+      }
+      if ("generatedAt" in nextObj) {
+        nextObj.generatedAt = new Date().toISOString();
+      }
+      return { json: nextObj, assets };
+    }
+  }
+
+  return { json: defaultObj, assets: [] };
+}
+
+function hasStoryboardDiverged(
+  localScenes: ManifestScene[],
+  remoteScenes: StoryboardScene[],
+): boolean {
+  if (localScenes.length !== remoteScenes.length) {
+    return true;
+  }
+  for (let i = 0; i < localScenes.length; i += 1) {
+    const local = localScenes[i]!;
+    const remote = remoteScenes[i]!;
+    if (local.id !== remote.id) return true;
+    if ((local.name ?? "").trim() !== (remote.name ?? "").trim()) return true;
+    if (local.role !== remote.role) return true;
+    if (local.durationSeconds !== remote.duration_seconds) return true;
+    if ((local.startPrompt ?? "").trim() !== (remote.start_prompt ?? "").trim()) return true;
+    if ((local.endPrompt ?? "").trim() !== (remote.end_prompt ?? "").trim()) return true;
+    if ((local.videoPrompt ?? "").trim() !== (remote.video_prompt ?? "").trim()) return true;
+    if ((local.editorialTrimNotes ?? "").trim() !== (remote.editorial_trim_notes ?? "").trim()) return true;
+    if ((local.scaleAnchorDesc ?? "").trim() !== (remote.scale_anchor_desc ?? "").trim()) return true;
+    if ((local.stateChange ?? "").trim() !== (remote.state_change ?? "").trim()) return true;
+    const localRefs = local.referenceAssetIds ?? [];
+    const remoteRefs = remote.reference_asset_ids ?? [];
+    if (
+      localRefs.length !== remoteRefs.length ||
+      localRefs.some((id, idx) => id !== remoteRefs[idx])
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+interface LocalFileSnapshot {
+  path: string;
+  existed: boolean;
+  content: Buffer | null;
+  skipRollback?: boolean;
+}
+
+async function snapshotLocalFiles(paths: string[]): Promise<LocalFileSnapshot[]> {
+  return Promise.all(
+    paths.map(async (filePath) => {
+      try {
+        const content = await readFile(filePath);
+        return { path: filePath, existed: true, content };
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException).code;
+        if (code === "ENOENT") {
+          return { path: filePath, existed: false, content: null };
+        }
+        if (code === "EISDIR") {
+          return { path: filePath, existed: true, content: null, skipRollback: true };
+        }
+        throw err;
+      }
+    }),
+  );
+}
+
+async function rollbackLocalFiles(snapshots: LocalFileSnapshot[]): Promise<void> {
+  for (const snap of snapshots) {
+    if (snap.skipRollback) continue;
+    if (snap.existed && snap.content !== null) {
+      await atomicWriteFile(snap.path, snap.content).catch(() => undefined);
+    } else if (!snap.existed) {
+      await unlink(snap.path).catch(() => undefined);
+    }
+  }
 }

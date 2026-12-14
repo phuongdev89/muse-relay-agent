@@ -156,7 +156,13 @@ To supply custom scenes, continuity anchors, and prompts authored from the user'
 desk plan --workspace ./my-project --scenes-file ./scenes.json
 ```
 
-For a revision, preserve the same project and workspace. Sync with `desk status --workspace ./my-project --sync`. To update prompts for a single scene, run `desk revise --workspace ./my-project --scene scene-2 --start-prompt "<updated prompt>"`. Pass only the prompt flags the requested change needs. This advances the storyboard revision without starting generation. For other edits, modify only the requested scenes in a copy of the existing storyboard and retain their IDs, order, durations, and reference lists unless the owner asks for those to change. Run `desk plan --workspace ./my-project --scenes-file ./scenes.json --force`. If the reference list or order changed, review the affected video prompt and pass `--confirm-prompt`. On a revision conflict, sync and reapply the requested edit to the current storyboard.
+For a single-scene revision, preserve the same project and workspace. Sync with `desk status --workspace ./my-project --sync` if remote changes occurred. Run `desk revise --workspace ./my-project --scene scene-2 ...` passing only the fields that need updating:
+- Prompts: `--start-prompt "<text>"`, `--end-prompt "<text>"`, `--video-prompt "<text>"`
+- Duration & continuity: `--duration-seconds <int>` (integer in `4..10` supported by `capabilities.video.supported_durations_seconds`), `--continuity-notes "<text>"` (pass `""` to clear)
+- Scene references: `--reference-asset-ids <csv>` (`""` to clear), `--add-ref <assetId>` / `--remove-ref <assetId>` (repeatable; accepts uploaded project refs or generated output assets from other scenes in the same project), or `--clear-refs`
+- Optimistic concurrency: optional `--expected-revision <int>` (otherwise Desk checks local vs remote storyboard divergence before patching)
+
+`desk revise` updates only the target scene in `project.json` and `storyboard/*` without re-uploading files or starting generation, and returns `changedFields`, `nodesToRetry`, and `noop`. Inspect `nodesToRetry` (`start`, `end`, `video`) and explicitly run `desk retry --workspace ./my-project --scene <id> --node <start|end|video>` only for the impacted nodes you want to regenerate (`continuity_notes` changes report `nodesToRetry: []`). For multi-scene edits or structural storyboard changes, modify the scenes in a copy of the existing storyboard retaining IDs, order, durations, and reference lists unless asked to change them, and run `desk plan --workspace ./my-project --scenes-file ./scenes.json --force` (with `--confirm-prompt` if reference lists/order changed). On a `409` revision conflict or `local_sync_required`, run `desk status --workspace ./my-project --sync` and reapply the edit.
 
 Before moving to execution, inspect the generated files in `storyboard/`:
 - `storyboard/storyboard.json`: verify `scenes[].id`, `duration_seconds`, `role` (`hook`, `setup`, `body`, `reward`), and `reference_asset_ids` match `capabilities`.
@@ -284,7 +290,7 @@ Parallel & routing behavior:
 
 Failure-handling rules:
 - **Transient worker/infra errors (`retryable: true`, e.g. `worker_quota_exceeded`, `worker_timeout`, `upstream_error`)**: run bounded auto-retry with backoff (max **2–3 retries**), adding the failed `assigned_agent.id` (when present) to `--exclude-agent`. Account for Gateway-side failover already attempted inside a single job so total attempts do not multiply excessively.
-- **Policy or input errors (`content_policy_rejected`, `invalid_input`, `retryable: false`)**: **stop immediately**—do not auto-retry with the same inputs. Fix the prompt or keyframe first (e.g., `desk revise` or `desk plan --force`), then run `desk retry`.
+- **Policy or input errors (`content_policy_rejected`, `invalid_input`, `retryable: false`)**: **stop immediately**—do not auto-retry with the same inputs. Fix the scene's prompt, duration, or references first via `desk revise` (checking `nodesToRetry` in its output) or `desk plan --force`, then run `desk retry` on the affected nodes.
 - `desk retry` queries Relay first and **refuses** if a `queued` or `running` job still exists for `(scene, node)`.
 - It allocates a **brand-new `idempotencyKey`** so the intentional retry is distinct from crash-replay.
 - If `--node` is omitted, it picks the earliest failed/cancelled or missing required node (`start` → `end` → `video`).
