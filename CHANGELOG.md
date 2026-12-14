@@ -1,5 +1,10 @@
 # Changelog
 
+## [Unreleased] - Desk frames keyframe-only retry
+
+- Allow an explicit per-job Desk frames retry to use the selected start and end keyframes without inherited character references. No migration required.
+
+
 ## [Unreleased] - `codex/desk-qa-character-skill`
 
 ### Added & Changed

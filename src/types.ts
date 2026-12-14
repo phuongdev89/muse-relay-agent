@@ -139,6 +139,7 @@ export type PendingIntentKind =
 export type PendingIntentStatus = "pending" | "committed" | "failed" | "superseded";
 
 export interface PendingIntent {
+  skipCharacterReferences?: boolean;
   intentId: string;
   kind: PendingIntentKind;
   idempotencyKey: string;
@@ -492,6 +493,7 @@ export interface ReviseSceneResponse {
 }
 
 export interface CreateJobRequest {
+  skip_character_references?: boolean;
   scene_id: string;
   job_type: JobType;
   node_type: NodeType;

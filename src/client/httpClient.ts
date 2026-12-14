@@ -629,6 +629,7 @@ export class HttpDeskGatewayClient implements DeskGatewayClient {
         : {}),
       ...(request.count !== undefined ? { count: request.count } : {}),
       ...(request.review_candidates ? { review_candidates: true } : {}),
+      ...(request.skip_character_references ? { skip_character_references: true } : {}),
       ...(request.top_up ? { top_up: true } : {}),
       ...(request.preferred_agent?.trim()
         ? { preferred_agent: request.preferred_agent.trim() }
