@@ -18,6 +18,7 @@ import {
   type ProjectBrief,
   type ProjectManifest,
   type PutStoryboardResponse,
+  type ReviseSceneResponse,
   SCHEMA_VERSION,
 } from "./types.js";
 
@@ -544,6 +545,50 @@ export async function reconcileStoryboard(
 
   await writeManifest(workspaceDir, updated);
   return updated;
+}
+
+/**
+ * Reconciles a single revised scene (`PATCH /projects/:id/scenes/:sceneId`)
+ * into `project.json` without touching other scenes, order, jobs, pendingIntents,
+ * or existing media paths and candidate selections.
+ */
+export async function reconcileSceneRevision(
+  workspaceDir: string,
+  revision: Pick<
+    ReviseSceneResponse,
+    "scene_id" | "scene" | "state_revision" | "storyboard_revision"
+  >,
+): Promise<ProjectManifest> {
+  return updateManifest(workspaceDir, (current) => {
+    const targetIndex = current.scenes.findIndex((s) => s.id === revision.scene_id);
+    if (targetIndex < 0) {
+      throw new Error(
+        `Scene '${revision.scene_id}' was not found in local manifest; run 'desk status --sync' to reconcile.`,
+      );
+    }
+
+    const scenes = current.scenes.map((prev, idx) => {
+      if (idx !== targetIndex) return prev;
+      return {
+        ...prev,
+        durationSeconds: revision.scene.duration_seconds,
+        startPrompt: revision.scene.start_prompt,
+        endPrompt: revision.scene.end_prompt,
+        videoPrompt: revision.scene.video_prompt,
+        editorialTrimNotes: revision.scene.editorial_trim_notes,
+        scaleAnchorDesc: revision.scene.scale_anchor_desc,
+        stateChange: revision.scene.state_change,
+        referenceAssetIds: revision.scene.reference_asset_ids ?? [],
+      };
+    });
+
+    return {
+      ...current,
+      stateRevision: revision.state_revision,
+      storyboardRevision: revision.storyboard_revision,
+      scenes,
+    };
+  });
 }
 
 /** Reconciles a Gateway job record and its matching pending intent into `project.json`. */

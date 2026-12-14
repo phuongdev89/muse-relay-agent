@@ -279,10 +279,77 @@ The project reference node holds up to two images. Successful output includes `p
 
 ### `revise`
 
-Update one scene's prompts in an existing project. Pass only the flags for the prompts being changed. Desk saves the storyboard using the current Relay revision and preserves the other scenes. Existing generated media is preserved, and this command does not dispatch generation.
+Revise a single scene's prompts, duration, continuity notes, or reference assets in an existing project via `PATCH /api/desk/v1/projects/{id}/scenes/{sceneId}`. Only the target scene is updated; all other scenes, scene order, jobs, and existing media selections are preserved. `revise` never uploads local files, never sends a full storyboard `PUT`, and never auto-dispatches retry jobs (`nodesToRetry` is informational only).
 
 ```bash
-desk revise --workspace <dir> --scene <sceneId> [--start-prompt <text>] [--end-prompt <text>] [--video-prompt <text>]
+desk revise --workspace <dir> --scene <sceneId> \
+  [--start-prompt <text>] [--end-prompt <text>] [--video-prompt <text>] \
+  [--duration-seconds <int>] [--continuity-notes <text>] \
+  [--reference-asset-ids <csv>] [--add-ref <assetId>...] [--remove-ref <assetId>...] \
+  [--clear-refs] [--expected-revision <int>]
+```
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `--scene <sceneId>` | required | Target scene ID to update. |
+| `--start-prompt <text>` | — | Updated Start frame prompt (non-empty). |
+| `--end-prompt <text>` | — | Updated End frame prompt (non-empty). |
+| `--video-prompt <text>` | — | Updated Video prompt (non-empty). |
+| `--duration-seconds <int>` | — | Integer duration in `4..10` supported by `capabilities.video.supported_durations_seconds`. |
+| `--continuity-notes <text>` | — | Updated continuity/editorial trim notes; pass `""` to clear notes. |
+| `--reference-asset-ids <csv>` | — | Comma-separated project asset IDs replacing scene references (preserves order, deduplicates; pass `""` to clear all references; blank CSV entries like `"a,,b"` are rejected). |
+| `--add-ref <assetId>` | `[]` | Repeatable project asset ID (uploaded or generated output from another scene in the same project) to append in order if not already present. |
+| `--remove-ref <assetId>` | `[]` | Repeatable asset ID to remove from scene references. |
+| `--clear-refs` | `false` | Clear all reference assets on the scene. |
+| `--expected-revision <int>` | synced from Relay | Explicit optimistic concurrency `stateRevision`; when omitted, Desk verifies local storyboard scenes have not diverged from Relay before patching. |
+
+**Constraints & conflict rules:**
+- At least one edit flag must be supplied (`--expected-revision` alone is rejected).
+- Conflicting reference combinations are rejected early (`invalid_arguments`): `--reference-asset-ids` with `--clear-refs`, either `--reference-asset-ids` or `--clear-refs` with `--add-ref`/`--remove-ref`, or the same asset ID in both `--add-ref` and `--remove-ref`.
+- Scene reference limits follow studio type: max `2` for `start_end_frames` and max `5` for `ingredients`.
+- On local persistence failure after a successful Gateway update, Desk rolls back `project.json` and `storyboard/*` atomically and returns `local_sync_required` instructing you to run `desk status --sync`.
+
+**Example (`revise`):**
+
+```bash
+desk revise --workspace ./my-project --scene scene-2 \
+  --video-prompt "Smooth dolly tracking shot along the river stones" \
+  --duration-seconds 6 \
+  --add-ref asset_scene1_start \
+  --continuity-notes "Match lantern glow from scene-1"
+```
+
+**Output:**
+
+```json
+{
+  "ok": true,
+  "command": "revise",
+  "projectId": "proj_b4300b375cea",
+  "sceneId": "scene-2",
+  "scene": {
+    "id": "scene-2",
+    "name": "Stepping Stones",
+    "role": "setup",
+    "duration_seconds": 6,
+    "editorial_trim_notes": "Match lantern glow from scene-1",
+    "start_prompt": "...",
+    "end_prompt": "...",
+    "video_prompt": "Smooth dolly tracking shot along the river stones",
+    "reference_asset_ids": ["asset_ref_01", "asset_scene1_start"]
+  },
+  "storyboardRevision": 2,
+  "stateRevision": 3,
+  "totalDurationSeconds": 38,
+  "changedFields": ["video_prompt", "duration_seconds", "continuity_notes", "reference_asset_ids"],
+  "nodesToRetry": ["start", "end", "video"],
+  "noop": false,
+  "storyboardFiles": {
+    "script": "storyboard/script.md",
+    "characters": "storyboard/characters.md",
+    "storyboard": "storyboard/storyboard.json"
+  }
+}
 ```
 
 ### `status`

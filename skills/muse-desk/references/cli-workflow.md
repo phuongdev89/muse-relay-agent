@@ -53,6 +53,7 @@ Validation rules enforced by `planProject`:
 | `desk capabilities` | `capabilities.video.enabled`, `capabilities.video.supported_durations_seconds`, `capabilities.video.supports_start_end_frames`, `capabilities.groups_enabled` | `enabled: true`, array of supported seconds (e.g. `[4, 5, 6, 8]`) |
 | `desk init` | `ok`, `projectId`, `webUrl`, `orchestrator`, `referenceFiles` | `ok: true`, `orchestrator: "desk"`, `projectId` non-null (unless `--no-remote`) |
 | `desk plan` | `ok`, `storyboardRevision`, `totalDurationSeconds`, `scenes[]`, `storyboardFiles` | `storyboardRevision >= 1`, `scenes.length` matches split, `storyboard/*` paths written |
+| `desk revise` | `ok`, `sceneId`, `scene`, `stateRevision`, `storyboardRevision`, `changedFields`, `nodesToRetry`, `noop` | Updates one scene via `PATCH /scenes/{sceneId}` without touching other scenes or auto-retrying; `nodesToRetry` lists impacted nodes (`start`/`end`/`video`) |
 | `desk group send` | `ok`, `message.id`, `wokenAgents[]`, `replies[]` | `wokenAgents` contains targeted agent ID when `--mention` is used; `[]` when omitted |
 | `desk resume` | `ok`, `recoveredIntents[]`, `dispatchedJobIds[]`, `downloadedAssets[]`, `failedJobs[]`, `cancelledJobs[]`, `timedOut` | `failedJobs: []`, `cancelledJobs: []`, `timedOut: false`, all `scenes[].status === "ready"` (or `start`/`end` downloaded when `--keyframes-only` is set) |
 | `desk retry` | `ok`, `sceneId` / `results[]`, `nodeType`, `idempotencyKey`, `status`, `assigned_agent`, `downloadedAssets[]`, `error_code` | Single-scene returns top-level fields + `results[]`; multi-scene (`--scenes` / repeated `--scene`) dispatches in parallel, polls together, and returns per-scene `results[]` |
@@ -106,5 +107,6 @@ Note on audio & subtitles: if you place custom `.wav`/`.mp3`/`.aac`/`.m4a`/`.ogg
 | `desk retry` errors with `non-terminal job still active on Relay` | The previous job is still `queued` or `running`. Run `desk resume --workspace <dir>` to poll it to completion (or cancel it via Relay before retrying). |
 | `desk plan` errors with `Storyboard is already synced at revision N` | Pass `--force` to intentionally increment from `expected_revision: N` to `N + 1`. |
 | `desk plan` or `desk resume` errors with `409` revision conflict | Run `desk status --workspace <dir> --sync` to pull the authoritative Relay revision before retrying `plan --force`. |
+| `desk revise` errors with `409` `revision_conflict` or `local_sync_required` | Run `desk status --workspace <dir> --sync` to restore `project.json` and `storyboard/*` from Relay before reapplying `desk revise`. |
 | `desk group send` errors with `forbidden_terminology` | Rewrite `--text`, `--name`, or `--system-prompt` to use neutral `"agent"` wording for participants and rooms. |
 | `desk export` fails duration verification | Check scene durations in `storyboard/storyboard.json` vs `brief.targetDurationSeconds` and re-run `desk export --workspace <dir> --fps 24`. |

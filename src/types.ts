@@ -405,6 +405,39 @@ export interface PutStoryboardResponse {
   updated_at: string;
 }
 
+export type ReviseChangedField =
+  | "start_prompt"
+  | "end_prompt"
+  | "video_prompt"
+  | "duration_seconds"
+  | "continuity_notes"
+  | "reference_asset_ids";
+
+export interface ReviseSceneRequest {
+  expected_revision: number;
+  start_prompt?: string;
+  end_prompt?: string;
+  video_prompt?: string;
+  duration_seconds?: number;
+  continuity_notes?: string;
+  reference_asset_ids?: string[];
+  add_reference_asset_ids?: string[];
+  remove_reference_asset_ids?: string[];
+  clear_references?: boolean;
+}
+
+export interface ReviseSceneResponse {
+  project_id: string;
+  scene_id: string;
+  scene: StoryboardScene;
+  storyboard_revision: number;
+  state_revision: number;
+  total_duration_seconds: number;
+  changed_fields: ReviseChangedField[];
+  nodes_to_retry: NodeType[];
+  updated_at: string;
+}
+
 export interface CreateJobRequest {
   scene_id: string;
   job_type: JobType;

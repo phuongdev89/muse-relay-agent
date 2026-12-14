@@ -21,12 +21,16 @@ import {
   type GroupMessageCursor,
   type GroupMessagesPage,
   type JobListResponse,
+  type NodeType,
   normalizeAssignedAgent,
   type PostGroupMessageRequest,
   type PostGroupMessageResponse,
   type ProjectGrantSummary,
   type PutStoryboardRequest,
   type PutStoryboardResponse,
+  type ReviseChangedField,
+  type ReviseSceneRequest,
+  type ReviseSceneResponse,
   type SceneRole,
   type StoryboardScene,
   type SubTaskStatus,
@@ -497,6 +501,79 @@ export class HttpDeskGatewayClient implements DeskGatewayClient {
       assets: request.assets,
       scenes,
       updated_at: res.project.updated_at,
+    };
+  }
+
+  async reviseScene(
+    projectId: string,
+    sceneId: string,
+    request: ReviseSceneRequest,
+  ): Promise<ReviseSceneResponse> {
+    const wireBody: ReviseSceneRequest = {
+      expected_revision: request.expected_revision,
+      ...(request.start_prompt !== undefined ? { start_prompt: request.start_prompt } : {}),
+      ...(request.end_prompt !== undefined ? { end_prompt: request.end_prompt } : {}),
+      ...(request.video_prompt !== undefined ? { video_prompt: request.video_prompt } : {}),
+      ...(request.duration_seconds !== undefined ? { duration_seconds: request.duration_seconds } : {}),
+      ...(request.continuity_notes !== undefined ? { continuity_notes: request.continuity_notes } : {}),
+      ...(request.reference_asset_ids !== undefined ? { reference_asset_ids: request.reference_asset_ids } : {}),
+      ...(request.add_reference_asset_ids !== undefined
+        ? { add_reference_asset_ids: request.add_reference_asset_ids }
+        : {}),
+      ...(request.remove_reference_asset_ids !== undefined
+        ? { remove_reference_asset_ids: request.remove_reference_asset_ids }
+        : {}),
+      ...(request.clear_references !== undefined ? { clear_references: request.clear_references } : {}),
+    };
+    const res = await this.requestJson<{
+      project?: RelayProject;
+      scene_id?: string;
+      changed_fields?: ReviseChangedField[];
+      nodes_to_retry?: NodeType[];
+      total_duration_seconds?: number;
+      state_revision?: number;
+      storyboard_revision?: number;
+      updated_at?: string;
+    }>(
+      "PATCH",
+      `/projects/${encodeURIComponent(projectId)}/scenes/${encodeURIComponent(sceneId)}`,
+      { body: wireBody },
+    );
+
+    const mappedProject = res.project
+      ? mapRelayProject(res.project, this.originBase)
+      : undefined;
+    const resolvedSceneId = nonEmptyStr(res.scene_id) ?? sceneId;
+    const mappedScene = mappedProject?.scenes.find((s) => s.id === resolvedSceneId);
+    if (!mappedProject || !mappedScene) {
+      throw new GatewayError(502, {
+        code: "invalid_response",
+        message: `Gateway PATCH /projects/${projectId}/scenes/${sceneId} response missing project or scene '${resolvedSceneId}'`,
+        retryable: false,
+      });
+    }
+
+    const totalDurationSeconds =
+      typeof res.total_duration_seconds === "number" && Number.isFinite(res.total_duration_seconds)
+        ? res.total_duration_seconds
+        : mappedProject.scenes.reduce((sum, s) => sum + s.duration_seconds, 0);
+
+    return {
+      project_id: mappedProject.id,
+      scene_id: resolvedSceneId,
+      scene: mappedScene,
+      storyboard_revision:
+        typeof res.storyboard_revision === "number"
+          ? res.storyboard_revision
+          : mappedProject.storyboard_revision,
+      state_revision:
+        typeof res.state_revision === "number"
+          ? res.state_revision
+          : mappedProject.state_revision,
+      total_duration_seconds: totalDurationSeconds,
+      changed_fields: Array.isArray(res.changed_fields) ? res.changed_fields : [],
+      nodes_to_retry: Array.isArray(res.nodes_to_retry) ? res.nodes_to_retry : [],
+      updated_at: nonEmptyStr(res.updated_at) ?? mappedProject.updated_at,
     };
   }
 
