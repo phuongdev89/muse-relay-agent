@@ -67,7 +67,8 @@ export async function runSelectFrameCommand(argv: string[]): Promise<Record<stri
   const roundJobs = job ? getCurrentRoundJobsForNode(manifest, job.sceneId, job.nodeType) : [];
   const inCurrentRound = Boolean(job && roundJobs.some((r) => r.jobId === jobId));
   if (reject) {
-    if (!projectId || !job || (job.status !== "succeeded" && job.status !== "running") || !job.reviewCandidates ||
+    if (!projectId || !job || (job.status !== "succeeded" && job.status !== "running") ||
+        (!job.reviewCandidates && !(job.nodeType !== "video" && job.assetIds.length > 1)) ||
         (job.nodeType !== "start" && job.nodeType !== "end" && job.nodeType !== "video") ||
         !inCurrentRound) {
       throw new CliError("frame_candidate_not_found", "Select a completed or active candidate job to reject.");
@@ -103,7 +104,7 @@ export async function runSelectFrameCommand(argv: string[]): Promise<Record<stri
       asset.projectId === projectId &&
       asset.sceneId === job.sceneId &&
       (job.status === "succeeded" || job.status === "running") &&
-      job.reviewCandidates &&
+      (job.reviewCandidates || (job.nodeType !== "video" && job.assetIds.length > 1)) &&
       job.assetIds.includes(assetId!) &&
       validNodeType,
   );
@@ -153,7 +154,9 @@ export async function runSelectFrameCommand(argv: string[]): Promise<Record<stri
 
   const hasActiveRoundJob = roundJobs.some((r) => r.status === "running" || r.status === "queued");
   if (hasActiveRoundJob) {
-    const reviewRoundJobs = roundJobs.filter((r) => r.reviewCandidates);
+    const reviewRoundJobs = roundJobs.filter(
+      (r) => r.reviewCandidates || (r.nodeType !== "video" && (r.workerCount ?? r.assetIds.length) > 1),
+    );
     const expectedCount = reviewRoundJobs.reduce((sum, r) => sum + (r.workerCount ?? 1), 0);
     const receivedCount = new Set(
       reviewRoundJobs.flatMap((r) => r.assetIds).filter((id) => manifest.assets[id]?.verified),

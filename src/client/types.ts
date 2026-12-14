@@ -18,6 +18,8 @@ import type {
   JobStatus,
   PostGroupMessageRequest,
   PostGroupMessageResponse,
+  ProjectConfigRequest,
+  ProjectConfigResponse,
   PutStoryboardRequest,
   PutStoryboardResponse,
   ReviseSceneRequest,
@@ -120,8 +122,8 @@ export interface DeskGatewayClient {
   ): Promise<{ candidates: unknown[]; state_revision: number; updated_at: string }>;
   updateConfig?(
     projectId: string,
-    request: { aspect_ratio?: string; image_count?: number; video_count?: number; video_duration?: number },
-  ): Promise<{ aspect_ratio?: string; image_count?: number; video_count?: number; video_duration?: number; state_revision: number; updated_at: string }>;
+    request: ProjectConfigRequest,
+  ): Promise<ProjectConfigResponse>;
 
   putStoryboard(
     projectId: string,

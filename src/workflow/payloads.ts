@@ -6,6 +6,7 @@ import type {
   GatewayAsset,
   GatewayCapabilities,
   GatewayJob,
+  ManifestJob,
   ManifestScene,
   NodeType,
   OrchestratorMode,
@@ -17,6 +18,7 @@ import type {
 export function buildCreateProjectPayload(
   brief: ProjectBrief,
   orchestrator: OrchestratorMode,
+  productionConfig?: ProjectManifest["productionConfig"],
 ): CreateProjectRequest {
   return {
     name: brief.title.trim().slice(0, 80),
@@ -27,12 +29,63 @@ export function buildCreateProjectPayload(
     ...(brief.studioType ? { studio_type: brief.studioType } : {}),
     ...(brief.openaiAgentId ? { openai_agent_id: brief.openaiAgentId } : {}),
     ...(brief.museRecipients?.length ? { muse_recipients: brief.museRecipients } : {}),
+    ...(productionConfig?.qualityTier ? { quality_tier: productionConfig.qualityTier } : {}),
+    ...(productionConfig?.qaMode ? { qa_mode: productionConfig.qaMode } : {}),
     brief: {
       summary: brief.summary,
       target_duration_seconds: brief.targetDurationSeconds,
       ...(brief.style ? { style: brief.style } : {}),
     },
   };
+}
+
+/**
+ * Resolves effective `review_candidates` flag from project quality preset vs CLI flag.
+ * - `balanced`/`strict` (or `qaMode` `careful`/`strict`): always `true` even if flag omitted.
+ * - `fast` (or `qaMode` `none`): always `false` even if `--review-candidates` is passed.
+ * - Legacy projects without explicit preset: honors `explicitReviewFlag`.
+ */
+export function resolveEffectiveReviewCandidates(
+  manifest: ProjectManifest,
+  explicitReviewFlag?: boolean,
+): boolean {
+  const qaMode = manifest.productionConfig?.qaMode;
+  const qualityTier = manifest.productionConfig?.qualityTier;
+  if (qaMode === "careful" || qaMode === "strict") {
+    return true;
+  }
+  if (qaMode === "none") {
+    return false;
+  }
+  if (qualityTier === "balanced" || qualityTier === "strict") {
+    return true;
+  }
+  if (qualityTier === "fast") {
+    return false;
+  }
+  return Boolean(explicitReviewFlag);
+}
+
+/** Collects active/completed non-stale jobs that fell below their quality worker threshold. */
+export function collectQualityWarnings(jobs: ManifestJob[]) {
+  return jobs
+    .filter(
+      (j) =>
+        !j.stale &&
+        (j.status === "queued" || j.status === "running" || j.status === "succeeded") &&
+        j.qualityThresholdMet === false,
+    )
+    .map((j) => ({
+      jobId: j.jobId,
+      sceneId: j.sceneId,
+      nodeType: j.nodeType,
+      qualityTier: j.qualityTier ?? null,
+      distinctWorkerCount: j.distinctWorkerCount ?? 0,
+      requiredMinWorkers: j.requiredMinWorkers ?? 1,
+      warning:
+        j.qualityWarning ??
+        `Quality threshold not met (${j.distinctWorkerCount ?? 0}/${j.requiredMinWorkers ?? 1} distinct workers).`,
+    }));
 }
 
 export function resolveExplicitNodeCount(
@@ -138,8 +191,19 @@ export function buildCreateJobPayload(
         : scene.videoPrompt;
 
   const explicitCount = options?.countOverride ?? resolveExplicitNodeCount(manifest, scene, nodeType);
-  const reviewFrame = !isVideo && reviewCandidates && manifest.brief.studioType !== "ingredients";
-  const reviewVideo = isVideo && reviewCandidates && explicitCount !== undefined && explicitCount > 1;
+  const qaMode = manifest.productionConfig?.qaMode;
+  const qualityTier = manifest.productionConfig?.qualityTier;
+  const isPresetQa =
+    qaMode === "careful" ||
+    qaMode === "strict" ||
+    (qaMode === undefined && (qualityTier === "balanced" || qualityTier === "strict"));
+  const effectiveReview = resolveEffectiveReviewCandidates(manifest, reviewCandidates);
+
+  const reviewFrame = !isVideo && effectiveReview && manifest.brief.studioType !== "ingredients";
+  const reviewVideo =
+    isVideo &&
+    effectiveReview &&
+    (isPresetQa || (explicitCount !== undefined && explicitCount > 1));
   const effectiveCount = explicitCount ?? (reviewFrame ? 4 : undefined);
   if (reviewFrame && capabilities?.supports_frame_candidate_review !== true) {
     throw new GatewayError(422, {

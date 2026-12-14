@@ -203,6 +203,39 @@ paths:
         default:
           $ref: "#/components/responses/ErrorDefault"
 
+  /projects/{id}/config:
+    parameters:
+      - $ref: "#/components/parameters/ProjectId"
+    patch:
+      operationId: patchProjectConfig
+      summary: Update project production config and quality preset
+      tags: [Projects]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PatchProjectConfig"
+      responses:
+        "200":
+          description: Updated project config
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProjectConfigResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        default:
+          $ref: "#/components/responses/ErrorDefault"
+
   /projects/{id}/manager:
     parameters:
       - $ref: "#/components/parameters/ProjectId"
@@ -1048,6 +1081,179 @@ components:
       type: string
       enum: [owner, agent]
 
+    QualityTier:
+      type: string
+      enum: [fast, balanced, strict]
+
+    QaMode:
+      type: string
+      enum: [none, careful, strict]
+
+    QualityRequirements:
+      type: object
+      required:
+        - capable_image_count
+        - live_image_count
+        - capable_video_count
+        - live_video_count
+        - image_min_workers
+        - video_min_workers
+        - image_threshold_reachable
+        - video_threshold_reachable
+      properties:
+        capable_image_count:
+          type: integer
+          minimum: 0
+        live_image_count:
+          type: integer
+          minimum: 0
+        capable_video_count:
+          type: integer
+          minimum: 0
+        live_video_count:
+          type: integer
+          minimum: 0
+        image_min_workers:
+          type: integer
+          minimum: 1
+        video_min_workers:
+          type: integer
+          minimum: 1
+        image_threshold_reachable:
+          type: boolean
+        video_threshold_reachable:
+          type: boolean
+
+    QualityPresetTier:
+      type: object
+      required:
+        - tier
+        - label_vi
+        - image_count
+        - video_count
+        - qa_mode
+        - review_candidates
+        - image_min_workers
+        - video_min_workers
+        - image_threshold_reachable
+        - video_threshold_reachable
+      properties:
+        tier:
+          $ref: "#/components/schemas/QualityTier"
+        label_vi:
+          type: string
+        image_count:
+          type: integer
+          minimum: 1
+        video_count:
+          type: integer
+          minimum: 1
+        qa_mode:
+          $ref: "#/components/schemas/QaMode"
+        review_candidates:
+          type: boolean
+        min_qa_pass_score:
+          type: integer
+        image_min_workers:
+          type: integer
+          minimum: 1
+        video_min_workers:
+          type: integer
+          minimum: 1
+        image_threshold_reachable:
+          type: boolean
+        video_threshold_reachable:
+          type: boolean
+
+    QualityPresets:
+      type: object
+      required:
+        - question_vi
+        - worker_summary
+        - tiers
+      properties:
+        question_vi:
+          type: string
+        worker_summary:
+          type: object
+          required:
+            - capable_image_count
+            - live_image_count
+            - capable_video_count
+            - live_video_count
+          properties:
+            capable_image_count:
+              type: integer
+              minimum: 0
+            live_image_count:
+              type: integer
+              minimum: 0
+            capable_video_count:
+              type: integer
+              minimum: 0
+            live_video_count:
+              type: integer
+              minimum: 0
+        tiers:
+          type: array
+          items:
+            $ref: "#/components/schemas/QualityPresetTier"
+
+    ProjectConfig:
+      type: object
+      properties:
+        aspect_ratio:
+          type: string
+        image_count:
+          type: integer
+          minimum: 1
+        video_count:
+          type: integer
+          minimum: 1
+        video_duration:
+          type: integer
+          minimum: 1
+        quality_tier:
+          $ref: "#/components/schemas/QualityTier"
+        qa_mode:
+          $ref: "#/components/schemas/QaMode"
+        quality_requirements:
+          $ref: "#/components/schemas/QualityRequirements"
+
+    PatchProjectConfig:
+      type: object
+      properties:
+        aspect_ratio:
+          type: string
+          enum: ["9:16", "16:9", "1:1", "4:5", "3:4"]
+        image_count:
+          type: integer
+          minimum: 1
+        video_count:
+          type: integer
+          minimum: 1
+        video_duration:
+          type: integer
+          minimum: 1
+          maximum: 60
+        quality_tier:
+          $ref: "#/components/schemas/QualityTier"
+        qa_mode:
+          $ref: "#/components/schemas/QaMode"
+
+    ProjectConfigResponse:
+      allOf:
+        - $ref: "#/components/schemas/ProjectConfig"
+        - type: object
+          required: [state_revision, updated_at]
+          properties:
+            state_revision:
+              type: integer
+              minimum: 0
+            updated_at:
+              type: string
+              format: date-time
+
     Capabilities:
       type: object
       required:
@@ -1067,6 +1273,8 @@ components:
           description: The Gateway supports generating and attaching canvas reference images.
         supports_frame_candidate_review:
           type: boolean
+        quality_presets:
+          $ref: "#/components/schemas/QualityPresets"
         orchestrators:
           type: array
           items:
@@ -1228,6 +1436,10 @@ components:
           default: "16:9"
         orchestrator:
           $ref: "#/components/schemas/OrchestratorMode"
+        quality_tier:
+          $ref: "#/components/schemas/QualityTier"
+        qa_mode:
+          $ref: "#/components/schemas/QaMode"
         brief:
           type: object
           additionalProperties: true
@@ -1312,6 +1524,8 @@ components:
           format: uri
         group_id:
           type: [string, "null"]
+        production_config:
+          $ref: "#/components/schemas/ProjectConfig"
         scenes:
           type: array
           items:
@@ -1577,7 +1791,20 @@ components:
         worker_count:
           type: integer
           minimum: 1
-          maximum: 4
+        quality_tier:
+          $ref: "#/components/schemas/QualityTier"
+        qa_mode:
+          $ref: "#/components/schemas/QaMode"
+        distinct_worker_count:
+          type: integer
+          minimum: 0
+        required_min_workers:
+          type: integer
+          minimum: 1
+        quality_threshold_met:
+          type: boolean
+        quality_warning:
+          type: [string, "null"]
         error_code:
           type: [string, "null"]
           description: Structured failure code (e.g. `content_policy_rejected`, `invalid_input`, `worker_quota_exceeded`, `worker_timeout`, `upstream_error`).

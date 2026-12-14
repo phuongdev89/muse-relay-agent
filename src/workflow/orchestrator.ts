@@ -281,7 +281,13 @@ export async function dispatchAndPollSceneJobs(
           sceneId: job.sceneId,
           jobId: job.jobId,
           nodeType: job.nodeType,
-          candidate: job.reviewCandidates,
+          candidate: Boolean(
+            job.reviewCandidates ||
+              ((manifest.productionConfig?.qualityTier === "fast" ||
+                manifest.productionConfig?.qaMode === "none") &&
+                job.nodeType !== "video" &&
+                job.assetIds.length > 1),
+          ),
         });
         downloadedAssets.push(relativePath);
         manifest = await readManifest(workspaceDir);
@@ -616,6 +622,9 @@ function hasJobChanged(prev: ManifestJob, next: GatewayJob): boolean {
     prev.cancelRequested !== next.cancel_requested ||
     prev.assetIds.length !== next.asset_ids.length ||
     prev.errorCode !== next.error_code ||
+    prev.distinctWorkerCount !== next.distinct_worker_count ||
+    prev.qualityThresholdMet !== next.quality_threshold_met ||
+    prev.qualityWarning !== next.quality_warning ||
     (prev.assignedAgent?.id ?? null) !== (next.assigned_agent?.id ?? null) ||
     (prev.assignedAgent?.name ?? null) !== (next.assigned_agent?.name ?? null) ||
     JSON.stringify(prev.subTasks ?? null) !== JSON.stringify(next.subTasks ?? null) ||

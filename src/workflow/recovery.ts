@@ -33,6 +33,7 @@ import {
   buildCreateProjectPayload,
   listAllAssets,
   listAllJobs,
+  resolveEffectiveReviewCandidates,
   sleep,
   withTransientRetry,
 } from "./payloads.js";
@@ -116,7 +117,14 @@ export async function syncProjectSnapshot(
           jobId: job.id,
           nodeType: job.node_type,
           remoteAsset: remoteById.get(assetId),
-          candidate: job.review_candidates ?? manifest.jobs[job.id]?.reviewCandidates,
+          candidate: Boolean(
+            job.review_candidates ||
+              manifest.jobs[job.id]?.reviewCandidates ||
+              ((manifest.productionConfig?.qualityTier === "fast" ||
+                manifest.productionConfig?.qaMode === "none") &&
+                job.node_type !== "video" &&
+                job.asset_ids.length > 1),
+          ),
         });
         assetsDownloaded.push(relativePath);
         manifest = await readManifest(workspaceDir);
@@ -356,6 +364,7 @@ export async function resumeProject(
     const createPayload = buildCreateProjectPayload(
       manifest.brief,
       manifest.orchestrator,
+      manifest.productionConfig,
     );
     const project = await withTransientRetry(() =>
       client.createProject(createPayload, pendingCreate.idempotencyKey),
@@ -656,8 +665,12 @@ export async function resumeProject(
     };
   }
 
+  const effectiveReview = resolveEffectiveReviewCandidates(
+    synced.manifest,
+    options.reviewCandidates,
+  );
   const orchestrated = await dispatchAndPollSceneJobs({
-    reviewCandidates: options.reviewCandidates,
+    reviewCandidates: effectiveReview,
     noEarlyReview: options.noEarlyReview,
     workspaceDir,
     client,
@@ -823,6 +836,10 @@ export async function retryScenes(
     }
   }
   manifest = await readManifest(workspaceDir);
+  const effectiveReview = resolveEffectiveReviewCandidates(
+    manifest,
+    options.reviewCandidates,
+  );
 
   if (manifest.orchestrator === "cinema_manager") {
     if (options.countOverride !== undefined || options.reviewCandidates) {
@@ -1024,7 +1041,7 @@ export async function retryScenes(
         capabilities,
         idempotencyKey: newKey,
         countOverride: options.countOverride,
-        reviewCandidates: options.reviewCandidates,
+        reviewCandidates: effectiveReview,
         preferredAgent: options.preferredAgent,
         excludeAgentIds: options.excludeAgentIds,
       });
@@ -1130,7 +1147,13 @@ export async function retryScenes(
             sceneId: entry.sceneId,
             jobId: entry.job.id,
             nodeType: entry.nodeType,
-            candidate: entry.job.review_candidates,
+            candidate: Boolean(
+              entry.job.review_candidates ||
+                ((manifest.productionConfig?.qualityTier === "fast" ||
+                  manifest.productionConfig?.qaMode === "none") &&
+                  entry.job.node_type !== "video" &&
+                  entry.job.asset_ids.length > 1),
+            ),
           });
           entry.downloadedAssets.push(relativePath);
         }

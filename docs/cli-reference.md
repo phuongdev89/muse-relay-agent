@@ -91,7 +91,7 @@ desk config set [--config <path>] [--env-file <path>] [--relay-url <url>] \
 
 ### `capabilities`
 
-Query `GET /api/desk/v1/capabilities` to inspect enabled media modes, supported video durations, reference asset limits, keyframe support, and available agents.
+Query `GET /api/desk/v1/capabilities` to inspect enabled media modes, supported video durations, reference asset limits, keyframe support, quality presets (`quality_presets`), and available agents.
 
 ```bash
 desk capabilities [--relay-url <url>] [--gateway <http|mock>]
@@ -269,13 +269,21 @@ desk character-reference --workspace <dir> --clear [--asset <assetId>]
 
 ### `project-config`
 
-Update the project canvas configuration node (`aspectRatio`, `genCountPerNode`, `videoDuration`).
+Update the project canvas configuration node (`aspectRatio`, `genCountPerNode`, `videoGenCountPerNode`, `videoDuration`, `qualityTier`, `qaMode`) or per-scene candidate counts.
 
 ```bash
-desk project-config --workspace <dir> [--aspect-ratio <16:9|9:16|1:1>] [--image-count <n>] [--video-count <n>] [--video-duration <sec>]
+desk project-config --workspace <dir> [--quality-tier <fast|balanced|strict>] [--qa-mode <none|careful|strict>] \
+  [--aspect-ratio <16:9|9:16|1:1|4:5|3:4>] [--image-count <n>] [--video-count <n>] [--video-duration <sec>] \
+  [--scene <sceneId> | --from-scene <sceneId>]
 ```
 
-The project reference node holds up to two images. Successful output includes `projectId`, `assetId`, `relativePath`, and `stateRevision`. If the connection drops during generation, inspect the existing project before requesting another image.
+- `--quality-tier <fast|balanced|strict>`:
+  - `fast`: `image_count=4`, `video_count=1`, `qa_mode=none` (4 image candidates can still be selected via `select-frame`; 1 video auto-completes without candidate QA).
+  - `balanced`: `image_count=8`, `video_count=4`, `qa_mode=careful` (enforces candidate review across `resume` and `retry` even when `--review-candidates` is omitted).
+  - `strict`: `image_count=ceil(capable_image/2)`, `video_count=ceil(capable_video/2)`, `qa_mode=strict` (`min_qa_pass_score=85`, enforces QA even when `--review-candidates` is omitted and reports `thresholdReachable` / `thresholdWarning` when live capable workers are below `required_min_workers`).
+- `--qa-mode <none|careful|strict>`: Override `qa_mode` explicitly (`none` disables candidate QA even if `--review-candidates` is passed; `careful`/`strict` enables candidate QA).
+- Project-wide updates call `PATCH /api/desk/v1/projects/{id}/config` **before** updating `project.json` so Gateway validation errors (`invalid_quality_tier`, `invalid_qa_mode`, `cinema_manager_controls_production`) leave the local manifest untouched.
+- `--scene` and `--from-scene` only accept `--image-count` and `--video-count`.
 
 ### `revise`
 
@@ -427,7 +435,7 @@ desk resume --workspace <dir> [--sync-only] [--poll-interval-ms <ms>] [--timeout
 | `--timeout-ms <ms>` | `900000` (15 min) | Overall polling timeout before returning `timedOut: true`. |
 | `--no-keyframes` | `false` | Dispatch `video` directly without `start`/`end` keyframe nodes. |
 | `--keyframes-only` | `false` | Generate keyframes and stop before dispatching video. |
-| `--review-candidates` | `false` | For Start–End Frames, queue one image node at a time with up to four distinct available workers. Inspect the candidates before selecting a frame. |
+| `--review-candidates` | `false` | For legacy projects without an explicit preset, queue Start–End Frames one image node at a time with up to four distinct workers. When a quality preset is configured (`project-config --quality-tier`), `balanced` and `strict` always keep candidate QA enabled even when `--review-candidates` is omitted, while `fast` (`qa_mode=none`) never forces `review_candidates: true` even when `--review-candidates` is passed. |
 
 **Output:**
 
@@ -461,7 +469,7 @@ desk resume --workspace <dir> [--sync-only] [--poll-interval-ms <ms>] [--timeout
 
 ### `select-frame`
 
-Review the images in `frameCandidates[].assets` returned by `resume --review-candidates`. Use the reported `workerCount` to identify batches assigned to fewer than four workers.
+Review the images in `frameCandidates[].assets` returned by `resume` (including `balanced`/`strict` QA batches or `fast` 4-image candidate rounds). Use the reported `workerCount` to identify batches assigned to fewer than expected workers.
 
 ```bash
 desk select-frame --workspace <dir> --job <jobId> --asset <assetId>
@@ -487,7 +495,7 @@ desk retry --workspace <dir> --scene <sceneId> [--node <start|end|video>] \
 | `--poll-interval-ms <ms>` | `capabilities.polling_interval_ms` | Polling interval while waiting for job completion. |
 | `--timeout-ms <ms>` | `900000` | Polling timeout in milliseconds. |
 | `--no-wait` | `false` | Return immediately after dispatching without polling to completion. |
-| `--review-candidates` | `false` | Request another candidate batch for a Start–End Frames keyframe. Run `resume --review-candidates` to list its outputs. |
+| `--review-candidates` | `false` | Request candidate review for a legacy project without an explicit quality preset. When `balanced`/`strict` is configured, candidate QA remains active even without `--review-candidates`; when `fast` is configured, `review_candidates` is not forced. |
 
 **Output:**
 

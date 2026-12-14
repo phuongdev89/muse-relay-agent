@@ -464,13 +464,21 @@ function mergeProjectSnapshot(manifest: ProjectManifest, project: GatewayProject
     (resolvedAspectRatio !== undefined ||
       remoteCfg.image_count !== undefined ||
       remoteCfg.video_count !== undefined ||
-      remoteCfg.video_duration !== undefined)
+      remoteCfg.video_duration !== undefined ||
+      remoteCfg.quality_tier !== undefined ||
+      remoteCfg.qa_mode !== undefined ||
+      remoteCfg.quality_requirements !== undefined)
       ? {
           ...manifest.productionConfig,
           ...(resolvedAspectRatio !== undefined ? { aspectRatio: resolvedAspectRatio } : {}),
           ...(remoteCfg.image_count !== undefined ? { imageCount: remoteCfg.image_count } : {}),
           ...(remoteCfg.video_count !== undefined ? { videoCount: remoteCfg.video_count } : {}),
           ...(remoteCfg.video_duration !== undefined ? { videoDuration: remoteCfg.video_duration } : {}),
+          ...(remoteCfg.quality_tier !== undefined ? { qualityTier: remoteCfg.quality_tier } : {}),
+          ...(remoteCfg.qa_mode !== undefined ? { qaMode: remoteCfg.qa_mode } : {}),
+          ...(remoteCfg.quality_requirements !== undefined
+            ? { qualityRequirements: remoteCfg.quality_requirements }
+            : {}),
         }
       : manifest.productionConfig;
 
@@ -609,6 +617,18 @@ export async function reconcileJob(
       ? manifest.pendingIntents.find((i) => i.idempotencyKey === resolvedIdempotencyKey || i.resolvedId === job.id)
       : manifest.pendingIntents.find((i) => i.resolvedId === job.id);
 
+    const qualityTier = job.quality_tier ?? existingJob?.qualityTier;
+    const qaMode = job.qa_mode ?? existingJob?.qaMode;
+    const distinctWorkerCount = job.distinct_worker_count ?? existingJob?.distinctWorkerCount;
+    const requiredMinWorkers = job.required_min_workers ?? existingJob?.requiredMinWorkers;
+    const qualityThresholdMet = job.quality_threshold_met ?? existingJob?.qualityThresholdMet;
+    const qualityWarning =
+      job.quality_warning !== undefined
+        ? job.quality_warning
+        : job.quality_threshold_met === true
+          ? undefined
+          : existingJob?.qualityWarning;
+
     const mappedJob: ManifestJob = {
       jobId: job.id,
       projectId: job.project_id,
@@ -633,6 +653,12 @@ export async function reconcileJob(
       ...(existingJob?.earlyReviewSeenCount !== undefined
         ? { earlyReviewSeenCount: existingJob.earlyReviewSeenCount }
         : {}),
+      ...(qualityTier !== undefined ? { qualityTier } : {}),
+      ...(qaMode !== undefined ? { qaMode } : {}),
+      ...(distinctWorkerCount !== undefined ? { distinctWorkerCount } : {}),
+      ...(requiredMinWorkers !== undefined ? { requiredMinWorkers } : {}),
+      ...(qualityThresholdMet !== undefined ? { qualityThresholdMet } : {}),
+      ...(qualityWarning !== undefined ? { qualityWarning } : {}),
       errorCode: job.error_code,
       errorMessage: job.error_message,
       retryable: job.retryable,

@@ -1,5 +1,20 @@
 # Changelog
 
+## [Unreleased] - `codex/desk-qa-character-skill`
+
+### Added & Changed
+- **Quality preset wiring (`src/types.ts`, `src/client/types.ts`, `src/client/httpClient.ts`, `src/client/mockAdapter.ts`):**
+  - Added `QualityTier` (`fast` | `balanced` | `strict`), `QaMode` (`none` | `careful` | `strict`), `QualityRequirements`, `QualityPresetTier`, and `QualityPresets` types, plus `quality_presets` on `GatewayCapabilities`, `quality_tier` / `qa_mode` on `CreateProjectRequest` and `ProjectConfigRequest`, `quality_tier` / `qa_mode` / `quality_requirements` on `GatewayProject.production_config`, `ProjectManifest.productionConfig`, and `ProjectConfigResponse`, and `quality_tier` / `qa_mode` / `distinct_worker_count` / `required_min_workers` / `quality_threshold_met` / `quality_warning` on `GatewayJob` and `ManifestJob`.
+  - Updated `HttpDeskGatewayClient` (`getCapabilities`, `createProject`, `updateConfig`, `mapRelayProject`, `mapRelayJob`) to parse `quality_presets`, forward preset fields, preserve legacy project behavior when `state.deskQualityTier` / `state.deskQaMode` are absent, and map job quality threshold metadata.
+  - Updated `MockDeskGatewayClient` (`getCapabilities`, `createProject`, `updateConfig`, `createJob`, `advanceJobLifecycle`, `selectFrame`) for full Gateway quality preset, validation (`400 invalid_quality_tier`, `400 invalid_qa_mode`, `409 cinema_manager_controls_production`), distinct worker threshold, and 4-image `fast` selection parity.
+- **CLI preset configuration, review-flag resolution & fast candidate selection (`src/manifest.ts`, `src/commands/projectConfig.ts`, `src/commands/status.ts`, `src/commands/resume.ts`, `src/commands/retry.ts`, `src/commands/selectFrame.ts`, `src/workflow/payloads.ts`, `src/workflow/recovery.ts`, `src/workflow/orchestrator.ts`, `src/cli.ts`):**
+  - Added `--quality-tier <fast|balanced|strict>` and `--qa-mode <none|careful|strict>` to `desk project-config`, calling `client.updateConfig` **before** updating `project.json` so Gateway errors leave the local manifest clean, and returning `thresholdReachable` / `thresholdWarning`.
+  - Added `resolveEffectiveReviewCandidates` and `collectQualityWarnings`: `balanced` and `strict` keep `review_candidates: true` across `resume` and `retry` even when `--review-candidates` is omitted (including `strict` video when `video_count === 1`), while `fast` (`qa_mode=none`) never forces `review_candidates: true` even when `--review-candidates` is passed.
+  - Enabled `resume` (`frameCandidates`) and `select-frame` to surface and approve 4-image candidate batches produced under `fast` without weakening wrong-scope, stale, or single-auto-selected guards, and surfaced `qualityTier`, `qaMode`, `qualityRequirements`, and `qualityWarnings` in `status`, `resume`, and `retry`.
+- **OpenAPI, Docs & Isolated Tests (`contracts/desk-v1.openapi.yaml`, `docs/cli-reference.md`, `tests/desk-quality-presets.test.ts`):**
+  - Documented `PATCH /projects/{id}/config`, quality preset schemas, and `Job` quality fields in `contracts/desk-v1.openapi.yaml` and updated `docs/cli-reference.md`.
+  - Added isolated test suite `tests/desk-quality-presets.test.ts` covering capabilities `quality_presets`, non-dispatching pre-confirmation config, preset persistence (`fast` / `balanced` / `strict`), fast 4-image candidate selection + auto video, invalid/conflict error isolation, and insufficient-worker threshold warnings.
+
 ## [Unreleased] - `feat/desk-revise-scene`
 
 ### Added & Changed
