@@ -25,9 +25,16 @@ import {
   normalizeAssignedAgent,
   type PostGroupMessageRequest,
   type PostGroupMessageResponse,
+  type ProjectConfigRequest,
+  type ProjectConfigResponse,
   type ProjectGrantSummary,
   type PutStoryboardRequest,
   type PutStoryboardResponse,
+  type QaMode,
+  type QualityPresets,
+  type QualityPresetTier,
+  type QualityRequirements,
+  type QualityTier,
   type ReviseChangedField,
   type ReviseSceneRequest,
   type ReviseSceneResponse,
@@ -70,6 +77,7 @@ const VALID_SCENE_ROLES = new Set<SceneRole>(["hook", "setup", "body", "reward"]
 interface RelayCapabilitiesResponse {
   supports_frame_candidate_review?: boolean;
   supports_character_reference?: boolean;
+  quality_presets?: unknown;
   can_create_projects?: boolean;
   projects?: ProjectGrantSummary[];
   media?: Array<"image" | "video">;
@@ -145,12 +153,18 @@ interface RelayProject {
     image_count?: number;
     video_count?: number;
     video_duration?: number;
+    quality_tier?: unknown;
+    qa_mode?: unknown;
+    quality_requirements?: unknown;
   };
   production_config?: {
     aspect_ratio?: string;
     image_count?: number;
     video_count?: number;
     video_duration?: number;
+    quality_tier?: unknown;
+    qa_mode?: unknown;
+    quality_requirements?: unknown;
   };
   state?: {
     topic?: string;
@@ -166,6 +180,8 @@ interface RelayProject {
     video_duration?: number;
     imageCount?: number;
     videoCount?: number;
+    deskQualityTier?: unknown;
+    deskQaMode?: unknown;
     storyboard?: {
       topic?: string;
       category?: string;
@@ -205,6 +221,12 @@ interface RelayJob {
   review_candidates?: boolean;
   top_up?: boolean;
   worker_count?: number;
+  quality_tier?: unknown;
+  qa_mode?: unknown;
+  distinct_worker_count?: unknown;
+  required_min_workers?: unknown;
+  quality_threshold_met?: unknown;
+  quality_warning?: unknown;
   subTasks?: Array<{
     index?: unknown;
     taskId?: unknown;
@@ -327,11 +349,13 @@ export class HttpDeskGatewayClient implements DeskGatewayClient {
           live: Boolean(m.online && m.setup_done),
         };
       });
+    const qualityPresets = parseQualityPresets(raw.quality_presets);
     return {
       api_version: "1.0.0",
       can_create_projects: Boolean(raw.can_create_projects),
       supports_frame_candidate_review: raw.supports_frame_candidate_review === true,
       supports_character_reference: raw.supports_character_reference === true,
+      ...(qualityPresets ? { quality_presets: qualityPresets } : {}),
       project_grants: Array.isArray(raw.projects) ? raw.projects : [],
       orchestrators: ["desk", "cinema_manager"],
       available_agents: availableAgents,
@@ -377,6 +401,10 @@ export class HttpDeskGatewayClient implements DeskGatewayClient {
       ...(request.muse_recipients?.length
         ? { muse_recipients: request.muse_recipients }
         : {}),
+      ...(request.quality_tier !== undefined
+        ? { quality_tier: request.quality_tier }
+        : {}),
+      ...(request.qa_mode !== undefined ? { qa_mode: request.qa_mode } : {}),
     };
     const res = await this.requestJson<{ project: RelayProject }>(
       "POST",
@@ -452,9 +480,9 @@ export class HttpDeskGatewayClient implements DeskGatewayClient {
 
   async updateConfig(
     projectId: string,
-    request: { aspect_ratio?: string; image_count?: number; video_count?: number; video_duration?: number },
-  ): Promise<{ aspect_ratio?: string; image_count?: number; video_count?: number; video_duration?: number; state_revision: number; updated_at: string }> {
-    return this.requestJson(
+    request: ProjectConfigRequest,
+  ): Promise<ProjectConfigResponse> {
+    return this.requestJson<ProjectConfigResponse>(
       "PATCH", `/projects/${encodeURIComponent(projectId)}/config`,
       { body: request },
     );
@@ -1281,11 +1309,28 @@ function mapRelayProject(project: RelayProject, originBase: string): GatewayProj
     nonEmptyStr(state.aspect_ratio) ??
     nonEmptyStr(project.production_config?.aspect_ratio) ??
     nonEmptyStr(project.config?.aspect_ratio);
+  const hasStateObj = project.state !== undefined && project.state !== null;
+  const rawQualityTier = hasStateObj
+    ? state.deskQualityTier
+    : (project.production_config?.quality_tier ?? project.config?.quality_tier);
+  const rawQaMode = hasStateObj
+    ? state.deskQaMode
+    : (project.production_config?.qa_mode ?? project.config?.qa_mode);
+  const qualityTier = normalizeQualityTier(rawQualityTier);
+  const qaMode =
+    normalizeQaMode(rawQaMode) ??
+    (qualityTier ? defaultQaModeForTier(qualityTier) : undefined);
+  const qualityRequirements = parseQualityRequirements(
+    project.production_config?.quality_requirements ?? project.config?.quality_requirements,
+  );
   const hasProductionConfig =
     imageCount !== undefined ||
     videoCount !== undefined ||
     videoDuration !== undefined ||
-    explicitAspectRatio !== undefined;
+    explicitAspectRatio !== undefined ||
+    qualityTier !== undefined ||
+    qaMode !== undefined ||
+    qualityRequirements !== undefined;
 
   return {
     id: project.id,
@@ -1300,6 +1345,9 @@ function mapRelayProject(project: RelayProject, originBase: string): GatewayProj
             ...(imageCount !== undefined ? { image_count: imageCount } : {}),
             ...(videoCount !== undefined ? { video_count: videoCount } : {}),
             ...(videoDuration !== undefined ? { video_duration: videoDuration } : {}),
+            ...(qualityTier !== undefined ? { quality_tier: qualityTier } : {}),
+            ...(qaMode !== undefined ? { qa_mode: qaMode } : {}),
+            ...(qualityRequirements !== undefined ? { quality_requirements: qualityRequirements } : {}),
           },
         }
       : {}),
@@ -1515,6 +1563,13 @@ function mapRelayJob(job: RelayJob): GatewayJob {
     job.status === "cancelled";
   const subTasks = normalizeSubTasks(job.subTasks, job.updated_at);
   const agentDistribution = normalizeAgentDistribution(job.agentDistribution);
+  const qualityTier = normalizeQualityTier(job.quality_tier);
+  const qaMode = normalizeQaMode(job.qa_mode);
+  const distinctWorkerCount = readNonNegativeInt(job.distinct_worker_count);
+  const requiredMinWorkers = readPositiveInt(job.required_min_workers);
+  const qualityThresholdMet =
+    typeof job.quality_threshold_met === "boolean" ? job.quality_threshold_met : undefined;
+  const qualityWarning = nonEmptyStr(job.quality_warning);
   return {
     id: job.id,
     project_id: job.project_id,
@@ -1532,6 +1587,12 @@ function mapRelayJob(job: RelayJob): GatewayJob {
         ? { worker_count: job.worker_count }
         : {}),
     ...(job.top_up ? { top_up: true } : {}),
+    ...(qualityTier !== undefined ? { quality_tier: qualityTier } : {}),
+    ...(qaMode !== undefined ? { qa_mode: qaMode } : {}),
+    ...(distinctWorkerCount !== undefined ? { distinct_worker_count: distinctWorkerCount } : {}),
+    ...(requiredMinWorkers !== undefined ? { required_min_workers: requiredMinWorkers } : {}),
+    ...(qualityThresholdMet !== undefined ? { quality_threshold_met: qualityThresholdMet } : {}),
+    ...(qualityWarning !== undefined ? { quality_warning: qualityWarning } : {}),
     error_code: job.error?.code ?? null,
     error_message: job.error?.message ?? job.error?.code ?? null,
     retryable: Boolean(job.error?.retryable),
@@ -1648,6 +1709,132 @@ function readPositiveInt(...values: unknown[]): number | undefined {
     }
   }
   return undefined;
+}
+
+function readNonNegativeInt(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0
+    ? Math.round(value)
+    : undefined;
+}
+
+function normalizeQualityTier(raw: unknown): QualityTier | undefined {
+  return raw === "fast" || raw === "balanced" || raw === "strict" ? raw : undefined;
+}
+
+function normalizeQaMode(raw: unknown): QaMode | undefined {
+  return raw === "none" || raw === "careful" || raw === "strict" ? raw : undefined;
+}
+
+function defaultQaModeForTier(tier: QualityTier): QaMode {
+  if (tier === "strict") return "strict";
+  if (tier === "balanced") return "careful";
+  return "none";
+}
+
+function parseQualityRequirements(raw: unknown): QualityRequirements | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const r = raw as Record<string, unknown>;
+  const capableImage = readNonNegativeInt(r.capable_image_count);
+  const liveImage = readNonNegativeInt(r.live_image_count);
+  const capableVideo = readNonNegativeInt(r.capable_video_count);
+  const liveVideo = readNonNegativeInt(r.live_video_count);
+  const imageMinWorkers = readPositiveInt(r.image_min_workers);
+  const videoMinWorkers = readPositiveInt(r.video_min_workers);
+  if (
+    capableImage === undefined ||
+    liveImage === undefined ||
+    capableVideo === undefined ||
+    liveVideo === undefined ||
+    imageMinWorkers === undefined ||
+    videoMinWorkers === undefined ||
+    typeof r.image_threshold_reachable !== "boolean" ||
+    typeof r.video_threshold_reachable !== "boolean"
+  ) {
+    return undefined;
+  }
+  return {
+    capable_image_count: capableImage,
+    live_image_count: liveImage,
+    capable_video_count: capableVideo,
+    live_video_count: liveVideo,
+    image_min_workers: imageMinWorkers,
+    video_min_workers: videoMinWorkers,
+    image_threshold_reachable: r.image_threshold_reachable,
+    video_threshold_reachable: r.video_threshold_reachable,
+  };
+}
+
+function parseQualityPresets(raw: unknown): QualityPresets | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const r = raw as Record<string, unknown>;
+  if (typeof r.question_vi !== "string" || !Array.isArray(r.tiers)) return undefined;
+  const ws = r.worker_summary;
+  if (!ws || typeof ws !== "object" || Array.isArray(ws)) return undefined;
+  const wsObj = ws as Record<string, unknown>;
+  const capableImage = readNonNegativeInt(wsObj.capable_image_count);
+  const liveImage = readNonNegativeInt(wsObj.live_image_count);
+  const capableVideo = readNonNegativeInt(wsObj.capable_video_count);
+  const liveVideo = readNonNegativeInt(wsObj.live_video_count);
+  if (
+    capableImage === undefined ||
+    liveImage === undefined ||
+    capableVideo === undefined ||
+    liveVideo === undefined
+  ) {
+    return undefined;
+  }
+
+  const tiers: QualityPresetTier[] = [];
+  for (const item of r.tiers) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const t = item as Record<string, unknown>;
+    const tier = normalizeQualityTier(t.tier);
+    const qaMode = normalizeQaMode(t.qa_mode);
+    const imageCount = readPositiveInt(t.image_count);
+    const videoCount = readPositiveInt(t.video_count);
+    const imageMinWorkers = readPositiveInt(t.image_min_workers);
+    const videoMinWorkers = readPositiveInt(t.video_min_workers);
+    if (
+      !tier ||
+      !qaMode ||
+      typeof t.label_vi !== "string" ||
+      imageCount === undefined ||
+      videoCount === undefined ||
+      typeof t.review_candidates !== "boolean" ||
+      imageMinWorkers === undefined ||
+      videoMinWorkers === undefined ||
+      typeof t.image_threshold_reachable !== "boolean" ||
+      typeof t.video_threshold_reachable !== "boolean"
+    ) {
+      continue;
+    }
+    const minQaScore = readPositiveInt(t.min_qa_pass_score);
+    tiers.push({
+      tier,
+      label_vi: t.label_vi,
+      image_count: imageCount,
+      video_count: videoCount,
+      qa_mode: qaMode,
+      review_candidates: t.review_candidates,
+      ...(minQaScore !== undefined ? { min_qa_pass_score: minQaScore } : {}),
+      image_min_workers: imageMinWorkers,
+      video_min_workers: videoMinWorkers,
+      image_threshold_reachable: t.image_threshold_reachable,
+      video_threshold_reachable: t.video_threshold_reachable,
+    });
+  }
+  if (tiers.length === 0) return undefined;
+
+  return {
+    question_vi: r.question_vi,
+    worker_summary: {
+      capable_image_count: capableImage,
+      live_image_count: liveImage,
+      capable_video_count: capableVideo,
+      live_video_count: liveVideo,
+    },
+    tiers,
+  };
 }
 
 function buildQuery(

@@ -4,6 +4,7 @@ import {
   isNodeLocallyVerified,
 } from "../workflow/orchestrator.js";
 import type { NodeType } from "../types.js";
+import { collectQualityWarnings } from "../workflow/payloads.js";
 import { resumeProject } from "../workflow/recovery.js";
 import { asNumber, buildCommandRuntime, parseCommandArgs } from "./context.js";
 
@@ -36,7 +37,7 @@ export async function runResumeCommand(argv: string[]): Promise<Record<string, u
     pollIntervalMs: asNumber(parsed.values["poll-interval-ms"], "poll-interval-ms"),
     timeoutMs: asNumber(parsed.values["timeout-ms"], "timeout-ms"),
     keyframes: parsed.values["no-keyframes"] ? false : undefined,
-    reviewCandidates: Boolean(parsed.values["review-candidates"]),
+    reviewCandidates: parsed.values["review-candidates"] ? true : undefined,
     noEarlyReview: Boolean(parsed.values["no-early-review"] || parsed.values["wait-all"]),
     keyframesOnly: Boolean(
       parsed.values["keyframes-only"] || parsed.values["stop-after-keyframes"],
@@ -49,7 +50,7 @@ export async function runResumeCommand(argv: string[]): Promise<Record<string, u
       nodeTypes.flatMap((nodeType) => {
         if (isNodeLocallyVerified(result.manifest, scene, nodeType)) return [];
         const roundJobs = getCurrentRoundJobsForNode(result.manifest, scene.id, nodeType)
-          .filter((job) => job.reviewCandidates);
+          .filter((job) => job.reviewCandidates || (job.nodeType !== "video" && job.assetIds.length > 1));
         if (roundJobs.length === 0) return [];
         const hasActive = roundJobs.some((j) => j.status === "queued" || j.status === "running");
         const expectedCount = roundJobs.reduce((sum, j) => sum + (j.workerCount ?? 1), 0);
@@ -79,6 +80,16 @@ export async function runResumeCommand(argv: string[]): Promise<Record<string, u
     workspaceDir: runtime.flags.workspaceDir,
     projectId: result.manifest.projectId,
     ...(result.manifest.manager ? { manager: result.manifest.manager } : {}),
+    ...(result.manifest.productionConfig?.qualityTier
+      ? { qualityTier: result.manifest.productionConfig.qualityTier }
+      : {}),
+    ...(result.manifest.productionConfig?.qaMode
+      ? { qaMode: result.manifest.productionConfig.qaMode }
+      : {}),
+    ...(result.manifest.productionConfig?.qualityRequirements
+      ? { qualityRequirements: result.manifest.productionConfig.qualityRequirements }
+      : {}),
+    qualityWarnings: collectQualityWarnings(Object.values(result.manifest.jobs)),
     webUrl: result.manifest.webUrl,
     recoveredIntents: result.recoveredIntents,
     jobsSynced: result.jobsSynced,

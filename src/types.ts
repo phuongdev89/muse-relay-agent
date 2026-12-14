@@ -11,6 +11,44 @@ export type SceneRole = "hook" | "setup" | "body" | "reward";
 export type JobType = "image" | "video";
 export type NodeType = "start" | "end" | "video";
 export type JobStatus = "queued" | "running" | "succeeded" | "failed" | "cancelled";
+export type QualityTier = "fast" | "balanced" | "strict";
+export type QaMode = "none" | "careful" | "strict";
+
+export interface QualityRequirements {
+  capable_image_count: number;
+  live_image_count: number;
+  capable_video_count: number;
+  live_video_count: number;
+  image_min_workers: number;
+  video_min_workers: number;
+  image_threshold_reachable: boolean;
+  video_threshold_reachable: boolean;
+}
+
+export interface QualityPresetTier {
+  tier: QualityTier;
+  label_vi: string;
+  image_count: number;
+  video_count: number;
+  qa_mode: QaMode;
+  review_candidates: boolean;
+  min_qa_pass_score?: number;
+  image_min_workers: number;
+  video_min_workers: number;
+  image_threshold_reachable: boolean;
+  video_threshold_reachable: boolean;
+}
+
+export interface QualityPresets {
+  question_vi: string;
+  worker_summary: {
+    capable_image_count: number;
+    live_image_count: number;
+    capable_video_count: number;
+    live_video_count: number;
+  };
+  tiers: QualityPresetTier[];
+}
 export type SubTaskStatus =
   | "queued"
   | "running"
@@ -169,6 +207,12 @@ export interface ManifestJob {
   stale?: boolean;
   workerCount?: number;
   earlyReviewSeenCount?: number;
+  qualityTier?: QualityTier;
+  qaMode?: QaMode;
+  distinctWorkerCount?: number;
+  requiredMinWorkers?: number;
+  qualityThresholdMet?: boolean;
+  qualityWarning?: string;
   errorCode: string | null;
   errorMessage: string | null;
   retryable: boolean;
@@ -225,6 +269,9 @@ export interface ProjectManifest {
     imageCount?: number;
     videoCount?: number;
     videoDuration?: number;
+    qualityTier?: QualityTier;
+    qaMode?: QaMode;
+    qualityRequirements?: QualityRequirements;
   };
   stateRevision: number;
   storyboardRevision: number;
@@ -258,6 +305,7 @@ export interface ProjectGrantSummary {
 export interface GatewayCapabilities {
   supports_frame_candidate_review?: boolean;
   supports_character_reference?: boolean;
+  quality_presets?: QualityPresets;
   api_version: string;
   can_create_projects?: boolean;
   project_grants?: ProjectGrantSummary[];
@@ -335,6 +383,8 @@ export interface CreateProjectRequest {
   studio_type?: StudioType;
   openai_agent_id?: string;
   muse_recipients?: string[];
+  quality_tier?: QualityTier;
+  qa_mode?: QaMode;
   brief?: Record<string, unknown>;
 }
 
@@ -374,6 +424,9 @@ export interface GatewayProject {
     image_count?: number;
     video_count?: number;
     video_duration?: number;
+    quality_tier?: QualityTier;
+    qa_mode?: QaMode;
+    quality_requirements?: QualityRequirements;
   };
   openai_agent_id?: string;
   muse_recipients?: string[];
@@ -473,6 +526,12 @@ export interface GatewayJob {
   review_candidates?: boolean;
   top_up?: boolean;
   worker_count?: number;
+  quality_tier?: QualityTier;
+  qa_mode?: QaMode;
+  distinct_worker_count?: number;
+  required_min_workers?: number;
+  quality_threshold_met?: boolean;
+  quality_warning?: string;
   error_code: string | null;
   error_message: string | null;
   retryable: boolean;
@@ -522,10 +581,12 @@ export interface CharacterReferenceResponse {
 }
 
 export interface ProjectConfigRequest {
-  aspect_ratio?: "16:9" | "9:16" | "1:1";
+  aspect_ratio?: string;
   image_count?: number;
   video_count?: number;
   video_duration?: number;
+  quality_tier?: QualityTier;
+  qa_mode?: QaMode;
 }
 
 export interface ProjectConfigResponse {
@@ -533,6 +594,9 @@ export interface ProjectConfigResponse {
   image_count?: number;
   video_count?: number;
   video_duration?: number;
+  quality_tier?: QualityTier;
+  qa_mode?: QaMode;
+  quality_requirements?: QualityRequirements;
   state_revision: number;
   updated_at: string;
 }

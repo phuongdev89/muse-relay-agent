@@ -1,4 +1,5 @@
 import { readManifest } from "../manifest.js";
+import { collectQualityWarnings } from "../workflow/payloads.js";
 import { syncProjectSnapshot } from "../workflow/recovery.js";
 import { buildCommandRuntime, parseCommandArgs } from "./context.js";
 
@@ -33,6 +34,7 @@ export async function runStatusCommand(argv: string[]): Promise<Record<string, u
   }
 
   const jobs = Object.values(manifest.jobs);
+  const qualityWarnings = collectQualityWarnings(jobs);
   const jobCounts = {
     total: jobs.length,
     queued: jobs.filter((j) => j.status === "queued").length,
@@ -67,6 +69,7 @@ export async function runStatusCommand(argv: string[]): Promise<Record<string, u
       videoPath: s.videoPath ?? null,
     })),
     jobs: jobCounts,
+    ...(qualityWarnings.length > 0 ? { qualityWarnings } : {}),
     ...(manifest.orchestrator === "cinema_manager" ? {
       jobDetails: jobs.map((job) => ({
         jobId: job.jobId, sceneId: job.sceneId, nodeType: job.nodeType,

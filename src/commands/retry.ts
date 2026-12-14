@@ -1,4 +1,5 @@
 import type { NodeType } from "../types.js";
+import { collectQualityWarnings } from "../workflow/payloads.js";
 import { retryScenes } from "../workflow/recovery.js";
 import {
   asNumber,
@@ -78,11 +79,29 @@ export async function runRetryCommand(argv: string[]): Promise<Record<string, un
     preferredAgent,
     excludeAgentIds,
     wait: !parsed.values["no-wait"],
-    reviewCandidates: Boolean(parsed.values["review-candidates"]),
+    reviewCandidates: parsed.values["review-candidates"] ? true : undefined,
     pollIntervalMs: asNumber(parsed.values["poll-interval-ms"], "poll-interval-ms"),
     timeoutMs: asNumber(parsed.values["timeout-ms"], "timeout-ms"),
     quiet: runtime.flags.quiet,
   });
+
+  const qualityWarnings = collectQualityWarnings(
+    batch.results
+      .map((entry) => (entry.job ? batch.manifest.jobs[entry.job.id] : undefined))
+      .filter((j): j is NonNullable<typeof j> => Boolean(j)),
+  );
+  const qualityMeta = {
+    ...(batch.manifest.productionConfig?.qualityTier
+      ? { qualityTier: batch.manifest.productionConfig.qualityTier }
+      : {}),
+    ...(batch.manifest.productionConfig?.qaMode
+      ? { qaMode: batch.manifest.productionConfig.qaMode }
+      : {}),
+    ...(batch.manifest.productionConfig?.qualityRequirements
+      ? { qualityRequirements: batch.manifest.productionConfig.qualityRequirements }
+      : {}),
+    qualityWarnings,
+  };
 
   if (sceneIds.length === 1) {
     const single = batch.results[0]!;
@@ -94,6 +113,7 @@ export async function runRetryCommand(argv: string[]): Promise<Record<string, un
     return {
       workspaceDir: runtime.flags.workspaceDir,
       projectId: batch.manifest.projectId,
+      ...qualityMeta,
       sceneId: single.sceneId,
       nodeType: single.nodeType ?? null,
       idempotencyKey: single.idempotencyKey ?? null,
@@ -141,6 +161,7 @@ export async function runRetryCommand(argv: string[]): Promise<Record<string, un
   return {
     workspaceDir: runtime.flags.workspaceDir,
     projectId: batch.manifest.projectId,
+    ...qualityMeta,
     timedOut: batch.timedOut,
     results: batch.results.map((entry) => ({
       sceneId: entry.sceneId,

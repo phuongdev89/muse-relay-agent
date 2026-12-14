@@ -21,8 +21,14 @@ import type {
   NodeType,
   PostGroupMessageRequest,
   PostGroupMessageResponse,
+  ProjectConfigRequest,
+  ProjectConfigResponse,
   PutStoryboardRequest,
   PutStoryboardResponse,
+  QaMode,
+  QualityPresets,
+  QualityRequirements,
+  QualityTier,
   ReviseChangedField,
   ReviseSceneRequest,
   ReviseSceneResponse,
@@ -94,6 +100,8 @@ interface InternalJobMeta {
   triedAgentIds?: string[];
   failoverCount?: number;
   preferredAgent?: string;
+  distinctWorkerIds?: string[];
+  requiredMinWorkers?: number;
 }
 
 interface MockProjectState {
@@ -242,6 +250,8 @@ export class MockDeskGatewayClient implements DeskGatewayClient {
       api_version: "1.0.0",
       orchestrators: ["desk", "cinema_manager"],
       supports_frame_candidate_review: true,
+      supports_character_reference: true,
+      quality_presets: buildMockQualityPresets(agents),
       image: {
         enabled: true,
         supported_aspect_ratios: ["16:9", "9:16", "1:1", "4:5", "3:4"],
@@ -282,6 +292,29 @@ export class MockDeskGatewayClient implements DeskGatewayClient {
       });
     }
 
+    let parsedTier: QualityTier | undefined;
+    if (request.quality_tier !== undefined) {
+      parsedTier = normalizeQualityTier(request.quality_tier);
+      if (!parsedTier) {
+        throw new GatewayError(400, {
+          code: "invalid_quality_tier",
+          message: `Invalid quality_tier '${String(request.quality_tier)}'`,
+          retryable: false,
+        });
+      }
+    }
+    let parsedQaMode: QaMode | undefined;
+    if (request.qa_mode !== undefined) {
+      parsedQaMode = normalizeQaMode(request.qa_mode);
+      if (!parsedQaMode) {
+        throw new GatewayError(400, {
+          code: "invalid_qa_mode",
+          message: `Invalid qa_mode '${String(request.qa_mode)}'`,
+          retryable: false,
+        });
+      }
+    }
+
     const state = await this.loadState();
     const scope = "POST:/projects";
     if (idempotencyKey) {
@@ -294,6 +327,36 @@ export class MockDeskGatewayClient implements DeskGatewayClient {
       if (replayed) return replayed;
     }
 
+    const agents = state.agents ?? this.initialAgents ?? DEFAULT_AGENTS;
+    const projectAgents = resolveProjectAgents(agents, request.muse_recipients);
+    const counts = computeQualityWorkerCounts(projectAgents);
+
+    let productionConfig: GatewayProject["production_config"];
+    if (parsedTier !== undefined || parsedQaMode !== undefined) {
+      const effectiveTier = parsedTier ?? "fast";
+      const effectiveQaMode = parsedQaMode ?? defaultQaModeForTier(effectiveTier);
+      const imageCount =
+        parsedTier === "balanced"
+          ? 8
+          : parsedTier === "strict"
+            ? computeStrictMinWorkers(counts.capableImageCount)
+            : 4;
+      const videoCount =
+        parsedTier === "balanced"
+          ? 4
+          : parsedTier === "strict"
+            ? computeStrictMinWorkers(counts.capableVideoCount)
+            : 1;
+      productionConfig = {
+        aspect_ratio: request.aspect_ratio ?? "16:9",
+        ...(parsedTier !== undefined ? { image_count: imageCount, video_count: videoCount } : {}),
+        video_duration: 8,
+        ...(parsedTier !== undefined ? { quality_tier: parsedTier } : {}),
+        qa_mode: effectiveQaMode,
+        quality_requirements: buildQualityRequirements(counts, effectiveTier),
+      };
+    }
+
     const now = new Date().toISOString();
     const id = `proj_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
     const project: GatewayProject = {
@@ -304,6 +367,8 @@ export class MockDeskGatewayClient implements DeskGatewayClient {
       aspect_ratio: request.aspect_ratio ?? "16:9",
       orchestrator: request.orchestrator ?? "desk",
       ...(request.studio_type ? { studio_type: request.studio_type } : {}),
+      ...(request.muse_recipients?.length ? { muse_recipients: [...request.muse_recipients] } : {}),
+      ...(productionConfig ? { production_config: productionConfig } : {}),
       status: "active",
       state_revision: 0,
       storyboard_revision: 0,
@@ -401,30 +466,150 @@ export class MockDeskGatewayClient implements DeskGatewayClient {
 
   async updateConfig(
     projectId: string,
-    request: { aspect_ratio?: string; image_count?: number; video_count?: number; video_duration?: number },
-  ): Promise<{ aspect_ratio?: string; image_count?: number; video_count?: number; video_duration?: number; state_revision: number; updated_at: string }> {
-    const state = await this.loadState();
-    const entry = this.requireProject(state, projectId);
-    const now = new Date().toISOString();
-    if (request.aspect_ratio) entry.project.aspect_ratio = request.aspect_ratio;
-    entry.project.production_config = {
-      ...entry.project.production_config,
-      ...(request.aspect_ratio ? { aspect_ratio: request.aspect_ratio } : {}),
-      ...(request.image_count !== undefined ? { image_count: request.image_count } : {}),
-      ...(request.video_count !== undefined ? { video_count: request.video_count } : {}),
-      ...(request.video_duration !== undefined ? { video_duration: request.video_duration } : {}),
-    };
-    entry.project.state_revision += 1;
-    entry.project.updated_at = now;
-    await this.saveState(state);
-    return {
-      aspect_ratio: entry.project.aspect_ratio,
-      ...(request.image_count !== undefined ? { image_count: request.image_count } : {}),
-      ...(request.video_count !== undefined ? { video_count: request.video_count } : {}),
-      ...(request.video_duration !== undefined ? { video_duration: request.video_duration } : {}),
-      state_revision: entry.project.state_revision,
-      updated_at: now,
-    };
+    request: ProjectConfigRequest,
+  ): Promise<ProjectConfigResponse> {
+    return this.withStateLock(async () => {
+      const state = await this.loadState();
+      const entry = this.requireProject(state, projectId);
+      if (entry.project.orchestrator !== "desk") {
+        throw new GatewayError(409, {
+          code: "cinema_manager_controls_production",
+          message: "Cinema Manager controls production settings for this project.",
+          retryable: false,
+        });
+      }
+
+      let parsedTier: QualityTier | undefined;
+      if (request.quality_tier !== undefined) {
+        parsedTier = normalizeQualityTier(request.quality_tier);
+        if (!parsedTier) {
+          throw new GatewayError(400, {
+            code: "invalid_quality_tier",
+            message: `Invalid quality_tier '${String(request.quality_tier)}'; expected 'fast', 'balanced', or 'strict'.`,
+            retryable: false,
+          });
+        }
+      }
+
+      let parsedQaMode: QaMode | undefined;
+      if (request.qa_mode !== undefined) {
+        parsedQaMode = normalizeQaMode(request.qa_mode);
+        if (!parsedQaMode) {
+          throw new GatewayError(400, {
+            code: "invalid_qa_mode",
+            message: `Invalid qa_mode '${String(request.qa_mode)}'; expected 'none', 'careful', or 'strict'.`,
+            retryable: false,
+          });
+        }
+      }
+
+      if (request.aspect_ratio !== undefined && !["9:16", "16:9", "1:1", "4:5", "3:4"].includes(request.aspect_ratio)) {
+        throw new GatewayError(400, {
+          code: "invalid_aspect_ratio",
+          message: `Invalid aspect_ratio '${request.aspect_ratio}'`,
+          retryable: false,
+        });
+      }
+      const countLimit = Math.max(10, entry.project.muse_recipients?.length ?? 0);
+      if (
+        request.image_count !== undefined &&
+        (!Number.isInteger(request.image_count) || request.image_count < 1 || request.image_count > countLimit)
+      ) {
+        throw new GatewayError(400, {
+          code: "invalid_image_count",
+          message: `Invalid image_count '${String(request.image_count)}'`,
+          retryable: false,
+        });
+      }
+      if (
+        request.video_count !== undefined &&
+        (!Number.isInteger(request.video_count) || request.video_count < 1 || request.video_count > countLimit)
+      ) {
+        throw new GatewayError(400, {
+          code: "invalid_video_count",
+          message: `Invalid video_count '${String(request.video_count)}'`,
+          retryable: false,
+        });
+      }
+      if (
+        request.video_duration !== undefined &&
+        (!Number.isInteger(request.video_duration) || request.video_duration < 1 || request.video_duration > 60)
+      ) {
+        throw new GatewayError(400, {
+          code: "invalid_video_duration",
+          message: `Invalid video_duration '${String(request.video_duration)}'`,
+          retryable: false,
+        });
+      }
+
+      const agents = state.agents ?? (this.initialAgents ? structuredClone(this.initialAgents) : structuredClone(DEFAULT_AGENTS));
+      const projectAgents = resolveProjectAgents(agents, entry.project.muse_recipients);
+      const counts = computeQualityWorkerCounts(projectAgents);
+
+      const prevCfg = entry.project.production_config;
+      let nextImageCount = prevCfg?.image_count;
+      let nextVideoCount = prevCfg?.video_count;
+      let nextQualityTier = prevCfg?.quality_tier;
+      let nextQaMode = prevCfg?.qa_mode;
+
+      if (parsedTier !== undefined) {
+        nextQualityTier = parsedTier;
+        nextQaMode = parsedQaMode ?? defaultQaModeForTier(parsedTier);
+        if (parsedTier === "fast") {
+          nextImageCount = 4;
+          nextVideoCount = 1;
+        } else if (parsedTier === "balanced") {
+          nextImageCount = 8;
+          nextVideoCount = 4;
+        } else {
+          nextImageCount = computeStrictMinWorkers(counts.capableImageCount);
+          nextVideoCount = computeStrictMinWorkers(counts.capableVideoCount);
+        }
+      } else if (parsedQaMode !== undefined) {
+        nextQaMode = parsedQaMode;
+      }
+
+      if (request.aspect_ratio) entry.project.aspect_ratio = request.aspect_ratio;
+      if (request.image_count !== undefined) nextImageCount = request.image_count;
+      if (request.video_count !== undefined) nextVideoCount = request.video_count;
+      const nextVideoDuration = request.video_duration ?? prevCfg?.video_duration;
+
+      const effectiveTier: QualityTier = nextQualityTier ?? "fast";
+      const effectiveQaMode: QaMode = nextQaMode ?? defaultQaModeForTier(effectiveTier);
+      const qualityRequirements = buildQualityRequirements(counts, effectiveTier);
+      const hasExplicitQuality = nextQualityTier !== undefined || nextQaMode !== undefined;
+
+      const now = new Date().toISOString();
+      entry.project.production_config = {
+        ...prevCfg,
+        ...(request.aspect_ratio ? { aspect_ratio: request.aspect_ratio } : {}),
+        ...(nextImageCount !== undefined ? { image_count: nextImageCount } : {}),
+        ...(nextVideoCount !== undefined ? { video_count: nextVideoCount } : {}),
+        ...(nextVideoDuration !== undefined ? { video_duration: nextVideoDuration } : {}),
+        ...(nextQualityTier !== undefined ? { quality_tier: nextQualityTier } : {}),
+        ...(nextQaMode !== undefined ? { qa_mode: nextQaMode } : {}),
+        ...(hasExplicitQuality ? { quality_requirements: qualityRequirements } : {}),
+      };
+      entry.project.state_revision += 1;
+      entry.project.updated_at = now;
+      await this.saveState(state);
+
+      return {
+        aspect_ratio: entry.project.aspect_ratio,
+        ...(nextImageCount !== undefined ? { image_count: nextImageCount } : {}),
+        ...(nextVideoCount !== undefined ? { video_count: nextVideoCount } : {}),
+        ...(nextVideoDuration !== undefined ? { video_duration: nextVideoDuration } : {}),
+        ...(hasExplicitQuality
+          ? {
+              quality_tier: effectiveTier,
+              qa_mode: effectiveQaMode,
+              quality_requirements: qualityRequirements,
+            }
+          : {}),
+        state_revision: entry.project.state_revision,
+        updated_at: now,
+      };
+    });
   }
 
   async putStoryboard(
@@ -900,8 +1085,9 @@ export class MockDeskGatewayClient implements DeskGatewayClient {
     const jobId = `job_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
     const agents = state.agents ?? (this.initialAgents ? structuredClone(this.initialAgents) : structuredClone(DEFAULT_AGENTS));
     state.agents = agents;
+    const projectAgents = resolveProjectAgents(agents, entry.project.muse_recipients);
     const chosenAgent = this.selectEligibleAgent(
-      agents,
+      projectAgents,
       request.job_type,
       request.preferred_agent,
       excludeIds,
@@ -915,11 +1101,43 @@ export class MockDeskGatewayClient implements DeskGatewayClient {
     }
     const assignedAgent = { id: chosenAgent.id, name: chosenAgent.name };
 
-    const effectiveCount =
+    const qualityTier: QualityTier = entry.project.production_config?.quality_tier ?? "fast";
+    const qaMode: QaMode = entry.project.production_config?.qa_mode ?? defaultQaModeForTier(qualityTier);
+    const reviewCandidates =
+      request.review_candidates !== undefined
+        ? request.review_candidates === true
+        : qaMode !== "none";
+    const capableForKind = projectAgents.filter((a) => a.capabilities.includes(request.job_type)).length;
+    const requiredMinWorkers = qualityTier === "strict" ? computeStrictMinWorkers(capableForKind) : 1;
+
+    let effectiveCount =
       request.count ??
       (request.job_type === "video"
         ? entry.project.production_config?.video_count ?? 1
-        : entry.project.production_config?.image_count ?? (request.review_candidates ? 4 : 1));
+        : entry.project.production_config?.image_count ?? (reviewCandidates ? 4 : 1));
+    if (qualityTier === "strict" && request.count === undefined) {
+      effectiveCount = Math.max(effectiveCount, requiredMinWorkers);
+    }
+
+    const distinctWorkerIds: string[] = [chosenAgent.id];
+    for (let slot = 1; slot < effectiveCount; slot += 1) {
+      const nextDistinct = this.selectEligibleAgent(
+        projectAgents,
+        request.job_type,
+        undefined,
+        [...excludeIds, ...distinctWorkerIds],
+      );
+      if (!nextDistinct) break;
+      distinctWorkerIds.push(nextDistinct.id);
+    }
+
+    const initialQuality = computeQualityFields(
+      "queued",
+      qualityTier,
+      0,
+      requiredMinWorkers,
+    );
+
     const job: GatewayJob = {
       id: jobId,
       project_id: projectId,
@@ -929,12 +1147,18 @@ export class MockDeskGatewayClient implements DeskGatewayClient {
       status: "queued",
       idempotency_key: idempotencyKey,
       asset_ids: [],
-      ...(request.review_candidates
+      ...(reviewCandidates
         ? { review_candidates: true, worker_count: effectiveCount }
         : effectiveCount > 1
           ? { worker_count: effectiveCount }
           : {}),
       ...(request.top_up ? { top_up: true } : {}),
+      quality_tier: qualityTier,
+      qa_mode: qaMode,
+      distinct_worker_count: initialQuality.distinct_worker_count,
+      required_min_workers: initialQuality.required_min_workers,
+      quality_threshold_met: initialQuality.quality_threshold_met,
+      ...(initialQuality.quality_warning ? { quality_warning: initialQuality.quality_warning } : {}),
       error_code: null,
       error_message: null,
       retryable: false,
@@ -954,6 +1178,8 @@ export class MockDeskGatewayClient implements DeskGatewayClient {
       triedAgentIds: [chosenAgent.id],
       failoverCount: 0,
       preferredAgent: request.preferred_agent,
+      distinctWorkerIds,
+      requiredMinWorkers,
     };
     this.storeIdempotency(state, scope, idempotencyKey, request, jobId, job);
 
@@ -1027,7 +1253,7 @@ export class MockDeskGatewayClient implements DeskGatewayClient {
     if (job.status === "queued" || job.status === "running") {
       await this.advanceJobLifecycle(state, entry, job);
     }
-    if ((job.status !== "succeeded" && job.status !== "running") || !job.review_candidates || !job.asset_ids.includes(assetId)) {
+    if ((job.status !== "succeeded" && job.status !== "running") || (!job.review_candidates && !(job.node_type !== "video" && job.asset_ids.length > 1)) || !job.asset_ids.includes(assetId)) {
       throw new GatewayError(404, { code: "frame_candidate_not_found", message: "Frame candidate not found", retryable: false });
     }
     const targetJobsAsc = Object.values(entry.jobs)
@@ -1045,7 +1271,7 @@ export class MockDeskGatewayClient implements DeskGatewayClient {
         break;
       }
     }
-    const roundJobs = targetJobsAsc.slice(roundStartIdx).filter((j) => j.review_candidates);
+    const roundJobs = targetJobsAsc.slice(roundStartIdx).filter((j) => j.review_candidates || (j.node_type !== "video" && (j.worker_count ?? j.asset_ids.length) > 1));
     const inCurrentRound = roundJobs.some((j) => j.id === job.id);
 
     const mockScene = entry.project.scenes.find((s) => s.id === job.scene_id);
@@ -1185,6 +1411,7 @@ export class MockDeskGatewayClient implements DeskGatewayClient {
       job.error_message = "Job cancelled upon owner request";
       job.retryable = true;
       job.completed_at = now;
+      applyJobQualityFields(job, entry, 0);
     }
     job.updated_at = now;
 
@@ -1533,16 +1760,20 @@ export class MockDeskGatewayClient implements DeskGatewayClient {
     entry.jobMeta[job.id] = meta;
 
     const now = new Date().toISOString();
+    const activeDistinctCount =
+      meta.distinctWorkerIds?.length ?? (job.assigned_agent ? 1 : 0);
     if (job.status === "queued") {
       job.status = "running";
       job.started_at = job.started_at ?? now;
       job.updated_at = now;
+      applyJobQualityFields(job, entry, activeDistinctCount);
       if (meta.pollCount < this.pollsToComplete) {
         return;
       }
     }
 
     if (meta.pollCount < this.pollsToComplete) {
+      applyJobQualityFields(job, entry, activeDistinctCount);
       return;
     }
 
@@ -1567,6 +1798,7 @@ export class MockDeskGatewayClient implements DeskGatewayClient {
         job.retryable = false;
         job.completed_at = now;
         job.updated_at = now;
+        applyJobQualityFields(job, entry, 0);
         return;
       }
 
@@ -1593,6 +1825,11 @@ export class MockDeskGatewayClient implements DeskGatewayClient {
       if (nextAgent) {
         meta.failoverCount = (meta.failoverCount ?? 0) + 1;
         meta.triedAgentIds = [...(meta.triedAgentIds ?? []), nextAgent.id];
+        if (meta.distinctWorkerIds) {
+          meta.distinctWorkerIds = dedupeOrdered(
+            meta.distinctWorkerIds.map((id) => (id === currentAgentId ? nextAgent.id : id)),
+          );
+        }
         job.assigned_agent = { id: nextAgent.id, name: nextAgent.name };
         job.updated_at = now;
         // Re-check if the newly assigned agent also has a failure rule
@@ -1608,6 +1845,7 @@ export class MockDeskGatewayClient implements DeskGatewayClient {
           job.retryable = nextRule.retryable;
           job.completed_at = now;
           job.updated_at = now;
+          applyJobQualityFields(job, entry, 0);
           return;
         }
       } else {
@@ -1617,6 +1855,7 @@ export class MockDeskGatewayClient implements DeskGatewayClient {
         job.retryable = agentRule.retryable;
         job.completed_at = now;
         job.updated_at = now;
+        applyJobQualityFields(job, entry, 0);
         return;
       }
     }
@@ -1641,6 +1880,7 @@ export class MockDeskGatewayClient implements DeskGatewayClient {
       job.retryable = rule.retryable;
       job.completed_at = now;
       job.updated_at = now;
+      applyJobQualityFields(job, entry, 0);
       return;
     }
 
@@ -1648,7 +1888,11 @@ export class MockDeskGatewayClient implements DeskGatewayClient {
     const isVideo = job.job_type === "video";
     const assetIds: string[] = [];
     for (let index = 0; index < (job.worker_count ?? 1); index += 1) {
-      const color = pickMockSceneColor(job.review_candidates ? `${job.scene_id}-${index}` : job.scene_id);
+      const color = pickMockSceneColor(
+        job.review_candidates || (job.worker_count ?? 1) > 1
+          ? `${job.scene_id}-${index}`
+          : job.scene_id,
+      );
       const bytes = isVideo
         ? await synthesizeMockMp4({
             durationSeconds: meta.durationSeconds,
@@ -1686,8 +1930,11 @@ export class MockDeskGatewayClient implements DeskGatewayClient {
     job.status = "succeeded";
     job.completed_at = now;
     job.updated_at = now;
+    const finalDistinctCount =
+      meta.distinctWorkerIds?.length ?? (job.assigned_agent ? 1 : 0);
+    applyJobQualityFields(job, entry, finalDistinctCount);
 
-    if (!job.review_candidates && assetIds.length === 1) {
+    if (!job.review_candidates && (assetIds.length === 1 || (job.node_type === "video" && assetIds.length >= 1))) {
       const scene = entry.project.scenes.find((s) => s.id === job.scene_id);
       const promotedAssetId = assetIds[0]!;
       const promotedAsset = entry.assets[promotedAssetId];
@@ -2011,4 +2258,170 @@ function collectMockProjectAssetIds(entry: MockProjectState): Set<string> {
     if (scene.video?.asset_id) ids.add(scene.video.asset_id);
   }
   return ids;
+}
+
+function normalizeQualityTier(raw: unknown): QualityTier | undefined {
+  return raw === "fast" || raw === "balanced" || raw === "strict" ? raw : undefined;
+}
+
+function normalizeQaMode(raw: unknown): QaMode | undefined {
+  return raw === "none" || raw === "careful" || raw === "strict" ? raw : undefined;
+}
+
+function defaultQaModeForTier(tier: QualityTier): QaMode {
+  if (tier === "strict") return "strict";
+  if (tier === "balanced") return "careful";
+  return "none";
+}
+
+function computeStrictMinWorkers(capableCount: number): number {
+  return Math.max(1, Math.ceil(Math.max(0, capableCount) / 2));
+}
+
+function resolveProjectAgents(agents: MockAgent[], museRecipients?: string[]): MockAgent[] {
+  if (!museRecipients || museRecipients.length === 0) return agents;
+  const matched = agents.filter((a) => museRecipients.includes(a.id));
+  return matched.length > 0 ? matched : agents;
+}
+
+function computeQualityWorkerCounts(agents: MockAgent[]): {
+  capableImageCount: number;
+  liveImageCount: number;
+  capableVideoCount: number;
+  liveVideoCount: number;
+} {
+  const capableImage = agents.filter((a) => a.capabilities.includes("image"));
+  const capableVideo = agents.filter((a) => a.capabilities.includes("video"));
+  return {
+    capableImageCount: capableImage.length,
+    liveImageCount: capableImage.filter((a) => a.live !== false).length,
+    capableVideoCount: capableVideo.length,
+    liveVideoCount: capableVideo.filter((a) => a.live !== false).length,
+  };
+}
+
+function buildQualityRequirements(
+  counts: ReturnType<typeof computeQualityWorkerCounts>,
+  tier: QualityTier,
+): QualityRequirements {
+  const image_min_workers =
+    tier === "strict" ? computeStrictMinWorkers(counts.capableImageCount) : 1;
+  const video_min_workers =
+    tier === "strict" ? computeStrictMinWorkers(counts.capableVideoCount) : 1;
+  return {
+    capable_image_count: counts.capableImageCount,
+    live_image_count: counts.liveImageCount,
+    capable_video_count: counts.capableVideoCount,
+    live_video_count: counts.liveVideoCount,
+    image_min_workers,
+    video_min_workers,
+    image_threshold_reachable:
+      counts.capableImageCount > 0 && counts.liveImageCount >= image_min_workers,
+    video_threshold_reachable:
+      counts.capableVideoCount > 0 && counts.liveVideoCount >= video_min_workers,
+  };
+}
+
+function buildMockQualityPresets(agents: MockAgent[]): QualityPresets {
+  const counts = computeQualityWorkerCounts(agents);
+  const strictImageMin = computeStrictMinWorkers(counts.capableImageCount);
+  const strictVideoMin = computeStrictMinWorkers(counts.capableVideoCount);
+  const imageReachableBase = counts.capableImageCount > 0 && counts.liveImageCount >= 1;
+  const videoReachableBase = counts.capableVideoCount > 0 && counts.liveVideoCount >= 1;
+  return {
+    question_vi: "anh muốn chất lượng đầu ra thế nào?",
+    worker_summary: {
+      capable_image_count: counts.capableImageCount,
+      live_image_count: counts.liveImageCount,
+      capable_video_count: counts.capableVideoCount,
+      live_video_count: counts.liveVideoCount,
+    },
+    tiers: [
+      {
+        tier: "fast",
+        label_vi: "Tạo video ra dùng luôn, khỏi kiểm tra",
+        image_count: 4,
+        video_count: 1,
+        qa_mode: "none",
+        review_candidates: false,
+        image_min_workers: 1,
+        video_min_workers: 1,
+        image_threshold_reachable: imageReachableBase,
+        video_threshold_reachable: videoReachableBase,
+      },
+      {
+        tier: "balanced",
+        label_vi: "Kiểm tra kỹ kỹ 1 tí",
+        image_count: 8,
+        video_count: 4,
+        qa_mode: "careful",
+        review_candidates: true,
+        image_min_workers: 1,
+        video_min_workers: 1,
+        image_threshold_reachable: imageReachableBase,
+        video_threshold_reachable: videoReachableBase,
+      },
+      {
+        tier: "strict",
+        label_vi: "Kiểm tra gắt gao, đảm bảo chất lượng đầu ra tuyệt phẩm",
+        image_count: strictImageMin,
+        video_count: strictVideoMin,
+        qa_mode: "strict",
+        review_candidates: true,
+        min_qa_pass_score: 85,
+        image_min_workers: strictImageMin,
+        video_min_workers: strictVideoMin,
+        image_threshold_reachable:
+          counts.capableImageCount > 0 && counts.liveImageCount >= strictImageMin,
+        video_threshold_reachable:
+          counts.capableVideoCount > 0 && counts.liveVideoCount >= strictVideoMin,
+      },
+    ],
+  };
+}
+
+function computeQualityFields(
+  status: GatewayJob["status"],
+  qualityTier: QualityTier,
+  distinctWorkerCount: number,
+  requiredMinWorkers: number,
+): {
+  distinct_worker_count: number;
+  required_min_workers: number;
+  quality_threshold_met: boolean;
+  quality_warning?: string;
+} {
+  const quality_threshold_met =
+    status === "failed" || status === "cancelled"
+      ? false
+      : distinctWorkerCount >= requiredMinWorkers;
+  const quality_warning = quality_threshold_met
+    ? undefined
+    : `Quality tier '${qualityTier}' requires at least ${requiredMinWorkers} distinct worker(s), but only ${distinctWorkerCount} distinct worker(s) ${status === "succeeded" ? "produced valid output" : "are active or completed"}.`;
+  return {
+    distinct_worker_count: distinctWorkerCount,
+    required_min_workers: requiredMinWorkers,
+    quality_threshold_met,
+    ...(quality_warning ? { quality_warning } : {}),
+  };
+}
+
+function applyJobQualityFields(
+  job: GatewayJob,
+  entry: MockProjectState,
+  distinctWorkerCount: number,
+): void {
+  const qualityTier = job.quality_tier ?? entry.project.production_config?.quality_tier ?? "fast";
+  const requiredMin = job.required_min_workers ?? entry.jobMeta[job.id]?.requiredMinWorkers ?? 1;
+  const fields = computeQualityFields(job.status, qualityTier, distinctWorkerCount, requiredMin);
+  job.quality_tier = qualityTier;
+  job.qa_mode = job.qa_mode ?? entry.project.production_config?.qa_mode ?? defaultQaModeForTier(qualityTier);
+  job.distinct_worker_count = fields.distinct_worker_count;
+  job.required_min_workers = fields.required_min_workers;
+  job.quality_threshold_met = fields.quality_threshold_met;
+  if (fields.quality_warning) {
+    job.quality_warning = fields.quality_warning;
+  } else {
+    delete job.quality_warning;
+  }
 }
