@@ -45,6 +45,13 @@ import {
   type UpdateProjectRequest,
   type UploadAssetRequest,
 } from "../types.js";
+import type {
+  ProductionGateway,
+  ProductionHeartbeat,
+  ProductionHeartbeatRequest,
+  ProductionOwnerMessage,
+  ProductionState,
+} from "./productionTypes.js";
 import {
   type CinemaManagerRetryResponse,
   type DeskGatewayClient,
@@ -62,6 +69,8 @@ export interface HttpDeskGatewayClientOptions {
   fetchImpl?: typeof fetch;
   agentName?: string;
   agentModel?: string;
+  productionSessionId?: string;
+  ownerMessageId?: string;
 }
 
 const DEFAULT_TIMEOUT_MS = 30_000;
@@ -285,13 +294,14 @@ interface RelayMessageAccepted {
   group_id: string;
   message_ids: string[];
   status: "recorded" | "pending" | "done";
+  sender_name?: string;
   expires_at?: string;
 }
 
 /**
  * HTTP client for Relay `/api/desk/v1` using Node 22 native `fetch`.
  */
-export class HttpDeskGatewayClient implements DeskGatewayClient {
+export class HttpDeskGatewayClient implements DeskGatewayClient, ProductionGateway {
   private readonly apiBase: string;
   private readonly originBase: string;
   private readonly token: string;
@@ -299,6 +309,8 @@ export class HttpDeskGatewayClient implements DeskGatewayClient {
   private readonly fetchImpl: typeof fetch;
   private readonly agentName?: string;
   private readonly agentModel?: string;
+  private readonly productionSessionId?: string;
+  private readonly ownerMessageId?: string;
 
   constructor(options: HttpDeskGatewayClientOptions) {
     if (!options.baseUrl.trim()) {
@@ -317,6 +329,65 @@ export class HttpDeskGatewayClient implements DeskGatewayClient {
     this.fetchImpl = options.fetchImpl ?? globalThis.fetch;
     this.agentName = (options.agentName ?? process.env.MUSE_DESK_AGENT_NAME)?.trim();
     this.agentModel = (options.agentModel ?? process.env.MUSE_DESK_AGENT_MODEL)?.trim();
+    this.productionSessionId = options.productionSessionId;
+    this.ownerMessageId = options.ownerMessageId;
+  }
+
+  async startProduction(
+    projectId: string,
+    request: { launch_id: string; group_id?: string },
+  ): Promise<ProductionHeartbeat> {
+    return this.requestJson("POST", `/projects/${encodeURIComponent(projectId)}/production/start`, {
+      body: request,
+      timeoutMs: 8_000,
+    });
+  }
+
+  async heartbeatProduction(
+    projectId: string,
+    request: ProductionHeartbeatRequest,
+  ): Promise<ProductionHeartbeat> {
+    return this.requestJson("POST", `/projects/${encodeURIComponent(projectId)}/production/heartbeat`, {
+      body: request,
+      timeoutMs: 8_000,
+    });
+  }
+
+  async pauseProduction(
+    projectId: string,
+    sessionId: string,
+    messageId: string,
+  ): Promise<ProductionState> {
+    const response = await this.requestJson<{ production: ProductionState }>(
+      "POST",
+      `/projects/${encodeURIComponent(projectId)}/production/control`,
+      { body: { session_id: sessionId, action: "pause", message_id: messageId } },
+    );
+    return response.production;
+  }
+
+  async claimProductionMessage(
+    projectId: string,
+    messageId: string,
+  ): Promise<ProductionOwnerMessage> {
+    const response = await this.requestJson<{ message: ProductionOwnerMessage }>(
+      "POST",
+      `/projects/${encodeURIComponent(projectId)}/production/messages/${encodeURIComponent(messageId)}/claim`,
+      { body: {} },
+    );
+    return response.message;
+  }
+
+  async completeProductionMessage(
+    projectId: string,
+    messageId: string,
+    text?: string,
+  ): Promise<{ complete: true }> {
+    return this.requestJson(
+      "POST",
+      `/projects/${encodeURIComponent(projectId)}/production/messages/${encodeURIComponent(messageId)}/complete`,
+      { body: text === undefined ? {} : { text } },
+    );
   }
 
   async getCapabilities(): Promise<GatewayCapabilities> {
@@ -1020,8 +1091,8 @@ export class HttpDeskGatewayClient implements DeskGatewayClient {
       id: messageIds[0] ?? "",
       group_id: raw.group_id || groupId,
       project_id: projectId,
-      sender_kind: request.sender_kind ?? "owner",
-      sender_name: request.sender_name ?? "Owner",
+      sender_kind: "agent",
+      sender_name: raw.sender_name ?? this.agentName ?? "Desk",
       content: request.content,
       mentions: [],
       dispatched_to: [],
@@ -1071,7 +1142,11 @@ export class HttpDeskGatewayClient implements DeskGatewayClient {
       Accept: options.accept,
       ...(options.headers ?? {}),
     };
-    if ((method === "POST" && route === "/projects") ||
+    if (route.startsWith("/projects/")) {
+      if (this.productionSessionId) headers["X-Desk-Session"] = this.productionSessionId;
+      if (this.ownerMessageId) headers["X-Desk-Owner-Message"] = this.ownerMessageId;
+    }
+    if ((method === "POST" && (route === "/projects" || route.endsWith("/production/start"))) ||
         (method === "PATCH" && /^\/projects\/[^/]+$/.test(route))) {
       if (this.agentName) headers["X-Desk-Agent"] = this.agentName;
       if (this.agentModel) headers["X-Desk-Model"] = this.agentModel;

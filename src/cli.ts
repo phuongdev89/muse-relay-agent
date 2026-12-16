@@ -13,6 +13,7 @@ import { runExportCommand } from "./commands/export.js";
 import { runGroupCommand } from "./commands/group.js";
 import { runInitCommand } from "./commands/init.js";
 import { runPlanCommand, runReviseCommand } from "./commands/plan.js";
+import { runSessionCommand } from "./commands/session.js";
 import { runSelectFrameCommand } from "./commands/selectFrame.js";
 import { runResumeCommand } from "./commands/resume.js";
 import { runRetryCommand } from "./commands/retry.js";
@@ -58,6 +59,7 @@ function getTopLevelHelp(): Record<string, unknown> {
       "select-frame": "Approve one reviewed keyframe candidate (--job, --asset)",
       retry: "Retry failed/cancelled scene node(s) with new idempotency key(s) (--scene, --scenes, --node, --count, --review-candidates, --agent, --exclude-agent, --poll-interval-ms, --timeout-ms, --no-wait, --quiet)",
       group: "Manage project groups: create | link | info | update | send | messages",
+      session: "Watch production control and process verified owner messages: watch | claim | pause | complete",
       export: "Assemble timeline with FFmpeg, mix audio & subtitles, verify with ffprobe, write qa-report.json, and upload final.mp4 (--fps, --skip-upload)",
       capabilities: "Query Relay Gateway /capabilities",
       config: "Inspect or update Desk configuration: show | set",
@@ -118,6 +120,12 @@ export async function runCli(argv: string[]): Promise<number> {
       case "retry":
         data = await runRetryCommand(commandArgs);
         break;
+      case "session": {
+        const res = await runSessionCommand(commandArgs);
+        commandLabel = `session ${res.subcommand}`;
+        data = res.data;
+        break;
+      }
       case "group": {
         const res = await runGroupCommand(commandArgs);
         commandLabel = `group ${res.subcommand}`;

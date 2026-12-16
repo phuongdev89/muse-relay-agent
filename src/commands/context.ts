@@ -187,7 +187,10 @@ export async function buildCommandRuntime(
     config,
     getClient: async () => {
       if (!cachedClient) {
-        cachedClient = await createGatewayClient(config);
+        cachedClient = await createGatewayClient(config, {
+          productionSessionId: asString(process.env.MUSE_DESK_SESSION_ID),
+          ownerMessageId: asString(process.env.MUSE_DESK_OWNER_MESSAGE_ID),
+        });
       }
       return cachedClient;
     },

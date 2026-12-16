@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased] - Desk Canvas production control
+
+- Added `desk session watch` for production heartbeat, Pause, Resume after Canvas synchronization, Stop acknowledgement, and verified owner messages from the linked project room.
+- Added `desk session claim`, `pause`, and `complete` for handling natural-language owner requests once and replying as Desk.
+- Deploy alongside the Gateway production-session migration and rebuild or re-bootstrap the Desk CLI. Existing mock workspaces retain offline operation.
+
 ## [Unreleased] - Desk frames keyframe-only retry
 
 - Allow an explicit per-job Desk frames retry to use the selected start and end keyframes without inherited character references. No migration required.

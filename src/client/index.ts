@@ -6,12 +6,15 @@ import type { DeskGatewayClient } from "./types.js";
 export * from "./httpClient.js";
 export * from "./mockAdapter.js";
 export * from "./mockMedia.js";
+export * from "./productionTypes.js";
 export * from "./types.js";
 
 export interface CreateGatewayClientOptions {
   tokenOverride?: string;
   timeoutMs?: number;
   fetchImpl?: typeof fetch;
+  productionSessionId?: string;
+  ownerMessageId?: string;
   mockOptions?: Omit<MockAdapterOptions, "statePath">;
 }
 
@@ -39,5 +42,7 @@ export async function createGatewayClient(
     token,
     timeoutMs: options?.timeoutMs,
     fetchImpl: options?.fetchImpl,
+    productionSessionId: options?.productionSessionId,
+    ownerMessageId: options?.ownerMessageId,
   });
 }
