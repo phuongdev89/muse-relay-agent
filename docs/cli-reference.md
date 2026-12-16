@@ -519,6 +519,27 @@ desk retry --workspace <dir> --scene <sceneId> [--node <start|end|video>] \
 
 ---
 
+### `session`
+
+Use a session on an HTTP Gateway when Desk controls Canvas production. Run one watcher for the workspace and keep it attached while working.
+
+```bash
+desk session watch --workspace ./my-project --start
+desk session watch --workspace ./my-project --reconnect "$SESSION_ID"
+```
+
+The watcher emits JSON Lines. A `production` record includes `session_id` and a `production` object with `status`, `connected`, `expires_at`, `command_sequence`, and `group_id`. An `owner_message` record contains a server-verified instruction from the linked project room. Use `--group-id` with `--start` to select the project room explicitly. Reconnect keeps the original session and its room. The watcher syncs the latest Canvas before acknowledging Resume, acknowledges Stop, and then exits.
+
+Pass `MUSE_DESK_SESSION_ID` to each project production command. For work triggered by an owner message, also pass `MUSE_DESK_OWNER_MESSAGE_ID` to every resulting production command. Verify `active` before producing, and use the following commands to handle a message in order:
+
+```bash
+MUSE_DESK_SESSION_ID="$SESSION_ID" desk session claim --workspace ./my-project --message "$MESSAGE_ID"
+MUSE_DESK_SESSION_ID="$SESSION_ID" desk session pause --workspace ./my-project --message "$MESSAGE_ID"
+MUSE_DESK_SESSION_ID="$SESSION_ID" desk session complete --workspace ./my-project --message "$MESSAGE_ID" --text "$REPLY"
+```
+
+Only a successful claim permits processing. A claim with `can_produce: false` can receive a reply and cannot authorize a production mutation. The pause example applies to a clear request to halt production. Complete marks the message handled and can publish a single Desk reply. Paused sessions continue listening. Restarting or reconnecting the watcher does not itself restore production authority after a pause or heartbeat expiry.
+
 ### `group`
 
 Create, link, inspect, update, and message project collaboration rooms. Enforces neutral `"agent"` terminology (`forbidden_terminology` rejects `muse`, `bot`, `sibling`, `fleet`) and targeted `@Name` mention discipline.

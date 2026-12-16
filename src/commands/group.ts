@@ -329,10 +329,12 @@ async function handleGroupSend(argv: string[]): Promise<Record<string, unknown>>
   const refAssetIds = asStringArray(parsed.values["ref-asset"]);
   const client = await runtime.getClient();
 
+  const agentName = asString(process.env.MUSE_DESK_AGENT_NAME) ?? "Desk";
+  assertNeutralGroupCopy(agentName, "sender name");
   const payload = {
     content,
-    sender_kind: "owner" as const,
-    sender_name: "Owner",
+    sender_kind: "agent" as const,
+    sender_name: agentName,
     ...(refAssetIds.length > 0 ? { reference_asset_ids: refAssetIds } : {}),
   };
 

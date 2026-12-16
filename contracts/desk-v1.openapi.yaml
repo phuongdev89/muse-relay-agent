@@ -5,6 +5,9 @@ info:
   description: >
     Versioned management and media orchestration API (/api/desk/v1) for the
     standalone Desk local agent CLI and Muse Relay Studio web workspace.
+    A project using a production session requires X-Desk-Session on production
+    mutations. Actions on a claimed owner message also send X-Desk-Owner-Message
+    with the message ID.
 servers:
   - url: "{base_url}/api/desk/v1"
     description: Relay Desk Gateway v1
@@ -17,6 +20,7 @@ security:
 tags:
   - name: Capabilities
   - name: Projects
+  - name: Production
   - name: Storyboard
   - name: Jobs
   - name: Assets
@@ -140,6 +144,160 @@ paths:
           $ref: "#/components/responses/UnprocessableEntity"
         "429":
           $ref: "#/components/responses/RateLimited"
+        default:
+          $ref: "#/components/responses/ErrorDefault"
+
+  /projects/{id}/production/start:
+    parameters:
+      - $ref: "#/components/parameters/ProjectId"
+    post:
+      operationId: startDeskProduction
+      summary: Start a Desk production session
+      tags: [Production]
+      description: >
+        Reuse the same launch ID when retrying the same start request. Only one
+        Desk session may control a project. The optional group must be linked to
+        this project.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [launch_id]
+              properties:
+                launch_id: { type: string, format: uuid }
+                group_id: { type: string, format: uuid }
+      responses:
+        "200":
+          description: Session and first heartbeat challenge
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProductionHeartbeat"
+        default:
+          $ref: "#/components/responses/ErrorDefault"
+
+  /projects/{id}/production/heartbeat:
+    parameters:
+      - $ref: "#/components/parameters/ProjectId"
+    post:
+      operationId: heartbeatDeskProduction
+      summary: Echo the current challenge and receive pending control and owner messages
+      tags: [Production]
+      description: >
+        A challenge-free request is read-only and can recover a lost response.
+        A stale request may return the current challenge without applying an
+        acknowledgement or renewing authority. A pending Resume requires the
+        latest Canvas state revision. An acknowledgement for Stop ends the
+        session and returns a null challenge.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [session_id]
+              properties:
+                session_id: { type: string, format: uuid }
+                challenge: { type: string }
+                ack_command: { type: integer, minimum: 1 }
+                resume_revision: { type: integer, minimum: 0 }
+      responses:
+        "200":
+          description: Updated session with current challenge, pending control and inbox
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProductionHeartbeat"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        default:
+          $ref: "#/components/responses/ErrorDefault"
+
+  /projects/{id}/production/control:
+    parameters:
+      - $ref: "#/components/parameters/ProjectId"
+    post:
+      operationId: pauseDeskProduction
+      summary: Pause production in response to a claimed owner message
+      tags: [Production]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [session_id, action, message_id]
+              properties:
+                session_id: { type: string, format: uuid }
+                action: { const: pause }
+                message_id: { type: string, format: uuid }
+      responses:
+        "200":
+          description: Paused production state
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [production]
+                properties:
+                  production:
+                    $ref: "#/components/schemas/ProductionState"
+        default:
+          $ref: "#/components/responses/ErrorDefault"
+
+  /projects/{id}/production/messages/{messageId}/claim:
+    parameters:
+      - $ref: "#/components/parameters/ProjectId"
+      - $ref: "#/components/parameters/ProductionMessageId"
+      - $ref: "#/components/parameters/DeskSession"
+    post:
+      operationId: claimDeskOwnerMessage
+      summary: Claim the oldest available verified owner message once
+      tags: [Production]
+      responses:
+        "200":
+          description: Message assigned to the current session
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [message]
+                properties:
+                  message:
+                    $ref: "#/components/schemas/ProductionOwnerMessage"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        default:
+          $ref: "#/components/responses/ErrorDefault"
+
+  /projects/{id}/production/messages/{messageId}/complete:
+    parameters:
+      - $ref: "#/components/parameters/ProjectId"
+      - $ref: "#/components/parameters/ProductionMessageId"
+      - $ref: "#/components/parameters/DeskSession"
+    post:
+      operationId: completeDeskOwnerMessage
+      summary: Mark a claimed message handled and optionally reply as Desk
+      tags: [Production]
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                text: { type: string, minLength: 1, maxLength: 4000 }
+      responses:
+        "200":
+          description: Message completed
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [complete]
+                properties:
+                  complete: { const: true }
         default:
           $ref: "#/components/responses/ErrorDefault"
 
@@ -830,10 +988,9 @@ paths:
       operationId: postGroupMessage
       summary: Post a message to the group and route explicit @Name mentions
       description: >
-        Messages without a valid @Name mention are persisted in group history
-        without waking any agent. Only owner-level requests may use @all; agent
-        speakers are restricted to at most one @Name mention and are rejected if
-        they include @all.
+        Messages are authored as Desk. Messages without a valid @Name mention
+        are persisted without waking any agent. Desk may address one agent per
+        message and cannot use @all.
       tags: [Groups]
       parameters:
         - $ref: "#/components/parameters/IdempotencyKeyOptional"
@@ -844,7 +1001,7 @@ paths:
             schema:
               $ref: "#/components/schemas/PostGroupMessageRequest"
       responses:
-        "202":
+        "201":
           description: Message recorded in history and mention targets queued
           content:
             application/json:
@@ -875,6 +1032,17 @@ components:
       bearerFormat: opaque-token
 
   parameters:
+    ProductionMessageId:
+      name: messageId
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+    DeskSession:
+      name: X-Desk-Session
+      in: header
+      required: true
+      description: Current session ID bound to the bearer credential and project
+      schema: { type: string, format: uuid }
     ProjectId:
       name: id
       in: path
@@ -1010,6 +1178,51 @@ components:
             $ref: "#/components/schemas/Error"
 
   schemas:
+    ProductionState:
+      type: object
+      required: [status, connected, expires_at, command_sequence, group_id]
+      properties:
+        status:
+          type: string
+          enum: [idle, active, paused, disconnected, resume_pending, stop_pending, stopped]
+        connected: { type: boolean }
+        expires_at: { type: [string, "null"], format: date-time }
+        command_sequence: { type: integer, minimum: 0 }
+        group_id: { type: [string, "null"], format: uuid }
+
+    ProductionOwnerMessage:
+      type: object
+      required: [id, group_id, text, created_at, can_produce]
+      properties:
+        id: { type: string, format: uuid }
+        group_id: { type: string, format: uuid }
+        text: { type: string }
+        created_at: { type: string, format: date-time }
+        can_produce:
+          type: boolean
+          description: Whether production authorization was active when the owner sent the message
+
+    ProductionHeartbeat:
+      type: object
+      required: [production, session_id, challenge, commands, messages]
+      properties:
+        production:
+          $ref: "#/components/schemas/ProductionState"
+        session_id: { type: string, format: uuid }
+        challenge: { type: [string, "null"] }
+        commands:
+          type: array
+          items:
+            type: object
+            required: [sequence, action]
+            properties:
+              sequence: { type: integer, minimum: 1 }
+              action: { type: string, enum: [pause, resume, stop] }
+        messages:
+          type: array
+          items:
+            $ref: "#/components/schemas/ProductionOwnerMessage"
+
     OrchestratorMode:
       type: string
       enum: [desk, cinema_manager]
@@ -2080,38 +2293,27 @@ components:
 
     PostGroupMessageRequest:
       type: object
-      required: [content]
+      required: [text]
       properties:
-        content:
-          type: string
-          minLength: 1
-          maxLength: 4000
-        sender_kind:
-          $ref: "#/components/schemas/GroupMemberKind"
-          default: owner
-        sender_name:
-          type: string
-          default: Owner
+        text: { type: string, minLength: 1, maxLength: 4000 }
         reference_asset_ids:
           type: array
-          items:
-            type: string
+          maxItems: 4
+          items: { type: string, format: uuid }
 
     PostGroupMessageResponse:
       type: object
-      required: [message, woken_agents]
+      required: [id, group_id, sender_name, from_kind, message_ids, status, expires_at]
       properties:
-        message:
-          $ref: "#/components/schemas/GroupMessage"
-        woken_agents:
+        id: { type: string, format: uuid }
+        group_id: { type: string, format: uuid }
+        sender_name: { type: string }
+        from_kind: { const: openai }
+        message_ids:
           type: array
-          items:
-            type: string
-        replies:
-          type: array
-          description: Optional immediate agent replies when synchronous or simulated in mock mode
-          items:
-            $ref: "#/components/schemas/GroupMessage"
+          items: { type: string, format: uuid }
+        status: { type: string, enum: [pending, done] }
+        expires_at: { type: string, format: date-time }
 
     GroupMessagesPage:
       type: object
