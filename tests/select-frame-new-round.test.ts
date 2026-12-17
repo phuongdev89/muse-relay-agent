@@ -483,6 +483,7 @@ test(
           summary: "5s",
           targetDurationSeconds: 5,
           aspectRatio: "16:9",
+          studioType: "start_end_frames",
           museRecipients: [recipient],
           referenceFiles: [],
           createdAt: new Date().toISOString(),
@@ -490,6 +491,7 @@ test(
         const project = await client.createProject({
           name: "Live Round Test",
           topic: "Lantern bridge",
+          studio_type: "start_end_frames",
           muse_recipients: [recipient],
         });
         await reconcileProjectSnapshot(ws, project);

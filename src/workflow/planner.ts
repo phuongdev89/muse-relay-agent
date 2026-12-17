@@ -217,7 +217,10 @@ export async function planProject(
   );
   manifest = await readManifest(workspaceDir);
 
-  const sceneRefLimit = Math.max(0, capabilities.video.max_reference_assets);
+  const isIngredients = manifest.brief.studioType === "ingredients";
+  const sceneRefLimit = isIngredients
+    ? Math.min(3, Math.max(0, capabilities.video.max_reference_assets))
+    : Math.max(0, capabilities.video.max_reference_assets);
   const sceneRefIds = uploadedReferenceAssetIds.slice(0, sceneRefLimit);
 
   let scenes: StoryboardScene[];
@@ -692,6 +695,62 @@ function buildStoryboardAssetRefs(
   ];
 }
 
+function buildIngredientsEndingState(
+  role: SceneRole,
+  topic: string,
+  bodyBeatOrdinal: number,
+  sceneIndex: number,
+  totalScenes: number,
+): { endingState: string; stateChange: string } {
+  const beatTag = `Beat ${sceneIndex + 1}/${totalScenes}`;
+  switch (role) {
+    case "hook":
+      return {
+        endingState:
+          `End state: the subject pauses in a steady three-quarter profile leaning toward the focal centerpiece for "${topic}", ` +
+          "both hands framed near the primary prop while a medium close-up settles under crisp directional key light.",
+        stateChange: `${beatTag} (hook): locks gaze on foreground prop and holds opening stance`,
+      };
+    case "setup":
+      return {
+        endingState:
+          `End state: the subject completes the approach for "${topic}" and stands upright beside the workspace ` +
+          "with core props spaced evenly across the midground, framed waist-up under balanced fill lighting.",
+        stateChange: `${beatTag} (setup): completes approach and aligns core props in midground`,
+      };
+    case "body":
+      if (bodyBeatOrdinal === 1) {
+        return {
+          endingState:
+            `End state (progression step 1): the subject finishes placing the primary object cleanly onto its foreground mark for "${topic}", ` +
+            "shoulders angled inward while the camera completes a slow push-in and warm side lighting highlights the active surface.",
+          stateChange: `${beatTag} (body #1): places primary prop onto active foreground mark`,
+        };
+      }
+      if (bodyBeatOrdinal === 2) {
+        return {
+          endingState:
+            `End state (turning beat 2): the subject turns toward the transformed focal element for "${topic}" with lifted chin and extended hand, ` +
+            "the hero prop angled diagonally across center frame beneath sharper rim light and soft background depth.",
+          stateChange: `${beatTag} (body #2): pivots toward transformed element under rim light`,
+        };
+      }
+      return {
+        endingState:
+          `End state (climax beat ${bodyBeatOrdinal}): the subject holds peak posture steadying the hero prop at chest height for "${topic}", ` +
+          "secondary props resting motionless on the table while high-contrast key lighting frames the decisive beat.",
+        stateChange: `${beatTag} (body #${bodyBeatOrdinal}): reaches peak climax posture with hero prop steady`,
+      };
+    case "reward":
+      return {
+        endingState:
+          `End state: the subject rests in a calm, confident stance beside the finished result of "${topic}" centered cleanly in frame, ` +
+          "all props settled in place beneath steady warm golden hero lighting.",
+        stateChange: `${beatTag} (reward): settles into calm hero payoff pose with finished result centered`,
+      };
+  }
+}
+
 function buildDefaultScenes(
   manifest: ProjectManifest,
   durations: number[],
@@ -702,6 +761,7 @@ function buildDefaultScenes(
   const topic = manifest.brief.topic;
   const stylePrefix = manifest.brief.style ? `${manifest.brief.style}, ` : "";
   const total = durations.length;
+  const isIngredients = manifest.brief.studioType === "ingredients";
 
   const beatLabels: Record<SceneRole, string[]> = {
     hook: ["Opening Hook"],
@@ -715,12 +775,14 @@ function buildDefaultScenes(
     const role = roles[idx] ?? "body";
     const sceneId = `scene-${idx + 1}`;
     let name: string;
+    let bodyBeatOrdinal = 0;
     if (role === "body") {
       const options = beatLabels.body;
       name = options[bodyIndex % options.length]!;
       if (durations.filter((_, j) => roles[j] === "body").length > 1) {
         name = `${name} ${bodyIndex + 1}`;
       }
+      bodyBeatOrdinal = bodyIndex + 1;
       bodyIndex += 1;
     } else {
       name = beatLabels[role][0]!;
@@ -732,17 +794,29 @@ function buildDefaultScenes(
         ? editorialTrimNote
         : `Scene ${idx + 1} of ${total} (${role}) maintaining lighting and subject continuity.`;
 
+    const ingredientsEnding = isIngredients
+      ? buildIngredientsEndingState(role, topic, bodyBeatOrdinal, idx, total)
+      : null;
+
     return {
       id: sceneId,
       name,
       role,
       duration_seconds: duration,
       editorial_trim_notes: notes,
-      start_prompt: `${stylePrefix}Opening frame for ${name} (${role}): ${topic}.`,
-      end_prompt: `${stylePrefix}Closing frame for ${name} (${role}), advancing: ${topic}.`,
-      video_prompt: `${stylePrefix}Smooth cinematic motion for ${name} (${role}, ${duration}s): ${topic}.`,
+      start_prompt: isIngredients
+        ? `${stylePrefix}Single opening frame for ${name} (${role}): ${topic}. Lock character identity, wardrobe, lighting, and starting pose.`
+        : `${stylePrefix}Opening frame for ${name} (${role}): ${topic}.`,
+      end_prompt: isIngredients
+        ? ""
+        : `${stylePrefix}Closing frame for ${name} (${role}), advancing: ${topic}.`,
+      video_prompt: isIngredients
+        ? `${stylePrefix}Single opening frame motion for ${name} (${role}, ${duration}s): ${topic}. ${ingredientsEnding!.endingState}`
+        : `${stylePrefix}Smooth cinematic motion for ${name} (${role}, ${duration}s): ${topic}.`,
       scale_anchor_desc: `Keep primary subject proportions consistent with scene 1 across ${manifest.brief.aspectRatio} frame`,
-      state_change: `Beat ${idx + 1}/${total} progresses narrative arc (${role})`,
+      state_change: ingredientsEnding
+        ? ingredientsEnding.stateChange
+        : `Beat ${idx + 1}/${total} progresses narrative arc (${role})`,
       ...(refAssetIds.length > 0 ? { reference_asset_ids: refAssetIds } : {}),
     };
   });
@@ -845,7 +919,12 @@ function renderStoryboardMarkdown(
       "",
       `- **Start Frame:** ${scene.start_prompt}`,
       `- **Motion / Video:** ${scene.video_prompt}`,
-      `- **End Frame:** ${scene.end_prompt}`,
+      ...(scene.end_prompt ? [`- **End Frame:** ${scene.end_prompt}`] : []),
+      ...(scene.requires_external_first_last_frame || scene.external_service_note
+        ? [
+            `- **External First/Last Frame Required:** ${scene.external_service_note ?? "Cần dịch vụ ngoài hỗ trợ khóa first/last frame; không gửi ảnh đích cuối vào dịch vụ hiện tại."}`,
+          ]
+        : []),
       ...(scene.editorial_trim_notes ? [`- **Editorial Notes:** ${scene.editorial_trim_notes}`] : []),
       "",
     );
@@ -936,6 +1015,8 @@ export function manifestSceneToStoryboardScene(scene: ManifestScene): Storyboard
     video_prompt: scene.videoPrompt,
     ...(scene.scaleAnchorDesc !== undefined ? { scale_anchor_desc: scene.scaleAnchorDesc } : {}),
     ...(scene.stateChange !== undefined ? { state_change: scene.stateChange } : {}),
+    ...(scene.requiresExternalFirstLastFrame ? { requires_external_first_last_frame: true } : {}),
+    ...(scene.externalServiceNote ? { external_service_note: scene.externalServiceNote } : {}),
     reference_asset_ids: [...scene.referenceAssetIds],
   };
 }

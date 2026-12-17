@@ -276,8 +276,10 @@ export async function syncProjectSnapshot(
     () => undefined,
   );
   const requiredNodes = caps
-    ? getRequiredNodes(caps)
-    : (["start", "end", "video"] as NodeType[]);
+    ? getRequiredNodes(caps, undefined, undefined, manifest.brief.studioType)
+    : (manifest.brief.studioType === "ingredients"
+        ? (["start", "video"] as NodeType[])
+        : (["start", "end", "video"] as NodeType[]));
   manifest = await syncSceneStatuses(workspaceDir, requiredNodes);
 
   if (project.scenes.length > 0) {
@@ -531,6 +533,7 @@ export async function resumeProject(
       capabilities,
       options.keyframes,
       options.keyframesOnly,
+      synced.manifest.brief.studioType,
     );
     const jobs = Object.values(synced.manifest.jobs);
     const latest = synced.manifest.scenes.flatMap((s) =>
@@ -640,6 +643,7 @@ export async function resumeProject(
       capabilities,
       options.keyframes,
       options.keyframesOnly,
+      currentSynced.manifest.brief.studioType,
     );
     const finalJobs = Object.values(currentSynced.manifest.jobs);
     const latest = currentSynced.manifest.scenes.flatMap((s) =>
@@ -827,7 +831,12 @@ export async function retryScenes(
   }
 
   const capabilities = await withTransientRetry(() => client.getCapabilities());
-  const requiredNodes = getRequiredNodes(capabilities);
+  const requiredNodes = getRequiredNodes(
+    capabilities,
+    undefined,
+    undefined,
+    manifest.brief.studioType,
+  );
 
   // Check authoritative Relay job list BEFORE creating any new jobs
   const targetSceneSet = new Set(uniqueSceneIds);

@@ -526,7 +526,7 @@ test("buildCreateJobPayload selects frames (max 2, no character sheet) vs ingred
   assert.equal(framesPayload.video_mode, "frames");
   assert.deepEqual(framesPayload.reference_asset_ids, ["start-id", "end-id"]);
 
-  // 2. Ingredients: no start/end frames -> video_mode: "ingredients", max 5 refs
+  // 2. Ingredients: Desk payload boundary caps at 3 refs while non-desk provider keeps cap 5
   const ingPayload = buildCreateJobPayload(
     { ...baseManifest, brief: { ...baseManifest.brief, studioType: "ingredients" } },
     {
@@ -545,7 +545,31 @@ test("buildCreateJobPayload selects frames (max 2, no character sheet) vs ingred
     { video: { max_reference_assets: 6 } } as unknown as Parameters<typeof buildCreateJobPayload>[3],
   );
   assert.equal(ingPayload.video_mode, "ingredients");
-  assert.deepEqual(ingPayload.reference_asset_ids, ["r1", "r2", "r3", "r4", "r5"]);
+  assert.deepEqual(ingPayload.reference_asset_ids, ["r1", "r2", "r3"]);
+
+  const nonDeskIngPayload = buildCreateJobPayload(
+    {
+      ...baseManifest,
+      orchestrator: "cinema_manager",
+      brief: { ...baseManifest.brief, studioType: "ingredients" },
+    },
+    {
+      id: "scene-2",
+      index: 1,
+      name: "S2",
+      role: "body",
+      durationSeconds: 5,
+      startPrompt: "s",
+      endPrompt: "e",
+      videoPrompt: "v",
+      referenceAssetIds: ["r1", "r2", "r3", "r4", "r5", "r6"],
+      status: "planned",
+    },
+    "video",
+    { video: { max_reference_assets: 6 } } as unknown as Parameters<typeof buildCreateJobPayload>[3],
+  );
+  assert.equal(nonDeskIngPayload.video_mode, "ingredients");
+  assert.deepEqual(nonDeskIngPayload.reference_asset_ids, ["r1", "r2", "r3", "r4", "r5"]);
 
   // 3. invalid_params classification
   const fixable = classifyAndFixInvalidParams(
@@ -836,7 +860,7 @@ test("Ingredients selects ordered 4/10 refs from any scene node, and Start-End b
     updatedAt: new Date().toISOString(),
   };
 
-  // 1. Selecting 4/10 ordered refs + replacing one with another scene's node
+  // 1. Desk Ingredients caps ordered 4/10 refs at 3, while non-desk provider preserves 4/5
   const replacedFour = [selectedFour[0]!, "other-scene-node-id", selectedFour[2]!, selectedFour[3]!];
   const ingPayload = buildCreateJobPayload(
     manifest,
@@ -856,7 +880,27 @@ test("Ingredients selects ordered 4/10 refs from any scene node, and Start-End b
     { video: { max_reference_assets: 6 } } as unknown as Parameters<typeof buildCreateJobPayload>[3],
   );
   assert.equal(ingPayload.video_mode, "ingredients");
-  assert.deepEqual(ingPayload.reference_asset_ids, replacedFour);
+  assert.deepEqual(ingPayload.reference_asset_ids, replacedFour.slice(0, 3));
+
+  const providerIngPayload = buildCreateJobPayload(
+    { ...manifest, orchestrator: "cinema_manager" as const },
+    {
+      id: "scene-1",
+      index: 0,
+      name: "S1",
+      role: "hook",
+      durationSeconds: 5,
+      startPrompt: "s",
+      endPrompt: "e",
+      videoPrompt: "v",
+      referenceAssetIds: replacedFour,
+      status: "planned",
+    },
+    "video",
+    { video: { max_reference_assets: 6 } } as unknown as Parameters<typeof buildCreateJobPayload>[3],
+  );
+  assert.equal(providerIngPayload.video_mode, "ingredients");
+  assert.deepEqual(providerIngPayload.reference_asset_ids, replacedFour);
 
   // 2. Start-End Frames with missing End -> must throw (block dispatch)
   const startEndManifest = {

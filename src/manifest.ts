@@ -530,6 +530,8 @@ export async function reconcileStoryboard(
       editorialTrimNotes: scene.editorial_trim_notes,
       scaleAnchorDesc: scene.scale_anchor_desc,
       stateChange: scene.state_change,
+      ...(scene.requires_external_first_last_frame ? { requiresExternalFirstLastFrame: true } : {}),
+      ...(scene.external_service_note ? { externalServiceNote: scene.external_service_note } : {}),
       referenceAssetIds: scene.reference_asset_ids ?? prev?.referenceAssetIds ?? [],
       startImagePath: prev?.startImagePath,
       ...(prev?.startSelectedJobId ? { startSelectedJobId: prev.startSelectedJobId } : {}),
@@ -588,6 +590,12 @@ export async function reconcileSceneRevision(
         editorialTrimNotes: revision.scene.editorial_trim_notes,
         scaleAnchorDesc: revision.scene.scale_anchor_desc,
         stateChange: revision.scene.state_change,
+        ...(revision.scene.requires_external_first_last_frame
+          ? { requiresExternalFirstLastFrame: true }
+          : { requiresExternalFirstLastFrame: undefined }),
+        ...(revision.scene.external_service_note
+          ? { externalServiceNote: revision.scene.external_service_note }
+          : { externalServiceNote: undefined }),
         referenceAssetIds: revision.scene.reference_asset_ids ?? [],
       };
     });

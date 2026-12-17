@@ -114,6 +114,8 @@ interface RelayScene {
   videoPrompt?: string;
   scaleAnchorDesc?: string;
   stateChange?: string;
+  requiresExternalFirstLastFrame?: boolean;
+  externalServiceNote?: string;
   referenceAssetIds?: string[];
   startFrame?: {
     prompt?: string;
@@ -1493,6 +1495,12 @@ function mapRelaySceneToStoryboardScene(
     ...(nonEmptyStr(scene.stateChange)
       ? { state_change: scene.stateChange }
       : {}),
+    ...(scene.requiresExternalFirstLastFrame === true
+      ? { requires_external_first_last_frame: true }
+      : {}),
+    ...(nonEmptyStr(scene.externalServiceNote)
+      ? { external_service_note: scene.externalServiceNote }
+      : {}),
     ...(Array.isArray(scene.referenceAssetIds)
       ? { reference_asset_ids: scene.referenceAssetIds }
       : {}),
@@ -1571,6 +1579,10 @@ function mapStoryboardSceneToRelay(scene: StoryboardScene): RelayScene {
     videoPrompt: scene.video_prompt,
     scaleAnchorDesc: scene.scale_anchor_desc ?? "",
     stateChange: scene.state_change ?? "",
+    ...(scene.requires_external_first_last_frame === true
+      ? { requiresExternalFirstLastFrame: true }
+      : {}),
+    ...(scene.external_service_note ? { externalServiceNote: scene.external_service_note } : {}),
     ...(Array.isArray(scene.reference_asset_ids)
       ? { referenceAssetIds: scene.reference_asset_ids }
       : {}),
