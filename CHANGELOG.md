@@ -1,5 +1,10 @@
 # Changelog
 
+## [Unreleased] - Mặc định Desk Ingredients & quy tắc kịch bản dịch vụ hiện tại
+
+- Mặc định `desk init` (`--studio-type`) sang `ingredients` khi không chỉ định, vẫn tôn trọng `--studio-type start_end_frames`.
+- Cập nhật `getRequiredNodes`, `buildCreateJobPayload`, `planProject` và hướng dẫn `skills/muse-desk/` cho luồng Ingredients: bỏ node `end` khỏi luồng mặc định, chặn biên payload Desk ở tối đa 3 ảnh (`1` ảnh đầu + tối đa `2` ảnh nhận diện nhân vật, không đưa ảnh đích cuối vào reference list; giữ trần provider chung `5`), không nuốt lỗi `reviseScene` khi đồng bộ ref trước khi dispatch `video`, sinh mô tả trạng thái kết thúc cụ thể theo từng cảnh/beat trong `video_prompt` mặc định, và hỗ trợ đánh dấu `requires_external_first_last_frame` / `external_service_note` cho cảnh bắt buộc khớp khung cuối qua dịch vụ ngoài.
+
 ## [Unreleased] - Desk Canvas production control
 
 - Added `desk session watch` for production heartbeat, Pause, Resume after Canvas synchronization, Stop acknowledgement, and verified owner messages from the linked project room.

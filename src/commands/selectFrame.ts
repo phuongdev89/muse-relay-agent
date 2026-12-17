@@ -245,7 +245,11 @@ export async function runSelectFrameCommand(argv: string[]): Promise<Record<stri
   });
 
   const caps = await withTransientRetry(() => client.getCapabilities()).catch(() => undefined);
-  const requiredNodes = caps ? getRequiredNodes(caps) : (["start", "end", "video"] as NodeType[]);
+  const requiredNodes = caps
+    ? getRequiredNodes(caps, undefined, undefined, manifest.brief.studioType)
+    : (manifest.brief.studioType === "ingredients"
+        ? (["start", "video"] as NodeType[])
+        : (["start", "end", "video"] as NodeType[]));
   await syncSceneStatuses(workspaceDir, requiredNodes);
 
   return {

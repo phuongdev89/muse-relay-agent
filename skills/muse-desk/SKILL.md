@@ -94,7 +94,7 @@ If `$DESK_BIN capabilities` fails due to connection refused on `http://localhost
 
 ### Step 2: Initialize Workspace (`desk init`)
 
-Create the local workspace (`refs/`, `storyboard/`, `assets/`, `audio/`, `edit/`, `exports/`, `project.json`) and register the remote project (`orchestrator: "desk"`):
+Create the local workspace (`refs/`, `storyboard/`, `assets/`, `audio/`, `edit/`, `exports/`, `project.json`) and register the remote project (`orchestrator: "desk"`, defaulting to `ingredients` mode unless `--studio-type start_end_frames` is explicitly requested):
 
 ```bash
 desk init \
@@ -111,6 +111,7 @@ desk init \
 Set `MUSE_DESK_AGENT_NAME` and `MUSE_DESK_AGENT_MODEL` in the environment for `desk init` using the actual host and model of the agent running this production. For example, use `MUSE_DESK_AGENT_NAME=Antigravity MUSE_DESK_AGENT_MODEL="Gemini Hydrogen 4 Low"` only when this is the current agent and model. Omit each value that the runtime cannot confirm.
 
 Useful flags:
+- `--studio-type <ingredients|start_end_frames>`: defaults to `ingredients` (recommended for the current video service). Pass `--studio-type start_end_frames` only when explicitly targeting a workflow/provider with true first/last frame locking.
 - `--ref <file>`: repeat for multiple reference images; files are copied into `refs/` with workspace-relative paths saved in `project.json`. **Mandatory for multi-scene projects with recurring characters or environments (≥ 2 scenes):** provide a reference before producing the scene images. Reuse approved material or follow Step 2A to request a new reference from an image agent.
 - `--recipient <uuid>`: repeat to assign Relay production agent recipient UUIDs (`muse_recipients`) at project creation.
 - `--openai-agent-id <uuid>`: optional Relay OpenAI collaborator agent UUID (`openai_agent_id`).
@@ -207,7 +208,13 @@ Use `--asset <assetId>` for an approved image already uploaded to the same proje
 
 Lock screen direction (`screen_direction`: `left-to-right` | `right-to-left` | `vertical-up`) and relative character positions (`chaser` always behind along the motion axis, `runner` always ahead) consistently across `storyboard/storyboard.json`, `storyboard/characters.md`, `start_prompt`, `end_prompt`, and `video_prompt` to prevent 180°-rule axis breaks.
 
-**Prompt hygiene for `start_prompt`, `end_prompt`, and `video_prompt`:**
+**Prompt hygiene & Current Video Service Reference Rules (`ingredients` default):**
+- **Single opening image + max 1–2 identity angles:** The current video service does not lock start/end keyframes (two start/end images are treated as mixed references). For every scene on the current service:
+  1. Supply **exactly 1 opening image** (`start` / primary frame anchor) per scene.
+  2. When character face/silhouette consistency is needed, add **at most 1–2 additional images of the same character from other angles** (never more than 3 total for this workflow).
+  3. **NEVER include an end-target frame** in `reference_asset_ids` or video job references.
+  4. Describe the **exact target ending state in rich detail inside `video_prompt`** (final pose, prop placement, camera endpoint, lighting state) so the model progresses cleanly from the single opening image.
+  5. **Strict end-frame matching exception:** If a scene strictly requires locking an exact last frame, set `"requires_external_first_last_frame": true` with `"external_service_note"` in `--scenes-file` (and report it clearly to the owner) so the owner routes that scene to an external service that supports true first/last frame locking. Do **not** auto-send an end frame to the current service.
 - Strip internal labels or planning codes (such as `Zone S1`, `Zone S2`, or internal shot tags) so models never render them as text or props.
 - Describe **positively** what IS in the frame (subjects, wardrobe, materials, lighting, action, camera framing).
 - Avoid negative phrases like `"no signs"`, `"no cordless drill"`, `"no text"`, or `"without ..."` — diffusion and video models often render the negated object instead of omitting it.

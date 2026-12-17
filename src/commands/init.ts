@@ -85,7 +85,7 @@ export async function runInitCommand(argv: string[]): Promise<Record<string, unk
   if (runtime.flags.help) {
     return {
       usage:
-        "desk init --workspace <dir> --title <title> [--topic <topic>] [--brief <summary>] [--duration 40] [--aspect-ratio 16:9] [--style <style>] [--ref <file>...] [--recipient <uuid>...] [--openai-agent-id <uuid>] [--orchestrator <desk|cinema_manager>] [--group [name]] [--no-remote] [--overwrite]\n" +
+        "desk init --workspace <dir> --title <title> [--topic <topic>] [--brief <summary>] [--duration 40] [--aspect-ratio 16:9] [--studio-type <ingredients|start_end_frames>] [--style <style>] [--ref <file>...] [--recipient <uuid>...] [--openai-agent-id <uuid>] [--orchestrator <desk|cinema_manager>] [--group [name]] [--no-remote] [--overwrite]\n" +
         "desk init --workspace <dir> --project-id <id>",
     };
   }
@@ -105,7 +105,7 @@ export async function runInitCommand(argv: string[]): Promise<Record<string, unk
     return attachExistingProject(runtime, projectId);
   }
 
-  const studioTypeRaw = asString(parsed.values["studio-type"]) ?? "start_end_frames";
+  const studioTypeRaw = asString(parsed.values["studio-type"]) ?? "ingredients";
   if (studioTypeRaw !== "start_end_frames" && studioTypeRaw !== "ingredients") {
     throw new CliError(
       "invalid_studio_type",

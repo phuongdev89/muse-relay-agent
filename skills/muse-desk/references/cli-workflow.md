@@ -30,18 +30,21 @@ Detailed payload shapes, `--scenes-file` format, JSON response fields, and recov
       "editorial_trim_notes": "Open on wide bamboo mist, cut on lantern glow",
       "start_prompt": "Wide shot of misty bamboo forest at dusk, small red fox beside mossy stones",
       "end_prompt": "Warm amber paper lantern floating beside the surprised red fox",
-      "video_prompt": "Slow dolly in through drifting mist as warm amber lantern descends beside the young fox",
+      "video_prompt": "Slow dolly in through drifting mist as warm amber lantern descends beside the young fox, ending with the fox seated facing the hovering lantern at chest height in warm golden rim light",
       "scale_anchor_desc": "Lantern is half the height of the fox",
-      "state_change": "Lighting shifts from cool blue dusk to warm amber glow"
+      "state_change": "Lighting shifts from cool blue dusk to warm amber glow",
+      "requires_external_first_last_frame": false,
+      "external_service_note": "Optional: set true + describe reason if this scene must strictly lock an external end frame"
     }
   ]
 }
 ```
 
-Validation rules enforced by `planProject`:
+Validation & script authoring rules:
 - Every `scene.duration_seconds` must exist in `capabilities.video.supported_durations_seconds`.
 - `role` must be one of `"hook"`, `"setup"`, `"body"`, `"reward"`.
-- If `reference_asset_ids` is omitted on a scene, `desk plan` attaches uploaded `refs/*` asset IDs up to `capabilities.video.max_reference_assets`.
+- **Default `ingredients` reference discipline (current video service):** provide **1 opening image** per scene + **at most 2 same-character angle references** when needed for identity lock. **Never** put an end-target image into `reference_asset_ids`, and describe the target end state thoroughly in `video_prompt`. For any scene that strictly requires exact end-frame matching, set `"requires_external_first_last_frame": true` and `"external_service_note"` so the owner knows to run that scene on an external first/last-frame service.
+- If `reference_asset_ids` is omitted on a scene, `desk plan` attaches uploaded `refs/*` asset IDs (up to `3` in `ingredients` mode, or `capabilities.video.max_reference_assets` otherwise).
 - `assets[].uses_character_ref` (`usesCharacterRef` on Canvas/API): asset nodes (`asset_k`) inherit the `root` character reference **only** when `uses_character_ref` (`usesCharacterRef`) is `true`. Set `uses_character_ref: false` for standalone products, props, or backgrounds unless the character must appear in that asset. Direct `character_* -> asset_k` Canvas edges always apply regardless of `uses_character_ref`.
 
 ### Canvas Multi-Character Nodes, Scoped Deduplication & Frames Limits
@@ -81,7 +84,7 @@ Check `quality_tier`, `qa_mode`, `image_count`, `video_count`, `quality_requirem
 |---|---|---|
 | `scripts/bootstrap.sh` | `ok`, `deskBin`, `pathReady`, `configPath`, `credentialsPath`, `needsCredential`, `needsRelayUrl`, `credentialsPermissionsOk` | `ok: true`, `deskBin` non-empty, `credentialsPermissionsOk: true`; if `needsCredential: true`, ask user to fill token into `credentialsPath` (or set `MUSE_DESK_TOKEN`) |
 | `desk capabilities` | `capabilities.video.enabled`, `capabilities.video.supported_durations_seconds`, `capabilities.video.supports_start_end_frames`, `capabilities.supports_character_reference`, `capabilities.quality_presets`, `capabilities.groups_enabled` | `enabled: true`, array of supported seconds (e.g. `[4, 5, 6, 8]`), `quality_presets` (`fast`, `balanced`, `strict`) with live distinct agent counts & `strict` reachability |
-| `desk init` | `ok`, `projectId`, `webUrl`, `orchestrator`, `referenceFiles` | `ok: true`, `orchestrator: "desk"`, `projectId` non-null (unless `--no-remote`) |
+| `desk init` | `ok`, `projectId`, `webUrl`, `orchestrator`, `studio_type`, `referenceFiles` | `ok: true`, `orchestrator: "desk"`, `studio_type: "ingredients"` by default (or `"start_end_frames"` when explicitly requested), `projectId` non-null (unless `--no-remote`) |
 | `desk character-reference` | `ok`, `project_id`, `asset_id`, `prompt`, `state_revision` | Operates only on the default character node (max 2 refs); complete Quality Selection Gate before `--prompt` generation (not needed for `--file`/`--asset`/`--prompt-only`/`--clear`) |
 | `desk project-config` | `ok`, `quality_tier`, `qa_mode`, `image_count`, `video_count`, `quality_requirements`, `thresholdReachable`, `appliedScenes`, `skippedApprovedScenes` | `ok: true`, `thresholdReachable: true`; if `false` or Gateway rejects preset, report shortfall/error and wait without downgrading |
 | `desk plan` | `ok`, `storyboardRevision`, `totalDurationSeconds`, `scenes[]`, `storyboardFiles` | `storyboardRevision >= 1`, `scenes.length` matches split, `storyboard/*` paths written |

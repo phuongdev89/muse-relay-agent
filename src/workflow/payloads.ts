@@ -143,7 +143,13 @@ export function buildCreateJobPayload(
     const studioType = manifest.brief.studioType ?? "start_end_frames";
     if (studioType === "ingredients") {
       videoMode = "ingredients";
+      const startAsset = findVerifiedSceneAssetId(manifest, scene.id, scene.startImagePath);
+      const endAsset = findVerifiedSceneAssetId(manifest, scene.id, scene.endImagePath);
+      if (startAsset && startAsset !== endAsset) {
+        candidateRefs.push(startAsset);
+      }
       for (const refId of scene.referenceAssetIds) {
+        if (endAsset && refId === endAsset) continue;
         if (!candidateRefs.includes(refId)) candidateRefs.push(refId);
       }
     } else {
@@ -180,7 +186,12 @@ export function buildCreateJobPayload(
     }
   }
 
-  const effectiveMax = isVideo ? (videoMode === "frames" ? 2 : Math.min(maxRefs, 5)) : maxRefs;
+  const ingredientsCap = manifest.orchestrator === "desk" ? 3 : 5;
+  const effectiveMax = isVideo
+    ? videoMode === "frames"
+      ? 2
+      : Math.min(maxRefs, ingredientsCap)
+    : maxRefs;
   const referenceAssetIds = candidateRefs.slice(0, Math.max(0, effectiveMax));
 
   const prompt =

@@ -14,8 +14,10 @@ import type {
   ManifestScene,
   NodeType,
   ProjectManifest,
+  StudioType,
 } from "../types.js";
 import { downloadVerifyAndRegisterAsset } from "./mediaVerify.js";
+import { reviseScene } from "./planner.js";
 import {
   buildCreateJobPayload,
   resolveNodeTargetCount,
@@ -101,15 +103,36 @@ export function getRequiredNodes(
   capabilities: GatewayCapabilities,
   keyframes?: boolean,
   keyframesOnly?: boolean,
+  studioType?: StudioType,
 ): NodeType[] {
   if (keyframesOnly) {
-    return ["start", "end"];
+    return studioType === "ingredients" ? ["start"] : ["start", "end"];
+  }
+  if (studioType === "ingredients") {
+    if (keyframes === false || !capabilities.video.supports_start_end_frames) {
+      return ["video"];
+    }
+    return ["start", "video"];
   }
   const useStartEnd =
     keyframes !== undefined
       ? keyframes
       : Boolean(capabilities.video.supports_start_end_frames);
   return useStartEnd ? ["start", "end", "video"] : ["video"];
+}
+
+function isIngredientStartOptional(
+  manifest: ProjectManifest,
+  scene: ManifestScene,
+  keyframes?: boolean,
+): boolean {
+  return (
+    manifest.brief.studioType === "ingredients" &&
+    keyframes !== true &&
+    !scene.startImagePath &&
+    scene.referenceAssetIds.length > 0 &&
+    !getLatestJobForNode(manifest, scene.id, "start")
+  );
 }
 
 /** Returns true when received candidates strictly exceed 2/3 of expected count. */
@@ -239,6 +262,7 @@ export async function dispatchAndPollSceneJobs(
     capabilities,
     options.keyframes,
     options.keyframesOnly,
+    manifest.brief.studioType,
   );
   const pollIntervalMs = Math.max(
     50,
@@ -350,6 +374,13 @@ export async function dispatchAndPollSceneJobs(
           continue;
         }
 
+        if (
+          nodeType === "start" &&
+          isIngredientStartOptional(manifest, scene, options.keyframes)
+        ) {
+          continue;
+        }
+
         if (nodeType === "end" && manifest.brief.studioType !== "ingredients" &&
             !isNodeLocallyVerified(manifest, scene, "start")) {
           continue;
@@ -359,7 +390,10 @@ export async function dispatchAndPollSceneJobs(
         if (nodeType === "video") {
           const prereqsReady = requiredNodes
             .filter((n) => n !== "video")
-            .every((prereq) => isNodeLocallyVerified(manifest, scene, prereq));
+            .every((prereq) =>
+              (prereq === "start" && isIngredientStartOptional(manifest, scene, options.keyframes)) ||
+              isNodeLocallyVerified(manifest, scene, prereq),
+            );
           if (!prereqsReady) {
             continue;
           }
@@ -367,12 +401,49 @@ export async function dispatchAndPollSceneJobs(
 
         if (nodeType !== "video" && frameReviewPending) continue;
 
+        let dispatchManifest = manifest;
+        let dispatchScene = scene;
+        if (
+          nodeType === "video" &&
+          manifest.brief.studioType === "ingredients" &&
+          scene.startImagePath &&
+          typeof client.reviseScene === "function"
+        ) {
+          const startAssetId = Object.values(manifest.assets).find(
+            (a) => a.sceneId === scene.id && a.relativePath === scene.startImagePath && a.verified,
+          )?.assetId;
+          const endAssetId = scene.endImagePath
+            ? Object.values(manifest.assets).find(
+                (a) => a.sceneId === scene.id && a.relativePath === scene.endImagePath && a.verified,
+              )?.assetId
+            : undefined;
+          const needsDeskRefSync =
+            Boolean(startAssetId) &&
+            (!scene.referenceAssetIds.includes(startAssetId!) ||
+              scene.referenceAssetIds.length > 3 ||
+              (Boolean(endAssetId) && scene.referenceAssetIds.includes(endAssetId!)));
+          if (startAssetId && needsDeskRefSync) {
+            const nextRefs = [
+              startAssetId,
+              ...scene.referenceAssetIds.filter((id) => id !== startAssetId && id !== endAssetId).slice(0, 2),
+            ];
+            const revised = await reviseScene({
+              workspaceDir,
+              client,
+              sceneId: scene.id,
+              reference_asset_ids: nextRefs,
+            });
+            dispatchManifest = revised.manifest;
+            dispatchScene = dispatchManifest.scenes.find((s) => s.id === scene.id) ?? scene;
+          }
+        }
+
         const job = await dispatchSingleNodeJob({
           workspaceDir,
           client,
           projectId,
-          manifest,
-          scene,
+          manifest: dispatchManifest,
+          scene: dispatchScene,
           nodeType,
           capabilities,
           maxCreateRetries: options.maxCreateRetries,

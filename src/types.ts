@@ -110,6 +110,8 @@ export interface ManifestScene {
   editorialTrimNotes?: string;
   scaleAnchorDesc?: string;
   stateChange?: string;
+  requiresExternalFirstLastFrame?: boolean;
+  externalServiceNote?: string;
   referenceAssetIds: string[];
   /** Local relative path for start keyframe (e.g. `assets/scene-1/start.png`) */
   startImagePath?: string;
@@ -354,6 +356,8 @@ export interface StoryboardScene {
   scale_anchor_desc?: string;
   screen_direction?: string;
   state_change?: string;
+  requires_external_first_last_frame?: boolean;
+  external_service_note?: string;
   reference_asset_ids?: string[];
   start_frame?: {
     asset_id?: string | null;

@@ -115,6 +115,8 @@ test("Phase 2 CLI end-to-end 40s 5-scene production with refs, group, FFmpeg/ffp
       "16:9",
       "--style",
       "stylized 3D animation",
+      "--studio-type",
+      "start_end_frames",
       "--ref",
       refFile,
       "--group",
