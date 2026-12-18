@@ -92,6 +92,42 @@ If `$DESK_BIN capabilities` fails due to connection refused on `http://localhost
 
 ---
 
+### Step 1B: Entry Mode Selection (`/muse-desk` vs `/muse-desk <prompt>`)
+
+- **When invoked with a prompt (`/muse-desk <prompt>`):** keep the direct flow—proceed to Step 2 (`desk init` for a new project, or attach/resume if the prompt explicitly names an existing project ID or workspace).
+- **When invoked without a prompt (`/muse-desk` with empty arguments):** ask the user to choose one of two options before creating anything:
+  1. **Tạo project mới (Create a new project)** — ask for the brief/prompt and proceed to Step 2 (`desk init`).
+  2. **Tiếp tục project sẵn có (Continue an existing project)** — fetch the real project list accessible to the user:
+     ```bash
+     $DESK_BIN projects
+     ```
+     - **Empty list (`count === 0`):** inform the user that no accessible projects exist yet and offer to create a new project (Option 1).
+     - **Non-empty list:** display the projects as a numbered list showing `name`, `id`, `tool_id` (`ingredients` / `cinemaflow`), `status`, `orchestrator`, `scene_count`, and `updated_at`, and ask the user to select one (by number, name, or `id`).
+     - **Invalid selection:** explain the invalid choice and re-prompt from the same list.
+     - **Attach & sync the chosen project:** reuse its local workspace if one already exists for that `projectId`, or attach a workspace with:
+       ```bash
+       $DESK_BIN init --workspace <dir> --project-id <id>
+       $DESK_BIN status --workspace <dir> --sync
+       ```
+       If `init --project-id` fails because the project was deleted (`404` / `not_found`), inform the user, re-run `$DESK_BIN projects`, and let them pick another project or create a new one.
+     - Once synced, summarize the saved state (scenes, approved/pending nodes, active/failed jobs, `orchestrator`) and ask the user for their next instruction (or continue with `desk resume`).
+
+### Manual-to-Desk Handoff (Continuing a Manually Controlled Project)
+
+When a project was created or operated manually on the web Canvas (`orchestrator: "cinema_manager"`, `llm_managed: false`) and the owner wants Agent Desk to take over:
+
+1. **Attach read-only first** (safe even while manual jobs are running):
+   ```bash
+   $DESK_BIN init --workspace <dir> --project-id <id> --takeover
+   ```
+   `--takeover` calls `PATCH /projects/<id>` with `{"orchestrator": "desk"}` so Desk can approve frames, update config, and dispatch jobs on the **same project ID**.
+2. **Conditions when jobs are running:**
+   - If the web LLM Cinema Manager is actively running a turn (`manager.running === true`), `PATCH` returns `409 production_busy`. Ask the owner to pause/stop Manager on Canvas first, then re-run with `--takeover`.
+   - If standalone manual image/video jobs are running without an active Manager turn, `--takeover` succeeds and `$DESK_BIN status --workspace <dir> --sync` / `$DESK_BIN resume --workspace <dir>` reconciles and tracks those running jobs before dispatching new work.
+3. **Passing the next instruction:** the owner can either run `/muse-desk` -> choose **2 (Tiếp tục project sẵn có)** -> select the project -> type the next instruction, or directly tell Agent Desk *"Tiếp tục project `<id>` (hoặc `<tên>`) và làm `<yêu cầu tiếp theo>`"*.
+
+---
+
 ### Step 2: Initialize Workspace (`desk init`)
 
 Create the local workspace (`refs/`, `storyboard/`, `assets/`, `audio/`, `edit/`, `exports/`, `project.json`) and register the remote project (`orchestrator: "desk"`, defaulting to `ingredients` mode unless `--studio-type start_end_frames` is explicitly requested):

@@ -15,6 +15,7 @@ import {
   type GatewayGroup,
   type GatewayJob,
   type GatewayProject,
+  type GatewayProjectSummary,
   type GatewaySubTask,
   type GroupListResponse,
   type GroupMessage,
@@ -152,6 +153,7 @@ interface RelayScene {
 interface RelayProject {
   id: string;
   tool_id?: string;
+  scene_count?: number;
   name: string;
   description?: string;
   openai_agent_id?: string;
@@ -437,7 +439,7 @@ export class HttpDeskGatewayClient implements DeskGatewayClient, ProductionGatew
         supported_aspect_ratios: [...SUPPORTED_ASPECT_RATIOS],
         max_reference_assets: 4,
         max_file_size_mb: 100,
-        max_prompt_chars: 4000,
+        max_prompt_chars: 6000,
       },
       video: {
         enabled: media.includes("video"),
@@ -485,6 +487,37 @@ export class HttpDeskGatewayClient implements DeskGatewayClient, ProductionGatew
       { body: wireBody, idempotencyKey: key },
     );
     return mapRelayProject(res.project, this.originBase);
+  }
+
+  async listProjects(options?: { toolId?: string }): Promise<GatewayProjectSummary[]> {
+    const query = options?.toolId ? `?tool_id=${encodeURIComponent(options.toolId)}` : "";
+    const res = await this.requestJson<{ projects: RelayProject[] }>("GET", `/projects${query}`);
+    return (res.projects ?? []).map((project) => {
+      const mapped = mapRelayProject(project, this.originBase);
+      const rawToolId = project.tool_id === "ingredients" || project.tool_id === "cinemaflow"
+        ? project.tool_id
+        : mapped.studio_type === "ingredients"
+          ? "ingredients"
+          : "cinemaflow";
+      const sceneCount = typeof project.scene_count === "number"
+        ? project.scene_count
+        : mapped.scenes.length;
+      return {
+        id: mapped.id,
+        name: mapped.name,
+        description: mapped.description,
+        tool_id: rawToolId,
+        studio_type: mapped.studio_type ?? (rawToolId === "ingredients" ? "ingredients" : "start_end_frames"),
+        topic: mapped.topic,
+        scene_count: sceneCount,
+        status: mapped.status,
+        orchestrator: mapped.orchestrator,
+        state_revision: mapped.state_revision,
+        web_url: mapped.web_url,
+        created_at: mapped.created_at,
+        updated_at: mapped.updated_at,
+      };
+    });
   }
 
   async getProject(projectId: string): Promise<GatewayProject> {

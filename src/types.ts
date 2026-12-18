@@ -440,6 +440,22 @@ export interface GatewayProject {
   updated_at: string;
 }
 
+export interface GatewayProjectSummary {
+  id: string;
+  name: string;
+  description: string;
+  tool_id: string;
+  studio_type: StudioType;
+  topic: string;
+  scene_count: number;
+  status: ProjectStatus;
+  orchestrator: OrchestratorMode;
+  state_revision: number;
+  web_url: string;
+  created_at: string;
+  updated_at: string;
+}
+
 export interface PutStoryboardRequest {
   expected_revision: number;
   topic: string;

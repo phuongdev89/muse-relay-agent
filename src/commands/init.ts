@@ -79,6 +79,7 @@ export async function runInitCommand(argv: string[]): Promise<Record<string, unk
     "group-name": { type: "string" },
     "no-remote": { type: "boolean" },
     overwrite: { type: "boolean" },
+    takeover: { type: "boolean" },
   });
 
   const runtime = await buildCommandRuntime(parsed.values);
@@ -86,7 +87,7 @@ export async function runInitCommand(argv: string[]): Promise<Record<string, unk
     return {
       usage:
         "desk init --workspace <dir> --title <title> [--topic <topic>] [--brief <summary>] [--duration 40] [--aspect-ratio 16:9] [--studio-type <ingredients|start_end_frames>] [--style <style>] [--ref <file>...] [--recipient <uuid>...] [--openai-agent-id <uuid>] [--orchestrator <desk|cinema_manager>] [--group [name]] [--no-remote] [--overwrite]\n" +
-        "desk init --workspace <dir> --project-id <id>",
+        "desk init --workspace <dir> --project-id <id> [--takeover]",
     };
   }
 
@@ -102,7 +103,7 @@ export async function runInitCommand(argv: string[]): Promise<Record<string, unk
       }
     }
 
-    return attachExistingProject(runtime, projectId);
+    return attachExistingProject(runtime, projectId, Boolean(parsed.values.takeover));
   }
 
   const studioTypeRaw = asString(parsed.values["studio-type"]) ?? "ingredients";
@@ -378,6 +379,7 @@ export async function runInitCommand(argv: string[]): Promise<Record<string, unk
 async function attachExistingProject(
   runtime: Awaited<ReturnType<typeof buildCommandRuntime>>,
   projectId: string,
+  takeover = false,
 ): Promise<Record<string, unknown>> {
   const workspaceDir = runtime.flags.workspaceDir;
   const existing = await stat(getManifestPath(workspaceDir)).catch((err: NodeJS.ErrnoException) => {
@@ -423,6 +425,15 @@ async function attachExistingProject(
     newRefs.push(relativePath);
   }
 
+  let tookOver = false;
+  if (takeover && project.orchestrator !== "desk") {
+    const updated = await withTransientRetry(() =>
+      client.updateProject(projectId, { orchestrator: "desk" }),
+    );
+    await reconcileProjectSnapshot(workspaceDir, updated);
+    tookOver = true;
+  }
+
   const manifest = await readManifest(workspaceDir);
   manifest.brief.referenceFiles = [...new Set([...manifest.brief.referenceFiles, ...newRefs])];
   await writeManifest(workspaceDir, manifest);
@@ -438,5 +449,6 @@ async function attachExistingProject(
     referenceFiles: manifest.brief.referenceFiles,
     remoteCreated: false,
     attached: true,
+    ...(tookOver ? { tookOver: true } : {}),
   };
 }
