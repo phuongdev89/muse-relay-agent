@@ -13,6 +13,7 @@ import { runExportCommand } from "./commands/export.js";
 import { runGroupCommand } from "./commands/group.js";
 import { runInitCommand } from "./commands/init.js";
 import { runPlanCommand, runReviseCommand } from "./commands/plan.js";
+import { runProjectsCommand } from "./commands/projects.js";
 import { runSessionCommand } from "./commands/session.js";
 import { runSelectFrameCommand } from "./commands/selectFrame.js";
 import { runResumeCommand } from "./commands/resume.js";
@@ -49,7 +50,8 @@ function getTopLevelHelp(): Record<string, unknown> {
       "--help, -h",
     ],
     commands: {
-      init: "Initialize a local workspace for a new project (--title) or attach to an existing Relay project (--project-id)",
+      init: "Initialize a local workspace for a new project (--title) or attach to an existing Relay project (--project-id [--takeover])",
+      projects: "List accessible Relay studio projects (--tool-id, --studio-type)",
       plan: "Inspect capabilities, upload refs, write storyboard/*, and sync PUT /storyboard (--scenes-file, --force)",
       revise: "Revise one scene in an existing project (--scene, --start-prompt, --end-prompt, --video-prompt, --duration-seconds, --continuity-notes, --reference-asset-ids, --add-ref, --remove-ref, --clear-refs, --expected-revision)",
       status: "Show workspace manifest status, optionally --sync with Relay snapshot",
@@ -95,6 +97,9 @@ export async function runCli(argv: string[]): Promise<number> {
     switch (command) {
       case "init":
         data = await runInitCommand(commandArgs);
+        break;
+      case "projects":
+        data = await runProjectsCommand(commandArgs);
         break;
       case "plan":
         data = await runPlanCommand(commandArgs);

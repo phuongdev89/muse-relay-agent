@@ -13,6 +13,7 @@ import type {
   GatewayGroup,
   GatewayJob,
   GatewayProject,
+  GatewayProjectSummary,
   GroupListResponse,
   GroupMember,
   GroupMessage,
@@ -257,7 +258,7 @@ export class MockDeskGatewayClient implements DeskGatewayClient {
         supported_aspect_ratios: ["16:9", "9:16", "1:1", "4:5", "3:4"],
         max_reference_assets: 4,
         max_file_size_mb: 20,
-        max_prompt_chars: 4000,
+        max_prompt_chars: 6000,
       },
       video: {
         enabled: true,
@@ -403,6 +404,32 @@ export class MockDeskGatewayClient implements DeskGatewayClient {
       });
     }
     return structuredClone(project);
+  }
+
+  async listProjects(options?: { toolId?: string }): Promise<GatewayProjectSummary[]> {
+    const state = await this.loadState();
+    return Object.values(state.projects)
+      .map((entry) => {
+        const p = entry.project;
+        const toolId = p.studio_type === "ingredients" ? "ingredients" : "cinemaflow";
+        return {
+          id: p.id,
+          name: p.name,
+          description: p.description,
+          tool_id: toolId,
+          studio_type: p.studio_type ?? "start_end_frames",
+          topic: p.topic,
+          scene_count: p.scenes.length,
+          status: p.status,
+          orchestrator: p.orchestrator,
+          state_revision: p.state_revision,
+          web_url: p.web_url,
+          created_at: p.created_at,
+          updated_at: p.updated_at,
+        };
+      })
+      .filter((p) => !options?.toolId || p.tool_id === options.toolId)
+      .sort((a, b) => b.updated_at.localeCompare(a.updated_at));
   }
 
   async getProject(projectId: string): Promise<GatewayProject> {
@@ -759,10 +786,10 @@ export class MockDeskGatewayClient implements DeskGatewayClient {
       }
 
       const validatePrompt = (val: unknown, fieldName: string): string => {
-        if (typeof val !== "string" || val.trim().length === 0 || val.length > 4000) {
+        if (typeof val !== "string" || val.trim().length === 0 || val.length > 6000) {
           throw new GatewayError(400, {
             code: "invalid_prompt",
-            message: `${fieldName} must be a non-empty string (max 4000 chars)`,
+            message: `${fieldName} must be a non-empty string (max 6000 chars)`,
             retryable: false,
           });
         }
@@ -804,10 +831,10 @@ export class MockDeskGatewayClient implements DeskGatewayClient {
 
       let nextContinuityNotes: string | undefined;
       if (request.continuity_notes !== undefined) {
-        if (typeof request.continuity_notes !== "string" || request.continuity_notes.length > 4000) {
+        if (typeof request.continuity_notes !== "string" || request.continuity_notes.length > 6000) {
           throw new GatewayError(400, {
             code: "invalid_continuity_notes",
-            message: "continuity_notes must be a string (max 4000 chars)",
+            message: "continuity_notes must be a string (max 6000 chars)",
             retryable: false,
           });
         }

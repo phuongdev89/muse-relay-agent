@@ -12,6 +12,7 @@ import type {
   GatewayGroup,
   GatewayJob,
   GatewayProject,
+  GatewayProjectSummary,
   GroupListResponse,
   GroupMessagesPage,
   JobListResponse,
@@ -101,6 +102,8 @@ export interface DeskGatewayClient {
     request: CreateProjectRequest,
     idempotencyKey?: string,
   ): Promise<GatewayProject>;
+
+  listProjects?(options?: { toolId?: string }): Promise<GatewayProjectSummary[]>;
 
   getProject(projectId: string): Promise<GatewayProject>;
 
