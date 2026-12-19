@@ -589,6 +589,8 @@ export interface GatewayAsset {
   content_url: string;
   metadata?: Record<string, unknown>;
   created_at: string;
+  target_key?: string;
+  state_revision?: number;
 }
 
 export type CharacterReferenceRequest =
@@ -634,6 +636,7 @@ export interface UploadAssetRequest {
   sha256?: string;
   is_export?: boolean;
   content_base64: string;
+  target_key?: string;
   metadata?: Record<string, unknown>;
 }
 

@@ -727,6 +727,12 @@ paths:
       tags: [Assets]
       parameters:
         - $ref: "#/components/parameters/IdempotencyKeyOptional"
+        - name: X-Target-Key
+          in: header
+          required: false
+          description: Optional node target key (e.g., `<sceneIndex>:startFrame`, `<sceneIndex>:endFrame`, `character`, `asset_0`) to attach an uploaded reference image directly to a canvas node.
+          schema:
+            type: string
       requestBody:
         required: true
         content:

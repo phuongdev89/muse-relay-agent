@@ -1500,9 +1500,56 @@ export class MockDeskGatewayClient implements DeskGatewayClient {
     }
 
     const assetId = `asset_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
+    const targetKey = request.target_key?.trim() || undefined;
+    let targetSceneIndex: number | undefined;
+    let targetFrameNode: "startFrame" | "endFrame" | undefined;
+    if (targetKey) {
+      if (request.kind !== "reference") {
+        throw new GatewayError(400, {
+          code: "invalid_asset_kind",
+          message: "X-Target-Key requires kind 'reference'.",
+          retryable: false,
+        });
+      }
+      const match = /^(\d+):(startFrame|endFrame)$/.exec(targetKey);
+      if (!match) {
+        throw new GatewayError(400, {
+          code: "invalid_target_key",
+          message: `Invalid target_key '${targetKey}'. Expected '<sceneIndex>:startFrame' or '<sceneIndex>:endFrame'.`,
+          retryable: false,
+        });
+      }
+      targetSceneIndex = Number.parseInt(match[1]!, 10);
+      targetFrameNode = match[2] as "startFrame" | "endFrame";
+      if (!entry.project.scenes[targetSceneIndex]) {
+        throw new GatewayError(404, {
+          code: "scene_not_found",
+          message: `Scene index ${targetSceneIndex} not found in project '${projectId}'.`,
+          retryable: false,
+        });
+      }
+    }
+
     await this.writeBlob(assetId, bytes);
 
     const now = new Date().toISOString();
+    let stateRevision: number | undefined;
+    if (targetKey && targetSceneIndex !== undefined && targetFrameNode) {
+      const targetScene = entry.project.scenes[targetSceneIndex]!;
+      const frameRef = {
+        asset_id: assetId,
+        file_path: `gw://${assetId}/${request.filename}`,
+      };
+      if (targetFrameNode === "startFrame") {
+        targetScene.start_frame = frameRef;
+      } else {
+        targetScene.end_frame = frameRef;
+      }
+      entry.project.state_revision += 1;
+      entry.project.updated_at = now;
+      stateRevision = entry.project.state_revision;
+    }
+
     const asset: GatewayAsset = {
       id: assetId,
       project_id: projectId,
@@ -1517,6 +1564,8 @@ export class MockDeskGatewayClient implements DeskGatewayClient {
       content_url: `/api/desk/v1/projects/${projectId}/assets/${assetId}/content`,
       metadata: request.metadata,
       created_at: now,
+      ...(targetKey ? { target_key: targetKey } : {}),
+      ...(stateRevision !== undefined ? { state_revision: stateRevision } : {}),
     };
 
     entry.assets[assetId] = asset;

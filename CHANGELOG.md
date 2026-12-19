@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.1] - 2026-12-20
+
+- Added `desk attach-asset --workspace <dir> --scene <Sxx> --file <path> [--node start|video|end]` to upload and attach a local image directly to a single scene node without leaking it to other scenes or triggering `reference_asset_limit_exceeded` on global refs.
+- Forwarded `X-Target-Key` in `HttpDeskGatewayClient.uploadAsset` and added `target_key` handling in `MockDeskGatewayClient.uploadAsset` and `contracts/desk-v1.openapi.yaml`.
+- Updated `docs/cli-reference.md` and added `tests/desk-attach-asset.test.ts`.
+- Bumped `muse-relay-agent` to `0.1.1`.
+
 ## [Unreleased] - Mặc định Desk Ingredients & quy tắc kịch bản dịch vụ hiện tại
 
 - Mặc định `desk init` (`--studio-type`) sang `ingredients` khi không chỉ định, vẫn tôn trọng `--studio-type start_end_frames`.

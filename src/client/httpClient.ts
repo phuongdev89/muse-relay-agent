@@ -267,6 +267,8 @@ interface RelayAsset {
   created_at: string;
   size_bytes: number;
   sha256: string | null;
+  target_key?: string;
+  state_revision?: number;
 }
 
 interface RelayGroup {
@@ -940,6 +942,9 @@ export class HttpDeskGatewayClient implements DeskGatewayClient, ProductionGatew
     }
     if (request.scene_id) {
       headers["X-Scene-Id"] = request.scene_id;
+    }
+    if (request.target_key) {
+      headers["X-Target-Key"] = request.target_key;
     }
 
     const response = await this.executeFetch(
@@ -1758,6 +1763,8 @@ function mapRelayAsset(asset: RelayAsset, projectId: string): GatewayAsset {
     is_export: asset.kind === "export",
     content_url: `/api/desk/v1/projects/${encodeURIComponent(projectId)}/assets/${encodeURIComponent(asset.id)}`,
     created_at: asset.created_at,
+    ...(asset.target_key !== undefined ? { target_key: asset.target_key } : {}),
+    ...(asset.state_revision !== undefined ? { state_revision: asset.state_revision } : {}),
   };
 }
 

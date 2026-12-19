@@ -285,6 +285,18 @@ desk project-config --workspace <dir> [--quality-tier <fast|balanced|strict>] [-
 - Project-wide updates call `PATCH /api/desk/v1/projects/{id}/config` **before** updating `project.json` so Gateway validation errors (`invalid_quality_tier`, `invalid_qa_mode`, `cinema_manager_controls_production`) leave the local manifest untouched.
 - `--scene` and `--from-scene` only accept `--image-count` and `--video-count`.
 
+### `attach-asset`
+
+Upload a local image (`PNG`, `JPEG`, or `WebP`) and attach it directly to a single scene node (`start`, `end`, or `video` reference) without broadcasting it to other scenes.
+
+```bash
+desk attach-asset --workspace <dir> --scene <Sxx> --file <path> [--node start|video|end]
+```
+
+- `--node` defaults to `start`.
+- For `start` or `end`, uploads with `X-Target-Key: <sceneIndex>:startFrame` (or `endFrame`), stores the local copy outside `refs/`, and marks that scene's start/end frame as verified so `desk resume` skips regenerating it and uses it as video input.
+- For `video` (supported in `ingredients` mode only), uploads the image as a scene reference and syncs `reference_asset_ids` on that scene (respecting `max_reference_assets`).
+
 ### `revise`
 
 Revise a single scene's prompts, duration, continuity notes, or reference assets in an existing project via `PATCH /api/desk/v1/projects/{id}/scenes/{sceneId}`. Only the target scene is updated; all other scenes, scene order, jobs, and existing media selections are preserved. `revise` never uploads local files, never sends a full storyboard `PUT`, and never auto-dispatches retry jobs (`nodesToRetry` is informational only).
