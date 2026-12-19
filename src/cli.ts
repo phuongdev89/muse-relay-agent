@@ -12,6 +12,7 @@ import { runProjectConfigCommand } from "./commands/projectConfig.js";
 import { runExportCommand } from "./commands/export.js";
 import { runGroupCommand } from "./commands/group.js";
 import { runInitCommand } from "./commands/init.js";
+import { runAttachAssetCommand } from "./commands/attachAsset.js";
 import { runPlanCommand, runReviseCommand } from "./commands/plan.js";
 import { runProjectsCommand } from "./commands/projects.js";
 import { runSessionCommand } from "./commands/session.js";
@@ -58,6 +59,7 @@ function getTopLevelHelp(): Record<string, unknown> {
       projects: "List accessible Relay studio projects (--tool-id, --studio-type)",
       plan: "Inspect capabilities, upload refs, write storyboard/*, and sync PUT /storyboard (--scenes-file, --force)",
       revise: "Revise one scene in an existing project (--scene, --start-prompt, --end-prompt, --video-prompt, --duration-seconds, --continuity-notes, --reference-asset-ids, --add-ref, --remove-ref, --clear-refs, --expected-revision)",
+      "attach-asset": "Upload and attach a local image directly to one scene node (--scene, --file, [--node start|video|end])",
       status: "Show workspace manifest status, optionally --sync with Relay snapshot",
       resume: "Recover crashed intents, sync Relay snapshot, dispatch/poll remaining scene jobs, download & verify assets (--sync-only, --poll-interval-ms, --timeout-ms, --quiet)",
       "character-reference": "Generate, attach, update prompt, or clear images in the canvas reference node",
@@ -111,6 +113,9 @@ export async function runCli(argv: string[]): Promise<number> {
         break;
       case "revise":
         data = await runReviseCommand(commandArgs);
+        break;
+      case "attach-asset":
+        data = await runAttachAssetCommand(commandArgs);
         break;
       case "status":
         data = await runStatusCommand(commandArgs);
