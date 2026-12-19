@@ -219,7 +219,7 @@ desk plan --workspace <dir> [--scenes-file <json>] [--force]
 
 | Flag | Default | Description |
 | --- | --- | --- |
-| `--scenes-file <json>` | — | Custom storyboard JSON file (array of scenes, `{ scenes: [...] }`, or `{ put_request: { scenes: [...] } }`). |
+| `--scenes-file <json>` | — | Custom storyboard JSON file (`cinemaflow-canvas-v2` exported from Canvas, array of scenes, `{ scenes: [...] }`, or `{ put_request: { scenes: [...] } }`). Run `desk sample` to print a template. |
 | `--force` | `false` | Required if `storyboardRevision > 0` to push a new revision. |
 
 **Output:**

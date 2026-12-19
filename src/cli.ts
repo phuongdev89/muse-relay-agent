@@ -19,7 +19,11 @@ import { runSelectFrameCommand } from "./commands/selectFrame.js";
 import { runResumeCommand } from "./commands/resume.js";
 import { runRetryCommand } from "./commands/retry.js";
 import { runStatusCommand } from "./commands/status.js";
-import { runCapabilitiesCommand, runConfigCommand } from "./commands/utility.js";
+import {
+  runCapabilitiesCommand,
+  runConfigCommand,
+  runSampleCommand,
+} from "./commands/utility.js";
 
 function splitCommandAndArgs(argv: string[]): {
   command: string | null;
@@ -64,6 +68,7 @@ function getTopLevelHelp(): Record<string, unknown> {
       session: "Watch production control and process verified owner messages: watch | claim | pause | complete",
       export: "Assemble timeline with FFmpeg, mix audio & subtitles, verify with ffprobe, write qa-report.json, and upload final.mp4 (--fps, --skip-upload)",
       capabilities: "Query Relay Gateway /capabilities",
+      sample: "Print sample storyboard/canvas JSON (--mode <ingredients|frames>, --format <v2|desk>)",
       config: "Inspect or update Desk configuration: show | set",
     },
   };
@@ -142,6 +147,9 @@ export async function runCli(argv: string[]): Promise<number> {
         break;
       case "capabilities":
         data = await runCapabilitiesCommand(commandArgs);
+        break;
+      case "sample":
+        data = await runSampleCommand(commandArgs);
         break;
       case "config": {
         const res = await runConfigCommand(commandArgs);

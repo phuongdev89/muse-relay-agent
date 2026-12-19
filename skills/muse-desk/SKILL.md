@@ -261,9 +261,10 @@ Run `desk plan` to inspect capabilities, upload `refs/*` (deduplicated by SHA-25
 desk plan --workspace ./my-project
 ```
 
-To supply custom scenes, continuity anchors, and prompts authored from the user's brief:
+To inspect a sample JSON template (either `cinemaflow-canvas-v2` or compact `desk` format) or supply custom scenes, continuity anchors, and prompts authored from the user's brief:
 
 ```bash
+desk sample --mode ingredients --format v2
 desk plan --workspace ./my-project --scenes-file ./scenes.json
 ```
 

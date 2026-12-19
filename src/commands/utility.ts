@@ -53,6 +53,183 @@ export async function runCapabilitiesCommand(
   return { capabilities };
 }
 
+export async function runSampleCommand(
+  argv: string[],
+): Promise<Record<string, unknown>> {
+  const parsed = parseCommandArgs(argv, {
+    mode: { type: "string" },
+    format: { type: "string" },
+  });
+  const runtime = await buildCommandRuntime(parsed.values);
+  if (runtime.flags.help) {
+    return {
+      usage: "desk sample [--mode <ingredients|frames>] [--format <v2|desk>]",
+    };
+  }
+
+  const rawMode = asString(parsed.values.mode) ?? "ingredients";
+  if (rawMode !== "ingredients" && rawMode !== "frames") {
+    throw new CliError(
+      "invalid_arguments",
+      `Invalid --mode '${rawMode}'; expected 'ingredients' or 'frames'.`,
+    );
+  }
+  const rawFormat = asString(parsed.values.format) ?? "v2";
+  if (rawFormat !== "v2" && rawFormat !== "desk") {
+    throw new CliError(
+      "invalid_arguments",
+      `Invalid --format '${rawFormat}'; expected 'v2' or 'desk'.`,
+    );
+  }
+
+  const isIngredients = rawMode === "ingredients";
+
+  if (rawFormat === "desk") {
+    return {
+      format: "desk",
+      mode: rawMode,
+      sample: {
+        category: "creative",
+        assets: [
+          {
+            id: "asset_0",
+            name: "Đĩa bánh pancake vàng ruộm",
+            kind: "product",
+            prompt:
+              "9:16 vertical studio culinary hero shot of a tall stack of golden fluffy artisan pancakes on a ceramic plate, warm soft daylight",
+            uses_character_ref: false,
+          },
+        ],
+        scenes: [
+          {
+            id: "S01",
+            name: "Gourmet pancake mở màn",
+            role: "hook",
+            duration_seconds: 5,
+            start_prompt:
+              "A masterfully prepared stack of golden fluffy pancakes on a modern ceramic plate, glistening butter melting on top, gourmet kitchen lighting",
+            ...(isIngredients
+              ? {}
+              : {
+                  end_prompt:
+                    "Warm amber maple syrup drizzled lavishly over the stack, gentle steam rising gracefully into the air",
+                }),
+            video_prompt:
+              "Rich golden maple syrup cascades down over the warm fluffy pancake stack in slow motion, studio culinary lighting, smooth locked-off camera shot",
+            scale_anchor_desc: "Đĩa bánh 18cm đặt giữa bàn gỗ sáng",
+            state_change: "Bơ tan nhẹ, siro óng ánh",
+          },
+        ],
+      },
+    };
+  }
+
+  return {
+    format: "cinemaflow-canvas-v2",
+    mode: rawMode,
+    sample: {
+      format: "cinemaflow-canvas-v2",
+      mode: rawMode,
+      project: {
+        name: "Golden Artisan Pancakes",
+        toolId: isIngredients ? "ingredients" : "cinemaflow",
+        topic: "Golden artisan pancakes, culinary perfection",
+        category: "creative",
+        sceneCount: 1,
+        aspectRatio: "9:16",
+        genCountPerNode: 1,
+        videoAspectRatio: "9:16",
+        videoGenCountPerNode: 1,
+        defaultVideoDuration: 5,
+        autoSequential: true,
+        autoReuseImages: false,
+      },
+      nodes: {
+        characters: [],
+        assets: [
+          {
+            id: "asset_0",
+            nameVi: "Đĩa bánh pancake vàng ruộm",
+            kind: "product",
+            prompt:
+              "9:16 vertical studio culinary hero shot of a tall stack of golden fluffy artisan pancakes on a ceramic plate, warm soft daylight",
+            usesCharacterRef: false,
+            candidates: [],
+            selected: null,
+          },
+        ],
+        scenes: [
+          isIngredients
+            ? {
+                id: "S01",
+                nameVi: "Gourmet pancake mở màn",
+                role: "hook",
+                durationSeconds: 5,
+                scaleAnchorDesc: "Đĩa bánh 18cm đặt giữa bàn gỗ sáng",
+                stateChange: "Bơ tan nhẹ, siro óng ánh",
+                editorialTrimNotes: "",
+                image: {
+                  objective: "Tạo khung hình nguyên liệu đĩa pancake vàng ruộm sắc nét",
+                  prompt:
+                    "A masterfully prepared stack of golden fluffy pancakes on a modern ceramic plate, glistening butter melting on top, gourmet kitchen lighting",
+                  candidates: [],
+                  selected: null,
+                  selectedImages: [],
+                },
+                video: {
+                  objective: "Chuyển động chậm rưới siro phong lên tháp bánh",
+                  prompt:
+                    "Rich golden maple syrup cascades down over the warm fluffy pancake stack in slow motion, studio culinary lighting, smooth locked-off camera shot",
+                  file_path: null,
+                  candidates: [],
+                },
+              }
+            : {
+                id: "S01",
+                nameVi: "Gourmet pancake mở màn",
+                role: "hook",
+                durationSeconds: 5,
+                scaleAnchorDesc: "Đĩa bánh 18cm đặt giữa bàn gỗ sáng",
+                stateChange: "Từ đĩa bánh khô sang rưới đầy siro phong",
+                editorialTrimNotes: "",
+                startImage: {
+                  prompt:
+                    "A masterfully prepared stack of golden fluffy pancakes on a modern ceramic plate, glistening butter melting on top, gourmet kitchen lighting",
+                  candidates: [],
+                  selected: null,
+                },
+                endImage: {
+                  prompt:
+                    "Warm amber maple syrup drizzled lavishly over the stack, gentle steam rising gracefully into the air",
+                  candidates: [],
+                  selected: null,
+                },
+                video: {
+                  prompt:
+                    "Rich golden maple syrup cascades down over the warm fluffy pancake stack in slow motion, studio culinary lighting, smooth locked-off camera shot",
+                  file_path: null,
+                  candidates: [],
+                },
+              },
+        ],
+        release: null,
+        timelinePreview: null,
+        positions: {},
+      },
+      edges: {
+        characterEdges: [],
+        imageEdges: isIngredients
+          ? [{ id: "img-asset0-s0", from: "asset_0", to: "start_0" }]
+          : [
+              { id: "img-asset0-s0", from: "asset_0", to: "start_0" },
+              { id: "img-se-0", from: "start_0", to: "end_0" },
+            ],
+        videoEdges: [],
+      },
+    },
+  };
+}
+
 export async function runConfigCommand(argv: string[]): Promise<{
   subcommand: string;
   data: Record<string, unknown>;

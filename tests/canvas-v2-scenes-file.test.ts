@@ -138,3 +138,50 @@ test("desk plan --scenes-file imports cinemaflow-canvas-v2 ingredients and frame
     await rm(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("desk sample returns cinemaflow-canvas-v2 and desk templates for ingredients and frames", async () => {
+  const { stdout: ingOut } = await execFileAsync(process.execPath, [
+    CLI_PATH,
+    "sample",
+    "--mode",
+    "ingredients",
+    "--format",
+    "v2",
+  ]);
+  const ing = JSON.parse(ingOut) as {
+    ok: boolean;
+    format: string;
+    mode: string;
+    sample: {
+      format: string;
+      mode: string;
+      nodes: { scenes: Array<{ image?: { prompt: string }; endImage?: unknown }> };
+    };
+  };
+  assert.equal(ing.ok, true);
+  assert.equal(ing.format, "cinemaflow-canvas-v2");
+  assert.equal(ing.mode, "ingredients");
+  assert.ok(ing.sample.nodes.scenes[0]?.image?.prompt);
+  assert.equal(ing.sample.nodes.scenes[0]?.endImage, undefined);
+
+  const { stdout: deskOut } = await execFileAsync(process.execPath, [
+    CLI_PATH,
+    "sample",
+    "--mode",
+    "frames",
+    "--format",
+    "desk",
+  ]);
+  const desk = JSON.parse(deskOut) as {
+    ok: boolean;
+    format: string;
+    mode: string;
+    sample: { scenes: Array<{ start_prompt: string; end_prompt?: string; video_prompt: string }> };
+  };
+  assert.equal(desk.ok, true);
+  assert.equal(desk.format, "desk");
+  assert.equal(desk.mode, "frames");
+  assert.ok(desk.sample.scenes[0]?.start_prompt);
+  assert.ok(desk.sample.scenes[0]?.end_prompt);
+  assert.ok(desk.sample.scenes[0]?.video_prompt);
+});
