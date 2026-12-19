@@ -822,6 +822,147 @@ function buildDefaultScenes(
   });
 }
 
+function normalizeCustomAssetRef(raw: unknown, idx: number): StoryboardAssetRef {
+  const a = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
+  const kindRaw = a.kind;
+  const kind: StoryboardAssetRef["kind"] =
+    kindRaw === "product" ||
+    kindRaw === "prop" ||
+    kindRaw === "setting" ||
+    kindRaw === "character" ||
+    kindRaw === "other"
+      ? kindRaw
+      : "other";
+  const usesChar =
+    typeof a.uses_character_ref === "boolean"
+      ? a.uses_character_ref
+      : typeof a.usesCharacterRef === "boolean"
+        ? a.usesCharacterRef
+        : undefined;
+  return {
+    id: typeof a.id === "string" && a.id.trim() ? a.id.trim() : `asset_${idx}`,
+    name:
+      typeof a.name === "string" && a.name.trim()
+        ? a.name.trim()
+        : typeof a.nameVi === "string" && a.nameVi.trim()
+          ? a.nameVi.trim()
+          : `Tài sản ${idx + 1}`,
+    kind,
+    prompt: typeof a.prompt === "string" ? a.prompt : "",
+    ...(usesChar !== undefined ? { uses_character_ref: usesChar } : {}),
+    ...(Array.isArray(a.reference_asset_ids)
+      ? { reference_asset_ids: a.reference_asset_ids.filter((x): x is string => typeof x === "string") }
+      : {}),
+  };
+}
+
+function normalizeCustomScene(
+  raw: unknown,
+  idx: number,
+  total: number,
+  isIngredientsMode: boolean,
+): StoryboardScene {
+  const s = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
+  const imageNode =
+    (s.image && typeof s.image === "object" ? (s.image as Record<string, unknown>) : null) ??
+    (s.startImage && typeof s.startImage === "object"
+      ? (s.startImage as Record<string, unknown>)
+      : null);
+  const endNode =
+    s.endImage && typeof s.endImage === "object" ? (s.endImage as Record<string, unknown>) : null;
+  const videoNode =
+    s.video && typeof s.video === "object" ? (s.video as Record<string, unknown>) : null;
+
+  const rawRole = s.role;
+  const role: StoryboardScene["role"] =
+    rawRole === "hook" || rawRole === "setup" || rawRole === "body" || rawRole === "reward"
+      ? rawRole
+      : idx === 0
+        ? "hook"
+        : idx === total - 1
+          ? "reward"
+          : "body";
+
+  const durationRaw =
+    typeof s.duration_seconds === "number"
+      ? s.duration_seconds
+      : typeof s.durationSeconds === "number"
+        ? s.durationSeconds
+        : NaN;
+
+  const startPrompt =
+    typeof s.start_prompt === "string"
+      ? s.start_prompt
+      : typeof imageNode?.prompt === "string"
+        ? imageNode.prompt
+        : typeof s.startPrompt === "string"
+          ? s.startPrompt
+          : typeof s.imagePrompt === "string"
+            ? s.imagePrompt
+            : "";
+
+  const endPrompt =
+    typeof s.end_prompt === "string"
+      ? s.end_prompt
+      : isIngredientsMode
+        ? ""
+        : typeof endNode?.prompt === "string"
+          ? endNode.prompt
+          : typeof s.endPrompt === "string"
+            ? s.endPrompt
+            : "";
+
+  const videoPrompt =
+    typeof s.video_prompt === "string"
+      ? s.video_prompt
+      : typeof videoNode?.prompt === "string"
+        ? videoNode.prompt
+        : typeof s.videoPrompt === "string"
+          ? s.videoPrompt
+          : "";
+
+  const scaleAnchorDesc =
+    typeof s.scale_anchor_desc === "string"
+      ? s.scale_anchor_desc
+      : typeof s.scaleAnchorDesc === "string"
+        ? s.scaleAnchorDesc
+        : undefined;
+
+  const stateChange =
+    typeof s.state_change === "string"
+      ? s.state_change
+      : typeof s.stateChange === "string"
+        ? s.stateChange
+        : undefined;
+
+  const editorialTrimNotes =
+    typeof s.editorial_trim_notes === "string"
+      ? s.editorial_trim_notes
+      : typeof s.editorialTrimNotes === "string"
+        ? s.editorialTrimNotes
+        : undefined;
+
+  const base = s as Partial<StoryboardScene>;
+  return {
+    ...base,
+    id: typeof s.id === "string" && s.id.trim() ? s.id.trim() : `scene-${idx + 1}`,
+    name:
+      typeof s.name === "string" && s.name.trim()
+        ? s.name.trim()
+        : typeof s.nameVi === "string" && s.nameVi.trim()
+          ? s.nameVi.trim()
+          : `Cảnh ${idx + 1}`,
+    role,
+    duration_seconds: durationRaw,
+    start_prompt: startPrompt,
+    end_prompt: endPrompt,
+    video_prompt: videoPrompt,
+    ...(scaleAnchorDesc !== undefined ? { scale_anchor_desc: scaleAnchorDesc } : {}),
+    ...(stateChange !== undefined ? { state_change: stateChange } : {}),
+    ...(editorialTrimNotes !== undefined ? { editorial_trim_notes: editorialTrimNotes } : {}),
+  };
+}
+
 async function loadCustomScenesFile(
   scenesFile: string,
   capabilities: GatewayCapabilities,
@@ -836,29 +977,53 @@ async function loadCustomScenesFile(
   const raw = await readFile(path.resolve(scenesFile), "utf8");
   const parsed = JSON.parse(raw) as unknown;
 
-  let rawScenes: StoryboardScene[];
+  let rawScenes: unknown[];
   let category: string | undefined;
   let dependencyExplanation: string | undefined;
   let assets: StoryboardAssetRef[] | undefined;
+  let isIngredientsMode = false;
 
   if (Array.isArray(parsed)) {
-    rawScenes = parsed as StoryboardScene[];
+    rawScenes = parsed;
   } else if (parsed && typeof parsed === "object") {
     const obj = parsed as Record<string, unknown>;
-    const container =
-      obj.put_request && typeof obj.put_request === "object"
-        ? (obj.put_request as Record<string, unknown>)
-        : obj;
-    if (!Array.isArray(container.scenes)) {
-      throw new Error(`Invalid scenes file ${scenesFile}: expected 'scenes' array`);
-    }
-    rawScenes = container.scenes as StoryboardScene[];
-    if (typeof container.category === "string") category = container.category;
-    if (typeof container.dependency_explanation === "string") {
-      dependencyExplanation = container.dependency_explanation;
-    }
-    if (Array.isArray(container.assets)) {
-      assets = container.assets as StoryboardAssetRef[];
+    if (
+      obj.format === "cinemaflow-canvas-v2" &&
+      obj.nodes &&
+      typeof obj.nodes === "object" &&
+      !Array.isArray(obj.nodes)
+    ) {
+      const nodes = obj.nodes as Record<string, unknown>;
+      const proj =
+        obj.project && typeof obj.project === "object" && !Array.isArray(obj.project)
+          ? (obj.project as Record<string, unknown>)
+          : {};
+      if (!Array.isArray(nodes.scenes)) {
+        throw new Error(`Invalid cinemaflow-canvas-v2 file ${scenesFile}: expected 'nodes.scenes' array`);
+      }
+      isIngredientsMode = obj.mode === "ingredients";
+      rawScenes = nodes.scenes;
+      if (typeof proj.category === "string") category = proj.category;
+      if (Array.isArray(nodes.assets)) {
+        assets = nodes.assets.map((a, idx) => normalizeCustomAssetRef(a, idx));
+      }
+    } else {
+      const container =
+        obj.put_request && typeof obj.put_request === "object"
+          ? (obj.put_request as Record<string, unknown>)
+          : obj;
+      if (!Array.isArray(container.scenes)) {
+        throw new Error(`Invalid scenes file ${scenesFile}: expected 'scenes' array`);
+      }
+      isIngredientsMode = obj.mode === "ingredients";
+      rawScenes = container.scenes;
+      if (typeof container.category === "string") category = container.category;
+      if (typeof container.dependency_explanation === "string") {
+        dependencyExplanation = container.dependency_explanation;
+      }
+      if (Array.isArray(container.assets)) {
+        assets = container.assets.map((a, idx) => normalizeCustomAssetRef(a, idx));
+      }
     }
   } else {
     throw new Error(`Invalid JSON structure in scenes file ${scenesFile}`);
@@ -869,7 +1034,8 @@ async function loadCustomScenesFile(
   }
 
   const supported = new Set(capabilities.video.supported_durations_seconds);
-  const scenes: StoryboardScene[] = rawScenes.map((scene, idx) => {
+  const scenes: StoryboardScene[] = rawScenes.map((rawScene, idx) => {
+    const scene = normalizeCustomScene(rawScene, idx, rawScenes.length, isIngredientsMode);
     if (!supported.has(scene.duration_seconds)) {
       throw new Error(
         `Scene '${scene.id || idx + 1}' duration ${scene.duration_seconds}s is not supported by Relay capabilities [${[...supported].join(", ")}]`,
@@ -877,7 +1043,6 @@ async function loadCustomScenesFile(
     }
     return {
       ...scene,
-      id: scene.id || `scene-${idx + 1}`,
       reference_asset_ids: Array.isArray(scene.reference_asset_ids)
         ? scene.reference_asset_ids.slice(0, capabilities.video.max_reference_assets)
         : defaultRefIds,
