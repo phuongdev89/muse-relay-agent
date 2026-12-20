@@ -1028,3 +1028,86 @@ test("desk attach-asset --node start recovers after lost response on retry witho
     await rm(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("desk attach-asset A -> B -> A re-selects A on Gateway instead of replaying stale A", async () => {
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "desk-attach-aba-"));
+  try {
+    const wsDir = path.join(tmpDir, "ws");
+    const mockState = path.join(tmpDir, "mock-state.json");
+    const scenesFile = path.join(tmpDir, "scenes.json");
+    const imgA = path.join(tmpDir, "img-A.png");
+    const imgB = path.join(tmpDir, "img-B.png");
+    const bytesA = makeUniquePng("aba-image-A");
+    const bytesB = makeUniquePng("aba-image-B");
+
+    await writeFile(imgA, bytesA);
+    await writeFile(imgB, bytesB);
+    await writeFile(
+      scenesFile,
+      JSON.stringify({
+        scenes: make19ScenesFilePayload().scenes.slice(0, 2),
+      }),
+    );
+
+    await runCliJson([
+      "init",
+      "--workspace", wsDir,
+      "--gateway", "mock",
+      "--mock-state", mockState,
+      "--title", "ABA Re-attach",
+      "--studio-type", "ingredients",
+    ]);
+    await runCliJson([
+      "plan",
+      "--workspace", wsDir,
+      "--gateway", "mock",
+      "--mock-state", mockState,
+      "--scenes-file", scenesFile,
+    ]);
+
+    const resA1 = await runCliJson([
+      "attach-asset",
+      "--workspace", wsDir,
+      "--gateway", "mock",
+      "--mock-state", mockState,
+      "--scene", "S01",
+      "--file", imgA,
+      "--node", "start",
+    ]);
+    assert.equal(resA1.exitCode, 0, resA1.stderr || resA1.stdout);
+
+    const resB = await runCliJson([
+      "attach-asset",
+      "--workspace", wsDir,
+      "--gateway", "mock",
+      "--mock-state", mockState,
+      "--scene", "S01",
+      "--file", imgB,
+      "--node", "start",
+    ]);
+    assert.equal(resB.exitCode, 0, resB.stderr || resB.stdout);
+    assert.notEqual(resB.json.assetId, resA1.json.assetId);
+
+    const resA2 = await runCliJson([
+      "attach-asset",
+      "--workspace", wsDir,
+      "--gateway", "mock",
+      "--mock-state", mockState,
+      "--scene", "S01",
+      "--file", imgA,
+      "--node", "start",
+    ]);
+    assert.equal(resA2.exitCode, 0, resA2.stderr || resA2.stdout);
+
+    const mockClient = new MockDeskGatewayClient({ statePath: mockState });
+    const manifest = await readManifest(wsDir);
+    const remoteProject = await mockClient.getProject(manifest.projectId!);
+    const remoteStartId = remoteProject.scenes[0]!.start_frame?.asset_id;
+    assert.equal(remoteStartId, resA2.json.assetId, "Gateway S01 start_frame must be switched back to A");
+    const remoteStartAsset = await mockClient.getAsset(manifest.projectId!, remoteStartId!);
+    assert.equal(remoteStartAsset.sha256, resA1.json.sha256);
+    assert.equal(manifest.scenes[0]!.startImagePath, resA2.json.path);
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});

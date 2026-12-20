@@ -2,7 +2,7 @@
 
 ## [Unreleased] - Ràng buộc cảnh đích và đồng bộ đồng thời cho `desk attach-asset`
 
-- `desk attach-asset --node start|end` lấy `sceneIndex` và `state_revision` trực tiếp từ Gateway (`getProject`), khôi phục asset khớp SHA-256 nếu đã gắn trên node đích, và gửi `X-Expected-Revision` (không đưa `expected_revision` vào idempotency fingerprint của `MockDeskGatewayClient`) để tránh gắn nhầm khi thứ tự cảnh thay đổi hoặc `409 idempotency_conflict` khi retry sau mất phản hồi.
+- `desk attach-asset --node start|end` lấy `sceneIndex` và `state_revision` trực tiếp từ Gateway (`getProject`), khôi phục asset khớp SHA-256 nếu đã gắn trên node đích, đưa `prevFrameTarget` vào `idempotencyKey` để ca `A → B → A` chọn lại ảnh `A` trên Gateway, và gửi `X-Expected-Revision` (không đưa `expected_revision` vào idempotency fingerprint của `MockDeskGatewayClient`).
 - `desk attach-asset --node video` dùng `add_reference_asset_ids` kèm kiểm tra giới hạn theo snapshot mới nhất và retry `409 revision_conflict` (tối đa 3 lần), chỉ đăng ký `manifest.assets` sau khi `reviseScene` thành công.
 
 ## [0.1.1] - 2026-12-20
