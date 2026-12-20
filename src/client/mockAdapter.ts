@@ -1479,12 +1479,16 @@ export class MockDeskGatewayClient implements DeskGatewayClient {
     const entry = this.requireProject(state, projectId);
 
     const scope = `POST:/projects/${projectId}/assets`;
+    const idempotencyFingerprint = {
+      ...request,
+      expected_revision: undefined,
+    };
     if (idempotencyKey) {
       const replayed = this.lookupIdempotency<GatewayAsset>(
         state,
         scope,
         idempotencyKey,
-        request,
+        idempotencyFingerprint,
       );
       if (replayed) return replayed;
     }
@@ -1588,7 +1592,7 @@ export class MockDeskGatewayClient implements DeskGatewayClient {
 
     entry.assets[assetId] = asset;
     if (idempotencyKey) {
-      this.storeIdempotency(state, scope, idempotencyKey, request, assetId, asset);
+      this.storeIdempotency(state, scope, idempotencyKey, idempotencyFingerprint, assetId, asset);
     }
     await this.saveState(state);
     return structuredClone(asset);
