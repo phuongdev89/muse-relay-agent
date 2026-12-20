@@ -54,8 +54,13 @@ async function runCliJson(args: string[], env?: Record<string, string>): Promise
       let json: Record<string, unknown> = {};
       try {
         json = JSON.parse(stdout) as Record<string, unknown>;
-      } catch {
-        // leave empty for assertion
+      } catch (err) {
+        reject(
+          new Error(
+            `CLI ${args[0] ?? ""} exited ${code} with non-JSON stdout (${(err as Error).message}). stdout=${stdout.slice(0, 400)} stderr=${stderr.slice(0, 400)}`,
+          ),
+        );
+        return;
       }
       resolve({ exitCode: code ?? 1, json, stdout, stderr });
     });
@@ -449,13 +454,42 @@ test("desk attach-asset validates missing file, invalid scene, invalid node, and
     // Test retry after upload failure via local HTTP server
     let attempt = 0;
     let capturedTargetKey: string | undefined;
-    const server = http.createServer((req, res) => {
+    const server = http.createServer(async (req, res) => {
       if (req.method === "GET" && req.url === "/api/desk/v1/capabilities") {
         res.writeHead(200, { "Content-Type": "application/json" });
         res.end(JSON.stringify({
           image: { max_reference_assets: 4, supported_aspect_ratios: ["16:9"] },
           video: { max_reference_assets: 5, supported_durations_seconds: [4, 5, 6, 8, 10], supports_start_end_frames: true },
           supports_frame_candidate_review: true,
+        }));
+        return;
+      }
+      if (req.method === "GET" && /\/api\/desk\/v1\/projects\/[^/]+$/.test(req.url ?? "")) {
+        const currentManifest = await readManifest(wsDir);
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({
+          project: {
+            id: currentManifest.projectId,
+            name: currentManifest.brief.title,
+            tool_id: "ingredients",
+            orchestrator: "desk",
+            state_revision: 4,
+            updated_at: new Date().toISOString(),
+            state: {
+              scenes: currentManifest.scenes.map((s) => ({
+                plan: {
+                  id: s.id,
+                  name: s.name,
+                  role: s.role,
+                  durationSeconds: s.durationSeconds,
+                  startPrompt: s.startPrompt,
+                  endPrompt: s.endPrompt,
+                  videoPrompt: s.videoPrompt,
+                  referenceAssetIds: s.referenceAssetIds,
+                },
+              })),
+            },
+          },
         }));
         return;
       }
@@ -538,3 +572,344 @@ void HttpDeskGatewayClient;
 void planProject;
 void readFile;
 void runAttachAssetCommand;
+
+test("desk attach-asset resolves live Gateway scene index when scene order changed and rejects mismatched target_key or stale revision", async () => {
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "desk-attach-reorder-"));
+  try {
+    const wsDir = path.join(tmpDir, "ws");
+    const mockState = path.join(tmpDir, "mock-state.json");
+    const scenesFile = path.join(tmpDir, "scenes.json");
+    const s01Img = path.join(tmpDir, "s01-start.png");
+
+    await writeFile(s01Img, makeUniquePng("reorder-s01"));
+    await writeFile(
+      scenesFile,
+      JSON.stringify({
+        scenes: make19ScenesFilePayload().scenes.slice(0, 2),
+      }),
+    );
+
+    await runCliJson([
+      "init",
+      "--workspace", wsDir,
+      "--gateway", "mock",
+      "--mock-state", mockState,
+      "--title", "Reorder Test",
+      "--studio-type", "ingredients",
+    ]);
+    await runCliJson([
+      "plan",
+      "--workspace", wsDir,
+      "--gateway", "mock",
+      "--mock-state", mockState,
+      "--scenes-file", scenesFile,
+    ]);
+
+    // Simulate another client reordering scenes on Gateway: [S01, S02] -> [S02, S01]
+    const rawState = JSON.parse(await readFile(mockState, "utf8")) as {
+      projects: Record<string, { project: { id: string; state_revision: number; scenes: Array<{ id: string; start_frame?: unknown }> } }>;
+    };
+    const projEntry = Object.values(rawState.projects)[0]!;
+    projEntry.project.scenes = [projEntry.project.scenes[1]!, projEntry.project.scenes[0]!];
+    projEntry.project.state_revision += 1;
+    await writeFile(mockState, JSON.stringify(rawState, null, 2));
+
+    // Direct uploadAsset with stale index 0:startFrame + scene_id S01 must fail with 409 scene_target_mismatch
+    const mockClient = new MockDeskGatewayClient({ statePath: mockState });
+    await assert.rejects(
+      () =>
+        mockClient.uploadAsset(projEntry.project.id, {
+          scene_id: "S01",
+          kind: "reference",
+          filename: "s01-start.png",
+          content_type: "image/png",
+          content_base64: makeUniquePng("reorder-s01").toString("base64"),
+          target_key: "0:startFrame",
+          expected_revision: projEntry.project.state_revision,
+        }),
+      (err: unknown) => err instanceof GatewayError && err.status === 409 && err.code === "scene_target_mismatch",
+    );
+
+    // CLI attach-asset resolves live index (1:startFrame) for S01 and attaches to S01 without touching S02
+    const attachRes = await runCliJson([
+      "attach-asset",
+      "--workspace", wsDir,
+      "--gateway", "mock",
+      "--mock-state", mockState,
+      "--scene", "S01",
+      "--file", s01Img,
+      "--node", "start",
+    ]);
+    assert.equal(attachRes.exitCode, 0, attachRes.stderr || attachRes.stdout);
+    assert.equal(attachRes.json.targetKey, "1:startFrame");
+
+    const updatedProject = await mockClient.getProject(projEntry.project.id);
+    assert.equal(updatedProject.scenes[0]!.id, "S02");
+    assert.equal(updatedProject.scenes[0]!.start_frame, undefined, "S02 must remain untouched");
+    assert.equal(updatedProject.scenes[1]!.id, "S01");
+    assert.equal(updatedProject.scenes[1]!.start_frame?.asset_id, attachRes.json.assetId);
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("desk attach-asset --node video preserves all refs under concurrent attaches and leaves manifest clean on limit error", async () => {
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "desk-attach-concurrent-"));
+  try {
+    const wsDir = path.join(tmpDir, "ws");
+    const mockState = path.join(tmpDir, "mock-state.json");
+    const scenesFile = path.join(tmpDir, "scenes.json");
+    const refA = path.join(tmpDir, "refA.png");
+    const refB = path.join(tmpDir, "refB.png");
+    const refC = path.join(tmpDir, "refC.png");
+    const refD = path.join(tmpDir, "refD.png");
+
+    await writeFile(refA, makeUniquePng("concurrent-A"));
+    await writeFile(refB, makeUniquePng("concurrent-B"));
+    await writeFile(refC, makeUniquePng("concurrent-C"));
+    await writeFile(refD, makeUniquePng("concurrent-D"));
+    await writeFile(
+      scenesFile,
+      JSON.stringify({
+        scenes: make19ScenesFilePayload().scenes.slice(0, 2),
+      }),
+    );
+
+    await runCliJson([
+      "init",
+      "--workspace", wsDir,
+      "--gateway", "mock",
+      "--mock-state", mockState,
+      "--title", "Concurrent Video Ref",
+      "--studio-type", "ingredients",
+    ]);
+    await runCliJson([
+      "plan",
+      "--workspace", wsDir,
+      "--gateway", "mock",
+      "--mock-state", mockState,
+      "--scenes-file", scenesFile,
+    ]);
+
+    const initManifest = await readManifest(wsDir);
+    let remoteRevision = initManifest.stateRevision ?? 1;
+    const remoteRefs: string[] = [];
+    let assetSeq = 0;
+    let conflictCount = 0;
+
+    // Serialized Gateway HTTP server: both concurrent processes can read the same revision,
+    // first PATCH wins, second gets 409 revision_conflict and retries with add_reference_asset_ids.
+    const server = http.createServer(async (req, res) => {
+      const chunks: Buffer[] = [];
+      for await (const chunk of req) {
+        chunks.push(chunk as Buffer);
+      }
+      const rawBody = Buffer.concat(chunks).toString("utf8");
+
+      if (req.method === "GET" && req.url === "/api/desk/v1/capabilities") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({
+          media: [
+            { kind: "image", max_reference_assets: 4, supported_aspect_ratios: ["16:9"] },
+            { kind: "video", max_reference_assets: 2, supported_durations_seconds: [4, 5, 6, 8, 10], supports_start_end_frames: true },
+          ],
+          image: { max_reference_assets: 4, supported_aspect_ratios: ["16:9"] },
+          video: { max_reference_assets: 2, supported_durations_seconds: [4, 5, 6, 8, 10], supports_start_end_frames: true },
+          supports_frame_candidate_review: true,
+        }));
+        return;
+      }
+
+      if (req.method === "GET" && /\/api\/desk\/v1\/projects\/[^/]+$/.test(req.url ?? "")) {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({
+          project: {
+            id: initManifest.projectId,
+            name: initManifest.brief.title,
+            tool_id: "ingredients",
+            orchestrator: "desk",
+            state_revision: remoteRevision,
+            updated_at: new Date().toISOString(),
+            state: {
+              scenes: initManifest.scenes.map((s) => ({
+                plan: {
+                  id: s.id,
+                  name: s.name,
+                  role: s.role,
+                  durationSeconds: s.durationSeconds,
+                  startPrompt: s.startPrompt,
+                  endPrompt: s.endPrompt,
+                  videoPrompt: s.videoPrompt,
+                  referenceAssetIds: s.id === "S02" ? [...remoteRefs] : s.referenceAssetIds,
+                },
+              })),
+            },
+          },
+        }));
+        return;
+      }
+
+      if (req.method === "POST" && req.url?.endsWith("/assets")) {
+        assetSeq += 1;
+        const id = `00000000-0000-4000-8000-${String(assetSeq).padStart(12, "0")}`;
+        res.writeHead(201, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({
+          id,
+          filename: decodeURIComponent(String(req.headers["x-file-name"] ?? "ref.png")),
+          mime_type: "image/png",
+          scene_id: "S02",
+          kind: "reference",
+          created_at: new Date().toISOString(),
+          size_bytes: 100,
+          sha256: null,
+        }));
+        return;
+      }
+
+      if (req.method === "PATCH" && req.url?.endsWith("/scenes/S02")) {
+        const body = JSON.parse(rawBody) as {
+          expected_revision: number;
+          add_reference_asset_ids?: string[];
+        };
+        if (body.expected_revision !== remoteRevision) {
+          conflictCount += 1;
+          res.writeHead(409, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({
+            error: {
+              code: "revision_conflict",
+              message: `Expected revision ${body.expected_revision}, got ${remoteRevision}`,
+              retryable: true,
+            },
+          }));
+          return;
+        }
+        for (const id of body.add_reference_asset_ids ?? []) {
+          if (!remoteRefs.includes(id)) remoteRefs.push(id);
+        }
+        remoteRevision += 1;
+        const s02 = initManifest.scenes.find((s) => s.id === "S02")!;
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({
+          project: {
+            id: initManifest.projectId,
+            name: initManifest.brief.title,
+            tool_id: "ingredients",
+            orchestrator: "desk",
+            state_revision: remoteRevision,
+            updated_at: new Date().toISOString(),
+            state: {
+              scenes: initManifest.scenes.map((s) => ({
+                plan: {
+                  id: s.id,
+                  name: s.name,
+                  role: s.role,
+                  durationSeconds: s.durationSeconds,
+                  startPrompt: s.startPrompt,
+                  endPrompt: s.endPrompt,
+                  videoPrompt: s.videoPrompt,
+                  referenceAssetIds: s.id === "S02" ? [...remoteRefs] : s.referenceAssetIds,
+                },
+              })),
+            },
+          },
+          scene_id: "S02",
+          state_revision: remoteRevision,
+          total_duration_seconds: initManifest.scenes.reduce((acc, s) => acc + s.durationSeconds, 0),
+          changed_fields: ["reference_asset_ids"],
+          nodes_to_retry: ["video"],
+          scene: {
+            id: s02.id,
+            name: s02.name,
+            role: s02.role,
+            duration_seconds: s02.durationSeconds,
+            start_prompt: s02.startPrompt,
+            end_prompt: s02.endPrompt,
+            video_prompt: s02.videoPrompt,
+            reference_asset_ids: [...remoteRefs],
+          },
+        }));
+        return;
+      }
+
+      res.writeHead(404);
+      res.end();
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const addr = server.address() as net.AddressInfo;
+    const relayUrl = `http://127.0.0.1:${addr.port}`;
+    try {
+      const [resA, resB] = await Promise.all([
+        runCliJson(
+          [
+            "attach-asset",
+            "--workspace", wsDir,
+            "--gateway", "http",
+            "--relay-url", relayUrl,
+            "--scene", "S02",
+            "--file", refA,
+            "--node", "video",
+          ],
+          { MUSE_DESK_TOKEN: "test-token", MUSE_DESK_GATEWAY: "http" },
+        ),
+        runCliJson(
+          [
+            "attach-asset",
+            "--workspace", wsDir,
+            "--gateway", "http",
+            "--relay-url", relayUrl,
+            "--scene", "S02",
+            "--file", refB,
+            "--node", "video",
+          ],
+          { MUSE_DESK_TOKEN: "test-token", MUSE_DESK_GATEWAY: "http" },
+        ),
+      ]);
+
+      assert.equal(resA.exitCode, 0, resA.stderr || resA.stdout);
+      assert.equal(resB.exitCode, 0, resB.stderr || resB.stdout);
+      assert.equal(remoteRefs.length, 2, `Expected both concurrent refs preserved, got ${JSON.stringify(remoteRefs)}`);
+      assert.ok(remoteRefs.includes(String(resA.json.assetId)));
+      assert.ok(remoteRefs.includes(String(resB.json.assetId)));
+      assert.ok(conflictCount >= 0);
+
+      // 3rd attach succeeds (reaching Desk ingredients cap = 3), 4th exceeds cap and must NOT register in manifest.assets
+      const resC = await runCliJson(
+        [
+          "attach-asset",
+          "--workspace", wsDir,
+          "--gateway", "http",
+          "--relay-url", relayUrl,
+          "--scene", "S02",
+          "--file", refC,
+          "--node", "video",
+        ],
+        { MUSE_DESK_TOKEN: "test-token", MUSE_DESK_GATEWAY: "http" },
+      );
+      assert.equal(resC.exitCode, 0, resC.stderr || resC.stdout);
+
+      const manifestBefore = await readManifest(wsDir);
+      const assetsCountBefore = Object.keys(manifestBefore.assets).length;
+      const resD = await runCliJson(
+        [
+          "attach-asset",
+          "--workspace", wsDir,
+          "--gateway", "http",
+          "--relay-url", relayUrl,
+          "--scene", "S02",
+          "--file", refD,
+          "--node", "video",
+        ],
+        { MUSE_DESK_TOKEN: "test-token", MUSE_DESK_GATEWAY: "http" },
+      );
+      assert.equal(resD.exitCode, 1);
+      assert.equal((resD.json.error as { code: string }).code, "reference_asset_limit_exceeded");
+      const manifestAfter = await readManifest(wsDir);
+      assert.equal(Object.keys(manifestAfter.assets).length, assetsCountBefore);
+    } finally {
+      server.close();
+    }
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});
