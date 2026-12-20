@@ -152,6 +152,7 @@ export async function runAttachAssetCommand(argv: string[]): Promise<Record<stri
 
   let targetKey: string | undefined;
   let expectedRevision: number | undefined;
+  let prevFrameTarget: string | null = null;
   let recoveredAsset: Awaited<ReturnType<typeof client.getAsset>> | undefined;
   if (node === "start" || node === "end") {
     const remoteProject = await withTransientRetry(() => client.getProject(projectId));
@@ -169,6 +170,7 @@ export async function runAttachAssetCommand(argv: string[]): Promise<Record<stri
       (remoteFrame?.file_path?.startsWith("gw://")
         ? remoteFrame.file_path.slice("gw://".length).split("/")[0]
         : undefined);
+    prevFrameTarget = remoteFrameAssetId ?? remoteFrame?.file_path ?? null;
     if (remoteFrameAssetId) {
       try {
         const candidateAsset = await withTransientRetry(() =>
@@ -192,6 +194,7 @@ export async function runAttachAssetCommand(argv: string[]): Promise<Record<stri
     filename,
     sha256,
     ...(targetKey ? { targetKey } : {}),
+    ...(node === "start" || node === "end" ? { prevFrameTarget } : {}),
   });
 
   let uploaded;
