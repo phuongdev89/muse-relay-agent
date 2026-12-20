@@ -152,6 +152,7 @@ export async function runAttachAssetCommand(argv: string[]): Promise<Record<stri
 
   let targetKey: string | undefined;
   let expectedRevision: number | undefined;
+  let recoveredAsset: Awaited<ReturnType<typeof client.getAsset>> | undefined;
   if (node === "start" || node === "end") {
     const remoteProject = await withTransientRetry(() => client.getProject(projectId));
     const remoteSceneIndex = remoteProject.scenes.findIndex((s) => s.id === sceneId);
@@ -160,6 +161,28 @@ export async function runAttachAssetCommand(argv: string[]): Promise<Record<stri
         "scene_not_found",
         `Scene '${sceneId}' was not found on Gateway project '${projectId}'. Run 'desk status --sync' first.`,
       );
+    }
+    const remoteScene = remoteProject.scenes[remoteSceneIndex]!;
+    const remoteFrame = node === "start" ? remoteScene.start_frame : remoteScene.end_frame;
+    const remoteFrameAssetId =
+      remoteFrame?.asset_id ??
+      (remoteFrame?.file_path?.startsWith("gw://")
+        ? remoteFrame.file_path.slice("gw://".length).split("/")[0]
+        : undefined);
+    if (remoteFrameAssetId) {
+      try {
+        const candidateAsset = await withTransientRetry(() =>
+          client.getAsset(projectId, remoteFrameAssetId),
+        );
+        if (candidateAsset.sha256 && candidateAsset.sha256.toLowerCase() === sha256.toLowerCase()) {
+          recoveredAsset = {
+            ...candidateAsset,
+            state_revision: remoteProject.state_revision,
+          };
+        }
+      } catch {
+        // Fall through to idempotent uploadAsset
+      }
     }
     targetKey = `${remoteSceneIndex}:${node === "start" ? "startFrame" : "endFrame"}`;
     expectedRevision = remoteProject.state_revision;
@@ -171,49 +194,53 @@ export async function runAttachAssetCommand(argv: string[]): Promise<Record<stri
     ...(targetKey ? { targetKey } : {}),
   });
 
-  const { intent } = await recordIntent(workspaceDir, {
-    kind: "upload_asset",
-    idempotencyKey,
-    payload: {
-      sceneId: scene.id,
-      node,
-      filename,
-      sha256,
-      ...(targetKey ? { targetKey } : {}),
-      ...(expectedRevision !== undefined ? { expectedRevision } : {}),
-    },
-  });
-
   let uploaded;
-  try {
-    uploaded = await withTransientRetry(() =>
-      client.uploadAsset(
-        projectId,
-        {
-          scene_id: scene.id,
-          kind: "reference",
-          filename,
-          content_type: contentType,
-          sha256,
-          content_base64: bytes.toString("base64"),
-          ...(targetKey ? { target_key: targetKey } : {}),
-          ...(expectedRevision !== undefined ? { expected_revision: expectedRevision } : {}),
-          metadata: { source_path: relPath, target_node: node },
-        },
-        idempotencyKey,
-      ),
-    );
-    await updateIntentStatus(workspaceDir, intent.intentId, "committed", {
-      resolvedId: uploaded.id,
+  if (recoveredAsset) {
+    uploaded = recoveredAsset;
+  } else {
+    const { intent } = await recordIntent(workspaceDir, {
+      kind: "upload_asset",
+      idempotencyKey,
+      payload: {
+        sceneId: scene.id,
+        node,
+        filename,
+        sha256,
+        ...(targetKey ? { targetKey } : {}),
+        ...(expectedRevision !== undefined ? { expectedRevision } : {}),
+      },
     });
-  } catch (err) {
-    await updateIntentStatus(
-      workspaceDir,
-      intent.intentId,
-      intentStatusForError(err),
-      { error: (err as Error).message },
-    );
-    throw err;
+
+    try {
+      uploaded = await withTransientRetry(() =>
+        client.uploadAsset(
+          projectId,
+          {
+            scene_id: scene.id,
+            kind: "reference",
+            filename,
+            content_type: contentType,
+            sha256,
+            content_base64: bytes.toString("base64"),
+            ...(targetKey ? { target_key: targetKey } : {}),
+            ...(expectedRevision !== undefined ? { expected_revision: expectedRevision } : {}),
+            metadata: { source_path: relPath, target_node: node },
+          },
+          idempotencyKey,
+        ),
+      );
+      await updateIntentStatus(workspaceDir, intent.intentId, "committed", {
+        resolvedId: uploaded.id,
+      });
+    } catch (err) {
+      await updateIntentStatus(
+        workspaceDir,
+        intent.intentId,
+        intentStatusForError(err),
+        { error: (err as Error).message },
+      );
+      throw err;
+    }
   }
 
   if (node === "video") {

@@ -913,3 +913,118 @@ test("desk attach-asset --node video preserves all refs under concurrent attache
     await rm(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("desk attach-asset --node start recovers after lost response on retry without idempotency_conflict or duplicate", async () => {
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), "desk-attach-idemp-"));
+  try {
+    const wsDir = path.join(tmpDir, "ws");
+    const mockState = path.join(tmpDir, "mock-state.json");
+    const scenesFile = path.join(tmpDir, "scenes.json");
+    const s01Img = path.join(tmpDir, "s01-start.png");
+    const s01Bytes = makeUniquePng("idemp-s01");
+
+    await writeFile(s01Img, s01Bytes);
+    await writeFile(
+      scenesFile,
+      JSON.stringify({
+        scenes: make19ScenesFilePayload().scenes.slice(0, 2),
+      }),
+    );
+
+    await runCliJson([
+      "init",
+      "--workspace", wsDir,
+      "--gateway", "mock",
+      "--mock-state", mockState,
+      "--title", "Idempotency Recovery",
+      "--studio-type", "ingredients",
+    ]);
+    await runCliJson([
+      "plan",
+      "--workspace", wsDir,
+      "--gateway", "mock",
+      "--mock-state", mockState,
+      "--scenes-file", scenesFile,
+    ]);
+
+    // 1. First attach succeeds via CLI
+    const first = await runCliJson([
+      "attach-asset",
+      "--workspace", wsDir,
+      "--gateway", "mock",
+      "--mock-state", mockState,
+      "--scene", "S01",
+      "--file", s01Img,
+      "--node", "start",
+    ]);
+    assert.equal(first.exitCode, 0, first.stderr || first.stdout);
+
+    // 2. Re-running attach-asset immediately must succeed and return the same assetId
+    const second = await runCliJson([
+      "attach-asset",
+      "--workspace", wsDir,
+      "--gateway", "mock",
+      "--mock-state", mockState,
+      "--scene", "S01",
+      "--file", s01Img,
+      "--node", "start",
+    ]);
+    assert.equal(second.exitCode, 0, second.stderr || second.stdout);
+    assert.equal(second.json.assetId, first.json.assetId);
+
+    // 3. Simulate lost response: Gateway already committed (state_revision bumped),
+    // but local manifest did not save startImagePath/asset; re-running uploadAsset with same key & new revision must replay cleanly
+    const mockClient = new MockDeskGatewayClient({ statePath: mockState });
+    const manifest = await readManifest(wsDir);
+    const proj = await mockClient.getProject(manifest.projectId!);
+    const replayed = await mockClient.uploadAsset(
+      manifest.projectId!,
+      {
+        scene_id: "S01",
+        kind: "reference",
+        filename: "s01-start.png",
+        content_type: "image/png",
+        content_base64: s01Bytes.toString("base64"),
+        target_key: "0:startFrame",
+        expected_revision: proj.state_revision,
+      },
+      "fixed-replay-key",
+    );
+    const projAfterFirst = await mockClient.getProject(manifest.projectId!);
+    const replayedAgain = await mockClient.uploadAsset(
+      manifest.projectId!,
+      {
+        scene_id: "S01",
+        kind: "reference",
+        filename: "s01-start.png",
+        content_type: "image/png",
+        content_base64: s01Bytes.toString("base64"),
+        target_key: "0:startFrame",
+        expected_revision: projAfterFirst.state_revision,
+      },
+      "fixed-replay-key",
+    );
+    assert.equal(replayedAgain.id, replayed.id);
+
+    // 4. Same idempotency key with different content must still throw 409 idempotency_conflict
+    await assert.rejects(
+      () =>
+        mockClient.uploadAsset(
+          manifest.projectId!,
+          {
+            scene_id: "S01",
+            kind: "reference",
+            filename: "other.png",
+            content_type: "image/png",
+            content_base64: makeUniquePng("other-content").toString("base64"),
+            target_key: "0:startFrame",
+            expected_revision: projAfterFirst.state_revision,
+          },
+          "fixed-replay-key",
+        ),
+      (err: unknown) => err instanceof GatewayError && err.status === 409 && err.code === "idempotency_conflict",
+    );
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});
