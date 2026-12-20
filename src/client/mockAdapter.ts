@@ -1521,11 +1521,29 @@ export class MockDeskGatewayClient implements DeskGatewayClient {
       }
       targetSceneIndex = Number.parseInt(match[1]!, 10);
       targetFrameNode = match[2] as "startFrame" | "endFrame";
-      if (!entry.project.scenes[targetSceneIndex]) {
+      const targetScene = entry.project.scenes[targetSceneIndex];
+      if (!targetScene) {
         throw new GatewayError(404, {
           code: "scene_not_found",
           message: `Scene index ${targetSceneIndex} not found in project '${projectId}'.`,
           retryable: false,
+        });
+      }
+      if (request.scene_id && targetScene.id !== request.scene_id) {
+        throw new GatewayError(409, {
+          code: "scene_target_mismatch",
+          message: `Target key '${targetKey}' points to scene '${targetScene.id}', expected '${request.scene_id}'.`,
+          retryable: false,
+        });
+      }
+      if (
+        request.expected_revision !== undefined &&
+        entry.project.state_revision !== request.expected_revision
+      ) {
+        throw new GatewayError(409, {
+          code: "revision_conflict",
+          message: `Expected state_revision ${request.expected_revision}, got ${entry.project.state_revision}.`,
+          retryable: true,
         });
       }
     }

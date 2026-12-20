@@ -1,5 +1,10 @@
 # Changelog
 
+## [Unreleased] - Ràng buộc cảnh đích và đồng bộ đồng thời cho `desk attach-asset`
+
+- `desk attach-asset --node start|end` lấy `sceneIndex` và `state_revision` trực tiếp từ Gateway (`getProject`) và gửi `X-Expected-Revision` để tránh gắn nhầm khi thứ tự cảnh thay đổi.
+- `desk attach-asset --node video` dùng `add_reference_asset_ids` kèm kiểm tra giới hạn theo snapshot mới nhất và retry `409 revision_conflict` (tối đa 3 lần), chỉ đăng ký `manifest.assets` sau khi `reviseScene` thành công.
+
 ## [0.1.1] - 2026-12-20
 
 - Added `desk attach-asset --workspace <dir> --scene <Sxx> --file <path> [--node start|video|end]` to upload and attach a local image directly to a single scene node without leaking it to other scenes or triggering `reference_asset_limit_exceeded` on global refs.

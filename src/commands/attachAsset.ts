@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { readFile, stat } from "node:fs/promises";
 import path from "node:path";
+import { GatewayError } from "../client/types.js";
 import { atomicWriteFile } from "../fsAtomic.js";
 import {
   deterministicIdempotencyKey,
@@ -149,12 +150,20 @@ export async function runAttachAssetCommand(argv: string[]): Promise<Record<stri
   await atomicWriteFile(localAbsPath, bytes);
   await verifyMediaFile(localAbsPath, contentType, sha256);
 
-  const targetKey =
-    node === "start"
-      ? `${sceneIndex}:startFrame`
-      : node === "end"
-        ? `${sceneIndex}:endFrame`
-        : undefined;
+  let targetKey: string | undefined;
+  let expectedRevision: number | undefined;
+  if (node === "start" || node === "end") {
+    const remoteProject = await withTransientRetry(() => client.getProject(projectId));
+    const remoteSceneIndex = remoteProject.scenes.findIndex((s) => s.id === sceneId);
+    if (remoteSceneIndex < 0) {
+      throw new CliError(
+        "scene_not_found",
+        `Scene '${sceneId}' was not found on Gateway project '${projectId}'. Run 'desk status --sync' first.`,
+      );
+    }
+    targetKey = `${remoteSceneIndex}:${node === "start" ? "startFrame" : "endFrame"}`;
+    expectedRevision = remoteProject.state_revision;
+  }
 
   const idempotencyKey = deterministicIdempotencyKey(`attach-${projectId}-${scene.id}-${node}`, {
     filename,
@@ -171,6 +180,7 @@ export async function runAttachAssetCommand(argv: string[]): Promise<Record<stri
       filename,
       sha256,
       ...(targetKey ? { targetKey } : {}),
+      ...(expectedRevision !== undefined ? { expectedRevision } : {}),
     },
   });
 
@@ -187,6 +197,7 @@ export async function runAttachAssetCommand(argv: string[]): Promise<Record<stri
           sha256,
           content_base64: bytes.toString("base64"),
           ...(targetKey ? { target_key: targetKey } : {}),
+          ...(expectedRevision !== undefined ? { expected_revision: expectedRevision } : {}),
           metadata: { source_path: relPath, target_node: node },
         },
         idempotencyKey,
@@ -206,21 +217,56 @@ export async function runAttachAssetCommand(argv: string[]): Promise<Record<stri
   }
 
   if (node === "video") {
-    const nextRefs = scene.referenceAssetIds.includes(uploaded.id)
-      ? scene.referenceAssetIds
-      : [...scene.referenceAssetIds, uploaded.id];
-    if (effectiveVideoMaxRefs !== undefined && nextRefs.length > effectiveVideoMaxRefs) {
-      throw new CliError(
-        "reference_asset_limit_exceeded",
-        `Scene '${scene.id}' reference count (${nextRefs.length}) exceeds max_reference_assets (${effectiveVideoMaxRefs}) for ingredients video.`,
-        {
-          details: {
-            scene_id: scene.id,
-            max_reference_assets: effectiveVideoMaxRefs,
-            received_count: nextRefs.length,
+    const MAX_REVISE_CONFLICT_RETRIES = 3;
+    let revised;
+    for (let attempt = 1; attempt <= MAX_REVISE_CONFLICT_RETRIES; attempt += 1) {
+      const remoteProject = await withTransientRetry(() => client.getProject(projectId));
+      const remoteScene = remoteProject.scenes.find((s) => s.id === scene.id);
+      if (!remoteScene) {
+        throw new CliError(
+          "scene_not_found",
+          `Scene '${scene.id}' was not found on Gateway project '${projectId}'. Run 'desk status --sync' first.`,
+        );
+      }
+      const remoteRefs = remoteScene.reference_asset_ids ?? [];
+      const alreadyAttached = remoteRefs.includes(uploaded.id);
+      const projectedCount = alreadyAttached ? remoteRefs.length : remoteRefs.length + 1;
+      if (effectiveVideoMaxRefs !== undefined && projectedCount > effectiveVideoMaxRefs) {
+        throw new CliError(
+          "reference_asset_limit_exceeded",
+          `Scene '${scene.id}' reference count (${projectedCount}) exceeds max_reference_assets (${effectiveVideoMaxRefs}) for ingredients video.`,
+          {
+            details: {
+              scene_id: scene.id,
+              max_reference_assets: effectiveVideoMaxRefs,
+              received_count: projectedCount,
+            },
           },
-        },
-      );
+        );
+      }
+
+      try {
+        revised = await reviseScene({
+          workspaceDir,
+          client,
+          sceneId: scene.id,
+          ...(alreadyAttached ? {} : { add_reference_asset_ids: [uploaded.id] }),
+          expectedRevision: remoteProject.state_revision,
+        });
+        break;
+      } catch (err) {
+        const isConflict =
+          err instanceof GatewayError &&
+          err.status === 409 &&
+          err.code === "revision_conflict";
+        if (!isConflict || attempt === MAX_REVISE_CONFLICT_RETRIES) {
+          throw err;
+        }
+      }
+    }
+
+    if (!revised) {
+      throw new CliError("revision_conflict", `Failed to attach video reference to '${scene.id}' after conflict retries.`);
     }
 
     await registerVerifiedAsset(workspaceDir, {
@@ -235,13 +281,6 @@ export async function runAttachAssetCommand(argv: string[]): Promise<Record<stri
       uploadedAt: uploaded.created_at,
     });
 
-    const revised = await reviseScene({
-      workspaceDir,
-      client,
-      sceneId: scene.id,
-      reference_asset_ids: nextRefs,
-    });
-
     return {
       workspaceDir,
       projectId,
@@ -250,7 +289,7 @@ export async function runAttachAssetCommand(argv: string[]): Promise<Record<stri
       assetId: uploaded.id,
       path: relPath,
       sha256,
-      referenceAssetIds: revised.scene.reference_asset_ids ?? nextRefs,
+      referenceAssetIds: revised.scene.reference_asset_ids ?? [],
       stateRevision: revised.manifest.stateRevision,
     };
   }

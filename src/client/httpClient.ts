@@ -946,6 +946,9 @@ export class HttpDeskGatewayClient implements DeskGatewayClient, ProductionGatew
     if (request.target_key) {
       headers["X-Target-Key"] = request.target_key;
     }
+    if (request.expected_revision !== undefined) {
+      headers["X-Expected-Revision"] = String(request.expected_revision);
+    }
 
     const response = await this.executeFetch(
       "POST",

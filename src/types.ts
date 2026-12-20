@@ -637,6 +637,7 @@ export interface UploadAssetRequest {
   is_export?: boolean;
   content_base64: string;
   target_key?: string;
+  expected_revision?: number;
   metadata?: Record<string, unknown>;
 }
 
