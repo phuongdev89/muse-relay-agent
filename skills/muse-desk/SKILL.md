@@ -80,7 +80,10 @@ Parse the JSON response from `capabilities`:
 - `capabilities.video.enabled`: must be `true`.
 - `capabilities.video.supported_durations_seconds`: allowed clip durations (for example `[4, 5, 6, 8]`). For a 40s target when `8` is supported, split into `5 × 8s`. If target duration is not evenly divisible, plan the smallest reachable total above target and trim during `export`.
 - `capabilities.video.max_reference_assets` and `capabilities.image.max_reference_assets`: cap how many reference files you attach per scene/node.
-- `capabilities.video.supports_start_end_frames`: when `true`, each scene runs `start` → `end` → `video`; when `false`, scenes dispatch `video` directly.
+- `capabilities.video.supports_start_end_frames` and `capabilities.video.supports_frame_references`:
+  - In `start_end_frames` mode (`supports_start_end_frames: true`), each scene runs `start` → `end` → `video`.
+  - In `ingredients` mode (`supports_start_end_frames: false`, `supports_frame_references: true`, `capabilities.image.enabled: true`), each scene still runs `start` → `video` (generating/selecting the scene's `start` anchor image from `start_prompt` + refs first, then attaching that `start` image alongside character/environment refs within `max_reference_assets` to `video`; no `end` image is generated).
+  - Direct `video` dispatch without `start` applies only to pure text-to-video (`--no-keyframes` or `image.enabled: false` + `supports_frame_references: false`) or when a verified `start` image was already attached via `desk attach-asset --node start`.
 - `capabilities.supports_character_reference`: the Gateway supports adding images to the canvas reference node.
 - `capabilities.quality_presets`: preset definitions (`fast`, `balanced`, `strict`) with target image/video counts, `qa_mode`, and live distinct agent counts / `strict` reachability (`thresholdReachable`).
 - `capabilities.groups_enabled`: whether group collaboration rooms are available.
@@ -373,7 +376,13 @@ desk project-config --workspace ./my-project --from-scene scene-4 --image-count 
 
 When applying `--quality-tier`, verify `quality_tier`, `qa_mode`, `image_count`, `video_count`, `quality_requirements`, and `thresholdReachable` in the response; if `thresholdReachable` is `false` or Gateway rejects the preset, report the exact shortfall/error to the owner and **wait** without downgrading or dispatching. When updating scene counts, report which scenes were updated (`appliedScenes`), which were already approved (`skippedApprovedScenes`), and any active nodes where count was increased (`will_top_up` — Desk dispatches only the missing count) or decreased (`already_dispatched` — Desk stops sending more and reports `sentCount`).
 
-For Ingredients projects, follow the existing reference-image workflow without `--review-candidates`.
+**Ingredients (`start` → `video`) Execution**
+
+Ingredients projects (`supports_start_end_frames: false`, `supports_frame_references: true`, `capabilities.image.enabled: true`) follow the same pipelined `start` → `video` flow (without `end`):
+- `desk resume` generates each scene's `start` anchor image first from `start_prompt` + reference assets (reusing any pre-attached `start` image from `desk attach-asset --node start`).
+- Candidate review works identically to Start–End Frames: pass `--review-candidates` (or use `balanced`/`strict` quality presets) to inspect `start` candidates and approve with `desk select-frame`, or auto-select when `review_candidates: false` / `qa_mode: "none"`.
+- Once Scene N's `start` image is ready/approved, `desk resume` attaches it first (deduplicated and capped by `max_reference_assets` / Ingredients limit) and dispatches Scene N's `video` in parallel with Scene N+1's `start`.
+- Use `--keyframes-only` to generate/review only `start` images across all scenes before dispatching any `video`, and `--no-keyframes` only for pure text-to-video without a `start` anchor.
 
 **Clip Motion QA Gate (≥ 2 fps) & Keyframe-Pair Pop/Morph Check**
 

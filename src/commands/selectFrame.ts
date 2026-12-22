@@ -35,7 +35,7 @@ function downstreamNodesToReset(
   nodeType: NodeType,
 ): NodeType[] {
   if (nodeType === "start") {
-    return studioType === "ingredients" ? [] : ["end", "video"];
+    return studioType === "ingredients" ? ["video"] : ["end", "video"];
   }
   if (nodeType === "end") {
     return ["video"];

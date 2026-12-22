@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased] - Luồng `start` → `video` cho Ingredients khi `supports_start_end_frames: false`
+
+- Sửa `getRequiredNodes` và `dispatchAndPollSceneJobs` trong `src/workflow/orchestrator.ts` để chế độ `ingredients` khi `capabilities.image.enabled: true` vẫn tạo ảnh `start` trước rồi mới đính kèm vào job `video` (kể cả khi `supports_start_end_frames: false` và `supports_frame_references: true`), giữ nguyên chạy gối đầu giữa các cảnh, `--keyframes-only`, và tái sử dụng ảnh `start` đã attach sẵn.
+- Bỏ chặn `reviewFrame` cho `ingredients` trong `src/workflow/payloads.ts` để hỗ trợ `--review-candidates` / `desk select-frame` và báo lỗi rõ khi thiếu đầu vào hoặc cấu hình không cho phép đính kèm ảnh `start`; cập nhật `src/commands/selectFrame.ts` để reset `video` khi đổi ảnh `start` mới.
+- Cập nhật Step 1 và Step 5 trong `skills/muse-desk/SKILL.md` và bổ sung bộ kiểm thử `tests/desk-ingredients-start-video.test.ts`.
+
 ## [Unreleased] - Kế hoạch Agent Desk cho Relay v3
 
 - Thêm kế hoạch triển khai CLI và skill Muse Desk trên Codex và Antigravity với Gateway Muse4AI.

@@ -113,7 +113,13 @@ export function getRequiredNodes(
     return studioType === "ingredients" ? ["start"] : ["start", "end"];
   }
   if (studioType === "ingredients") {
-    if (keyframes === false || !capabilities.video.supports_start_end_frames) {
+    if (keyframes === false) {
+      return ["video"];
+    }
+    if (
+      capabilities.image.enabled === false &&
+      capabilities.video.supports_frame_references === false
+    ) {
       return ["video"];
     }
     return ["start", "video"];
@@ -123,20 +129,6 @@ export function getRequiredNodes(
       ? keyframes
       : supportsVideoFrameReferences(capabilities);
   return useStartEnd ? ["start", "end", "video"] : ["video"];
-}
-
-function isIngredientStartOptional(
-  manifest: ProjectManifest,
-  scene: ManifestScene,
-  keyframes?: boolean,
-): boolean {
-  return (
-    manifest.brief.studioType === "ingredients" &&
-    keyframes !== true &&
-    !scene.startImagePath &&
-    scene.referenceAssetIds.length > 0 &&
-    !getLatestJobForNode(manifest, scene.id, "start")
-  );
 }
 
 /** Returns true when received candidates strictly exceed 2/3 of expected count. */
@@ -389,13 +381,6 @@ export async function dispatchAndPollSceneJobs(
           continue;
         }
 
-        if (
-          nodeType === "start" &&
-          isIngredientStartOptional(manifest, scene, options.keyframes)
-        ) {
-          continue;
-        }
-
         if (nodeType === "end" && manifest.brief.studioType !== "ingredients" &&
             !isNodeLocallyVerified(manifest, scene, "start")) {
           continue;
@@ -405,10 +390,7 @@ export async function dispatchAndPollSceneJobs(
         if (nodeType === "video") {
           const prereqsReady = requiredNodes
             .filter((n) => n !== "video")
-            .every((prereq) =>
-              (prereq === "start" && isIngredientStartOptional(manifest, scene, options.keyframes)) ||
-              isNodeLocallyVerified(manifest, scene, prereq),
-            );
+            .every((prereq) => isNodeLocallyVerified(manifest, scene, prereq));
           if (!prereqsReady) {
             continue;
           }
@@ -416,40 +398,74 @@ export async function dispatchAndPollSceneJobs(
 
         if (nodeType !== "video" && frameReviewPending) continue;
 
+        if (
+          nodeType === "start" &&
+          manifest.brief.studioType === "ingredients"
+        ) {
+          if (capabilities.image.enabled === false) {
+            throw new Error(
+              `Cannot generate start frame for scene '${scene.id}' in ingredients mode: Gateway reports image.enabled=false and no verified start image is attached.`,
+            );
+          }
+          if (!scene.startPrompt?.trim() && !scene.videoPrompt?.trim()) {
+            throw new Error(
+              `Cannot dispatch start frame for scene '${scene.id}' in ingredients mode: missing start_prompt.`,
+            );
+          }
+        }
+
         let dispatchManifest = manifest;
         let dispatchScene = scene;
         if (
           nodeType === "video" &&
-          manifest.brief.studioType === "ingredients" &&
-          scene.startImagePath &&
-          typeof client.reviseScene === "function"
+          manifest.brief.studioType === "ingredients"
         ) {
-          const startAssetId = Object.values(manifest.assets).find(
-            (a) => a.sceneId === scene.id && a.relativePath === scene.startImagePath && a.verified,
-          )?.assetId;
+          const startAssetId = scene.startImagePath
+            ? Object.values(manifest.assets).find(
+                (a) => a.sceneId === scene.id && a.relativePath === scene.startImagePath && a.verified,
+              )?.assetId
+            : undefined;
           const endAssetId = scene.endImagePath
             ? Object.values(manifest.assets).find(
                 (a) => a.sceneId === scene.id && a.relativePath === scene.endImagePath && a.verified,
               )?.assetId
             : undefined;
-          const needsDeskRefSync =
-            Boolean(startAssetId) &&
-            (!scene.referenceAssetIds.includes(startAssetId!) ||
-              scene.referenceAssetIds.length > 3 ||
-              (Boolean(endAssetId) && scene.referenceAssetIds.includes(endAssetId!)));
-          if (startAssetId && needsDeskRefSync) {
-            const nextRefs = [
-              startAssetId,
-              ...scene.referenceAssetIds.filter((id) => id !== startAssetId && id !== endAssetId).slice(0, 2),
-            ];
-            const revised = await reviseScene({
-              workspaceDir,
-              client,
-              sceneId: scene.id,
-              reference_asset_ids: nextRefs,
-            });
-            dispatchManifest = revised.manifest;
-            dispatchScene = dispatchManifest.scenes.find((s) => s.id === scene.id) ?? scene;
+          const ingredientsCap = manifest.orchestrator === "desk" ? 3 : 5;
+          const effectiveIngredientsMax = Math.min(
+            capabilities.video.max_reference_assets,
+            ingredientsCap,
+          );
+          if (
+            startAssetId &&
+            (capabilities.video.supports_frame_references === false ||
+              effectiveIngredientsMax < 1)
+          ) {
+            throw new Error(
+              `Cannot attach start frame '${startAssetId}' to video for scene '${scene.id}': Gateway video capabilities do not allow frame references (supports_frame_references=${String(capabilities.video.supports_frame_references)}, max_reference_assets=${capabilities.video.max_reference_assets}).`,
+            );
+          }
+          if (typeof client.reviseScene === "function" && startAssetId) {
+            const needsDeskRefSync =
+              !scene.referenceAssetIds.includes(startAssetId) ||
+              scene.referenceAssetIds[0] !== startAssetId ||
+              scene.referenceAssetIds.length > effectiveIngredientsMax ||
+              (Boolean(endAssetId) && scene.referenceAssetIds.includes(endAssetId!));
+            if (needsDeskRefSync) {
+              const nextRefs = [
+                startAssetId,
+                ...scene.referenceAssetIds
+                  .filter((id) => id !== startAssetId && id !== endAssetId)
+                  .slice(0, Math.max(0, effectiveIngredientsMax - 1)),
+              ];
+              const revised = await reviseScene({
+                workspaceDir,
+                client,
+                sceneId: scene.id,
+                reference_asset_ids: nextRefs,
+              });
+              dispatchManifest = revised.manifest;
+              dispatchScene = dispatchManifest.scenes.find((s) => s.id === scene.id) ?? scene;
+            }
           }
         }
 

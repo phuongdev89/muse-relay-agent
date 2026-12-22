@@ -268,14 +268,34 @@ export function buildCreateJobPayload(
       ? (supportsVideoFrameReferences(capabilities) ? Math.min(maxRefs, 2) : 0)
       : Math.min(maxRefs, ingredientsCap)
     : maxRefs;
+  if (isVideo && videoMode === "ingredients") {
+    const startAsset = findVerifiedSceneAssetId(manifest, scene.id, scene.startImagePath);
+    if (
+      startAsset &&
+      (capabilities?.video.supports_frame_references === false || effectiveMax < 1)
+    ) {
+      throw new Error(
+        `Cannot attach start frame '${startAsset}' to video for scene '${scene.id}': Gateway video capabilities do not allow frame references.`,
+      );
+    }
+  }
   const referenceAssetIds = candidateRefs.slice(0, Math.max(0, effectiveMax));
 
   const prompt =
     nodeType === "start"
-      ? scene.startPrompt
+      ? (scene.startPrompt?.trim()
+          ? scene.startPrompt
+          : manifest.brief.studioType === "ingredients" && scene.videoPrompt?.trim()
+            ? scene.videoPrompt.trim()
+            : scene.startPrompt)
       : nodeType === "end"
         ? scene.endPrompt
         : scene.videoPrompt;
+  if (nodeType === "start" && manifest.brief.studioType === "ingredients" && !prompt?.trim()) {
+    throw new Error(
+      `Cannot build start job payload for scene '${scene.id}': missing start_prompt.`,
+    );
+  }
 
   const explicitCount = options?.countOverride ?? resolveExplicitNodeCount(manifest, scene, nodeType);
   const qaMode = manifest.productionConfig?.qaMode;
@@ -286,7 +306,7 @@ export function buildCreateJobPayload(
     (qaMode === undefined && (qualityTier === "balanced" || qualityTier === "strict"));
   const effectiveReview = resolveEffectiveReviewCandidates(manifest, reviewCandidates);
 
-  const reviewFrame = !isVideo && effectiveReview && manifest.brief.studioType !== "ingredients";
+  const reviewFrame = !isVideo && effectiveReview;
   const reviewVideo =
     isVideo &&
     effectiveReview &&
