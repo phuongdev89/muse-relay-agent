@@ -213,12 +213,12 @@ export function buildCreateJobPayload(
     if (studioType === "ingredients") {
       videoMode = "ingredients";
       const startAsset = findVerifiedSceneAssetId(manifest, scene.id, scene.startImagePath);
-      const endAsset = findVerifiedSceneAssetId(manifest, scene.id, scene.endImagePath);
-      if (startAsset && startAsset !== endAsset) {
+      const sceneKeyframes = findSceneKeyframeAssetIds(manifest, scene.id);
+      if (startAsset) {
         candidateRefs.push(startAsset);
       }
       for (const refId of scene.referenceAssetIds) {
-        if (endAsset && refId === endAsset) continue;
+        if (sceneKeyframes.has(refId)) continue;
         if (!candidateRefs.includes(refId)) candidateRefs.push(refId);
       }
     } else {
@@ -337,6 +337,41 @@ export function buildCreateJobPayload(
     ...(options?.preferredAgent ? { preferred_agent: options.preferredAgent } : {}),
     ...(options?.excludeAgentIds?.length ? { exclude_agent_ids: options.excludeAgentIds } : {}),
   };
+}
+
+/**
+ * Returns asset IDs belonging to start/end keyframes of `sceneId` so stale
+ * keyframes (e.g. a replaced start frame A) are never kept in `reference_asset_ids`.
+ */
+export function findSceneKeyframeAssetIds(
+  manifest: ProjectManifest,
+  sceneId: string,
+): Set<string> {
+  const scene = manifest.scenes.find((s) => s.id === sceneId);
+  const ids = new Set<string>();
+  for (const asset of Object.values(manifest.assets)) {
+    if (asset.sceneId !== sceneId) continue;
+    if (
+      (scene?.startImagePath && asset.relativePath === scene.startImagePath) ||
+      (scene?.endImagePath && asset.relativePath === scene.endImagePath)
+    ) {
+      ids.add(asset.assetId);
+      continue;
+    }
+    const jobNode = asset.jobId ? manifest.jobs[asset.jobId]?.nodeType : undefined;
+    if (jobNode === "start" || jobNode === "end") {
+      ids.add(asset.assetId);
+      continue;
+    }
+    const fileName = asset.relativePath.split("/").pop() ?? "";
+    if (
+      (asset.kind === "image" || asset.kind === "reference") &&
+      (fileName.startsWith("start") || fileName.startsWith("end"))
+    ) {
+      ids.add(asset.assetId);
+    }
+  }
+  return ids;
 }
 
 function findVerifiedSceneAssetId(

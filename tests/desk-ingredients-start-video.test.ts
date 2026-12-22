@@ -12,7 +12,7 @@ import type { CreateJobRequest, GatewayCapabilities, GatewayJob } from "../src/t
 import { dispatchAndPollSceneJobs, getRequiredNodes } from "../src/workflow/orchestrator.js";
 import { buildCreateJobPayload, buildCreateProjectPayload } from "../src/workflow/payloads.js";
 import { planProject } from "../src/workflow/planner.js";
-import { resumeProject } from "../src/workflow/recovery.js";
+import { resumeProject, retryScenes } from "../src/workflow/recovery.js";
 
 const PNG_1X1 = Buffer.from(
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=",
@@ -474,6 +474,125 @@ test("Ingredients text-to-video (--no-keyframes) and Start-End Frames preserve e
       createdJobs.map((j) => `${j.scene_id}:${j.node_type}`).sort(),
       ["scene-1:video", "scene-2:video"],
     );
+  } finally {
+    await rm(ws, { recursive: true, force: true });
+  }
+});
+
+test("Ingredients select-frame A -> dispatch video -> select-frame B -> resume replaces A with B and keeps original refs within limit", async () => {
+  const caps = makeIngredientsCaps({ max_reference_assets: 5 });
+  const { ws, client } = await setupTwoSceneIngredientsWorkspace("desk-ing-replace-ab-", caps, {
+    refCount: 2,
+    qaMode: "careful",
+  });
+  try {
+    const initialManifest = await readManifest(ws);
+    const origRefs = [...initialManifest.scenes[0]!.referenceAssetIds];
+    assert.equal(origRefs.length, 2);
+
+    // 1. Pause on scene-1/start candidate review
+    const firstPause = await resumeProject({
+      workspaceDir: ws,
+      client,
+      reviewCandidates: true,
+      noEarlyReview: true,
+      pollIntervalMs: 50,
+      timeoutMs: 10_000,
+      quiet: true,
+    });
+    const startJob = Object.values(firstPause.manifest.jobs).find(
+      (j) => j.sceneId === "scene-1" && j.nodeType === "start",
+    )!;
+    assert.ok(startJob.assetIds.length >= 2);
+    const assetA = startJob.assetIds[0]!;
+
+    const mockStatePath = path.join(ws, "mock-state.json");
+
+    // 2. Select A
+    await runSelectFrameCommand([
+      "--workspace",
+      ws,
+      "--job",
+      startJob.jobId,
+      "--asset",
+      assetA,
+      "--gateway",
+      "mock",
+      "--mock-state",
+      mockStatePath,
+    ]);
+
+    // 3. Dispatch video for scene-1 using A (and scene-2/start in parallel, pausing on scene-2/start)
+    const videoPayloads: CreateJobRequest[] = [];
+    const origCreateJob = client.createJob.bind(client);
+    client.createJob = async (projectId, body, idempotencyKey) => {
+      if (body.scene_id === "scene-1" && body.node_type === "video") {
+        videoPayloads.push(body);
+      }
+      return origCreateJob(projectId, body, idempotencyKey);
+    };
+
+    await resumeProject({
+      workspaceDir: ws,
+      client,
+      reviewCandidates: true,
+      noEarlyReview: true,
+      pollIntervalMs: 50,
+      timeoutMs: 10_000,
+      quiet: true,
+    });
+    assert.equal(videoPayloads.length, 1);
+    assert.deepEqual(videoPayloads[0]!.reference_asset_ids, [assetA, ...origRefs]);
+
+    // 4. Retry scene-1/start in a new round, select B -> resets video and removes A from referenceAssetIds
+    const retryStartRes = await retryScenes({
+      workspaceDir: ws,
+      client,
+      sceneIds: ["scene-1"],
+      nodeType: "start",
+      reviewCandidates: true,
+      pollIntervalMs: 50,
+      timeoutMs: 10_000,
+    });
+    const newStartJob = retryStartRes.results[0]!.job!;
+    const assetB = newStartJob.asset_ids[0]!;
+    assert.notEqual(assetA, assetB);
+
+    const selectBRes = await runSelectFrameCommand([
+      "--workspace",
+      ws,
+      "--job",
+      newStartJob.id,
+      "--asset",
+      assetB,
+      "--gateway",
+      "mock",
+      "--mock-state",
+      mockStatePath,
+    ]);
+    assert.equal(selectBRes.replaced, true);
+    assert.deepEqual(selectBRes.resetNodes, ["video"]);
+
+    const afterSelectB = await readManifest(ws);
+    const scene1AfterB = afterSelectB.scenes.find((s) => s.id === "scene-1")!;
+    assert.equal(scene1AfterB.videoPath, undefined);
+    assert.equal(scene1AfterB.referenceAssetIds.includes(assetA), false);
+
+    // 5. Resume again -> dispatches new video for scene-1 prioritizing B, excluding A, and keeping origRefs
+    await resumeProject({
+      workspaceDir: ws,
+      client,
+      reviewCandidates: true,
+      noEarlyReview: true,
+      pollIntervalMs: 50,
+      timeoutMs: 10_000,
+      quiet: true,
+    });
+    assert.equal(videoPayloads.length, 2);
+    const secondPayload = videoPayloads[1]!;
+    assert.equal(secondPayload.reference_asset_ids?.[0], assetB);
+    assert.equal(secondPayload.reference_asset_ids?.includes(assetA), false);
+    assert.deepEqual(secondPayload.reference_asset_ids, [assetB, ...origRefs]);
   } finally {
     await rm(ws, { recursive: true, force: true });
   }

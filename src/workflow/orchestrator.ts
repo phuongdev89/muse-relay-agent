@@ -21,6 +21,7 @@ import { reviseScene } from "./planner.js";
 import {
   buildCreateJobPayload,
   buildVideoCapabilityWarnings,
+  findSceneKeyframeAssetIds,
   resolveNodeTargetCount,
   sleep,
   supportsVideoFrameReferences,
@@ -425,11 +426,7 @@ export async function dispatchAndPollSceneJobs(
                 (a) => a.sceneId === scene.id && a.relativePath === scene.startImagePath && a.verified,
               )?.assetId
             : undefined;
-          const endAssetId = scene.endImagePath
-            ? Object.values(manifest.assets).find(
-                (a) => a.sceneId === scene.id && a.relativePath === scene.endImagePath && a.verified,
-              )?.assetId
-            : undefined;
+          const sceneKeyframes = findSceneKeyframeAssetIds(manifest, scene.id);
           const ingredientsCap = manifest.orchestrator === "desk" ? 3 : 5;
           const effectiveIngredientsMax = Math.min(
             capabilities.video.max_reference_assets,
@@ -445,16 +442,19 @@ export async function dispatchAndPollSceneJobs(
             );
           }
           if (typeof client.reviseScene === "function" && startAssetId) {
+            const hasStaleKeyframeRef = scene.referenceAssetIds.some(
+              (id) => id !== startAssetId && sceneKeyframes.has(id),
+            );
             const needsDeskRefSync =
               !scene.referenceAssetIds.includes(startAssetId) ||
               scene.referenceAssetIds[0] !== startAssetId ||
               scene.referenceAssetIds.length > effectiveIngredientsMax ||
-              (Boolean(endAssetId) && scene.referenceAssetIds.includes(endAssetId!));
+              hasStaleKeyframeRef;
             if (needsDeskRefSync) {
               const nextRefs = [
                 startAssetId,
                 ...scene.referenceAssetIds
-                  .filter((id) => id !== startAssetId && id !== endAssetId)
+                  .filter((id) => id !== startAssetId && !sceneKeyframes.has(id))
                   .slice(0, Math.max(0, effectiveIngredientsMax - 1)),
               ];
               const revised = await reviseScene({
