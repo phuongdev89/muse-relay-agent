@@ -255,7 +255,7 @@ Lock screen direction (`screen_direction`: `left-to-right` | `right-to-left` | `
 - Describe **positively** what IS in the frame (subjects, wardrobe, materials, lighting, action, camera framing).
 - Avoid negative phrases like `"no signs"`, `"no cordless drill"`, `"no text"`, or `"without ..."` — diffusion and video models often render the negated object instead of omitting it.
 
-Run `desk plan` to inspect capabilities, upload `refs/*` (deduplicated by SHA-256), attach references to available canvas slots when the Gateway supports it, generate `storyboard/script.md`, `storyboard/characters.md`, and `storyboard/storyboard.json`, and sync `PUT /projects/{id}/storyboard`:
+Run `desk plan` to inspect capabilities, upload `refs/*` (deduplicated by SHA-256), attach references to available canvas slots when the Gateway supports it, generate `storyboard/script.md`, `storyboard/characters.md`, and `storyboard/storyboard.json`, and sync `PUT /projects/{id}/storyboard`. If `init` or `plan` returns a `warnings` entry with `code: "start_end_frames_unsupported"`, the Gateway does not support exact two-keyframe locking (`supports_start_end_frames: false`): switch to `--studio-type ingredients` or route affected scenes to an external first/last-frame service.
 
 ```bash
 desk plan --workspace ./my-project

@@ -328,6 +328,8 @@ export interface GatewayCapabilities {
     max_reference_assets: number;
     max_file_size_mb: number;
     supports_start_end_frames?: boolean;
+    supports_frame_references?: boolean;
+    supports_text?: boolean;
   };
   groups_enabled: boolean;
   polling_interval_ms: number;

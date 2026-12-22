@@ -2,7 +2,9 @@
 
 > Local Desk CLI, crash-safe workspace manager, and Agent Skill for orchestrating end-to-end video production with **Muse Relay Studio** from **Codex** and **Antigravity**.
 
-`muse-relay-agent` lets a desktop coding agent take a user brief from initial storyboard planning through idempotent remote image/video generation, optional agent group collaboration, local FFmpeg assembly, `ffprobe` quality verification, and final export upload—while keeping local intent state in `project.json` and syncing against the `/api/desk/v1` Relay Gateway.
+`muse-relay-agent` lets a desktop coding agent take a user brief from initial storyboard planning through idempotent remote image/video generation, optional agent group collaboration, local FFmpeg assembly, `ffprobe` quality verification, and final export upload—while keeping local intent state in `project.json` and syncing against the `/api/desk/v1` Relay Gateway (backed directly by Muse4AI on Relay; the legacy Helper protocol is retired).
+
+Standard workflow for both **Codex** and **Antigravity**: `bootstrap → capabilities → init (or sync) → plan → resume → retry (when needed) → export`. Use the `deskBin` path returned by `scripts/bootstrap.sh` (prefer `muse-desk` over `desk` on Windows).
 
 ---
 

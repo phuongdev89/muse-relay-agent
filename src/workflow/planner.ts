@@ -32,9 +32,11 @@ import type {
   StoryboardScene,
 } from "../types.js";
 import {
+  buildVideoCapabilityWarnings,
   intentStatusForError,
   listAllAssets,
   withTransientRetry,
+  type VideoCapabilityWarning,
 } from "./payloads.js";
 
 const IMAGE_MIME_BY_EXT: Record<string, string> = {
@@ -49,6 +51,15 @@ export interface PlannedDurationsResult {
   totalPlannedSeconds: number;
   exactMatch: boolean;
   editorialTrimNote?: string;
+}
+
+function getSupportedVideoDurations(capabilities: GatewayCapabilities): number[] {
+  const maxDuration = capabilities.video.max_duration_seconds;
+  const raw = capabilities.video.supported_durations_seconds;
+  if (typeof maxDuration === "number" && Number.isFinite(maxDuration) && maxDuration > 0) {
+    return raw.filter((d) => d <= maxDuration);
+  }
+  return raw;
 }
 
 /**
@@ -169,6 +180,13 @@ export interface PlanProjectOptions {
   confirmPrompt?: boolean;
 }
 
+export interface PlanWarning {
+  code: string;
+  message: string;
+  remediation?: string;
+  affectedSceneIds?: string[];
+}
+
 export interface PlanProjectResult {
   manifest: ProjectManifest;
   capabilities: GatewayCapabilities;
@@ -179,6 +197,7 @@ export interface PlanProjectResult {
     characters: string;
     storyboard: string;
   };
+  warnings?: PlanWarning[];
 }
 
 /**
@@ -248,7 +267,7 @@ export async function planProject(
   } else {
     const split = planSceneDurations(
       manifest.brief.targetDurationSeconds,
-      capabilities.video.supported_durations_seconds,
+      getSupportedVideoDurations(capabilities),
     );
     const roles = assignSceneRoles(split.durations.length);
     const prevRefsById = new Map(
@@ -365,12 +384,21 @@ export async function planProject(
       }
     }
   }
+  const externalScenes = scenes
+    .filter((s) => s.requires_external_first_last_frame === true)
+    .map((s) => s.id);
+  const warnings: VideoCapabilityWarning[] = buildVideoCapabilityWarnings(capabilities, {
+    studioType: manifest.brief.studioType,
+    affectedSceneIds: externalScenes,
+  });
+
   return {
     manifest: updatedManifest,
     capabilities,
     storyboard: { ...response, state_revision: updatedManifest.stateRevision },
     uploadedReferenceAssetIds,
     storyboardFiles,
+    ...(warnings.length > 0 ? { warnings } : {}),
   };
 }
 
@@ -427,10 +455,22 @@ export async function reviseScene(
       );
     }
     const capabilities = await withTransientRetry(() => client.getCapabilities());
-    if (!capabilities.video.supported_durations_seconds.includes(options.duration_seconds)) {
+    const maxDuration = capabilities.video.max_duration_seconds;
+    if (
+      typeof maxDuration === "number" &&
+      Number.isFinite(maxDuration) &&
+      options.duration_seconds > maxDuration
+    ) {
       throw new CliError(
         "invalid_arguments",
-        `Duration ${options.duration_seconds}s is not supported by Relay capabilities [${capabilities.video.supported_durations_seconds.join(", ")}].`,
+        `Duration ${options.duration_seconds}s exceeds Relay hard limit max_duration_seconds=${maxDuration}s.`,
+      );
+    }
+    const supported = getSupportedVideoDurations(capabilities);
+    if (!supported.includes(options.duration_seconds)) {
+      throw new CliError(
+        "invalid_arguments",
+        `Duration ${options.duration_seconds}s is not supported by Relay capabilities [${supported.join(", ")}].`,
       );
     }
   }
@@ -1033,9 +1073,15 @@ async function loadCustomScenesFile(
     throw new Error(`Scenes file ${scenesFile} must contain at least one scene`);
   }
 
+  const maxDuration = capabilities.video.max_duration_seconds;
   const supported = new Set(capabilities.video.supported_durations_seconds);
   const scenes: StoryboardScene[] = rawScenes.map((rawScene, idx) => {
     const scene = normalizeCustomScene(rawScene, idx, rawScenes.length, isIngredientsMode);
+    if (typeof maxDuration === "number" && Number.isFinite(maxDuration) && scene.duration_seconds > maxDuration) {
+      throw new Error(
+        `Scene '${scene.id || idx + 1}' duration ${scene.duration_seconds}s exceeds Relay hard limit max_duration_seconds=${maxDuration}s`,
+      );
+    }
     if (!supported.has(scene.duration_seconds)) {
       throw new Error(
         `Scene '${scene.id || idx + 1}' duration ${scene.duration_seconds}s is not supported by Relay capabilities [${[...supported].join(", ")}]`,

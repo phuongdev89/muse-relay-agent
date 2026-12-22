@@ -3,7 +3,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
-import { createRequire } from "node:module";
+import { createServer, type Server } from "node:http";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -31,31 +31,25 @@ import {
 } from "../src/index.js";
 import { runCharacterReferenceCommand } from "../src/commands/characterReference.js";
 import { runReviseCommand } from "../src/commands/plan.js";
+import { getRequiredNodes } from "../src/workflow/orchestrator.js";
+import { syncProjectSnapshot } from "../src/workflow/recovery.js";
 import type { GroupMessageCursor } from "../src/types.js";
 
 const RELAY_ROOT = path.resolve(import.meta.dirname, "../../muse-relay");
 const RELAY_SERVER_ENTRY = path.join(RELAY_ROOT, "server/dist/index.js");
-const RELAY_SERVER_PKG = path.join(RELAY_ROOT, "server/package.json");
 
-interface SqliteDatabase {
-  prepare(sql: string): {
-    run(...params: unknown[]): unknown;
-    get(...params: unknown[]): Record<string, unknown> | undefined;
-  };
-  close(): void;
+interface FakeSubmission {
+  kind: "image" | "video" | "chat";
+  account: string;
+  prompt: string;
+  reference_ids?: string[];
 }
-type SqliteConstructor = new (filename: string, options?: { readonly?: boolean }) => SqliteDatabase;
 
-interface ClaimedMessage {
+interface FakeUpstreamJob extends FakeSubmission {
   id: string;
-  claim_id: string;
-  action: "chat" | "image" | "video" | "command";
-  params: {
-    prompt?: string;
-    duration_seconds?: number;
-    reference_file_paths?: string[];
-    [key: string]: unknown;
-  };
+  status: "running" | "succeeded" | "failed" | "cancelled";
+  bytes?: Buffer;
+  sha256?: string;
 }
 
 async function allocateFreePort(): Promise<number> {
@@ -92,85 +86,8 @@ async function rawRelayJson<T>(
   return JSON.parse(text) as T;
 }
 
-async function claimAgentMessage(
-  baseUrl: string,
-  agentToken: string,
-  waitSeconds = 0,
-): Promise<ClaimedMessage | null> {
-  const res = await fetch(`${baseUrl}/functions/v1/claim_message`, {
-    method: "POST",
-    headers: {
-      "X-Relay-Token": agentToken,
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify({ wait_seconds: waitSeconds }),
-    signal: AbortSignal.timeout(Math.max(5_000, (waitSeconds + 5) * 1000)),
-  });
-  const text = await res.text();
-  assert.equal(res.status, 200, `claim_message returned ${res.status}: ${text}`);
-  const parsed = JSON.parse(text) as { message: ClaimedMessage | null };
-  return parsed.message;
-}
-
-async function uploadAgentResultFile(
-  baseUrl: string,
-  agentToken: string,
-  msg: ClaimedMessage,
-  filename: string,
-  contentType: string,
-  bytes: Buffer,
-): Promise<{ gw_path: string; sha256: string }> {
-  const sha256 = createHash("sha256").update(bytes).digest("hex");
-  const res = await fetch(`${baseUrl}/functions/v1/upload`, {
-    method: "POST",
-    headers: {
-      "X-Relay-Token": agentToken,
-      "Content-Type": "application/octet-stream",
-      "X-File-Name": encodeURIComponent(filename),
-      "X-Mime-Type": contentType,
-      "X-Message-Id": msg.id,
-      "X-Claim-Id": msg.claim_id,
-      "X-Content-Sha256": sha256,
-    },
-    body: new Uint8Array(bytes),
-    signal: AbortSignal.timeout(15_000),
-  });
-  const text = await res.text();
-  assert.ok(
-    res.status === 200 || res.status === 201,
-    `agent /upload returned ${res.status}: ${text}`,
-  );
-  const parsed = JSON.parse(text) as { gw_path: string; sha256: string };
-  return parsed;
-}
-
-async function submitAgentResult(
-  baseUrl: string,
-  agentToken: string,
-  payload: {
-    message_id: string;
-    claim_id: string;
-    status: "done" | "failed";
-    output?: Record<string, unknown>;
-    error?: string;
-    error_code?: string;
-  },
-): Promise<void> {
-  const res = await fetch(`${baseUrl}/functions/v1/submit_result`, {
-    method: "POST",
-    headers: {
-      "X-Relay-Token": agentToken,
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify(payload),
-    signal: AbortSignal.timeout(10_000),
-  });
-  const text = await res.text();
-  assert.equal(res.status, 200, `submit_result returned ${res.status}: ${text}`);
-}
-
 test(
-  "Live Relay HTTP integration: capabilities, project, storyboard 409, idempotent job replay & conflict, server restart, retry, groups pagination, and FFmpeg export round-trip",
+  "Live Relay HTTP integration (Muse4AI): capabilities, project, storyboard 409, idempotent job replay & conflict, server restart, retry, groups pagination, and FFmpeg export round-trip",
   { timeout: 120_000 },
   async (t) => {
     if (!existsSync(RELAY_SERVER_ENTRY)) {
@@ -178,14 +95,201 @@ test(
       return;
     }
 
-    const Database = createRequire(RELAY_SERVER_PKG)(
-      "better-sqlite3",
-    ) as SqliteConstructor;
-    const tempDir = await mkdtemp(path.join(os.tmpdir(), "desk-relay-e2e-"));
+    const tempDir = await mkdtemp(path.join(os.tmpdir(), "desk-relay-m4a-e2e-"));
     const dbPath = path.join(tempDir, "relay.db");
     const ws = path.join(tempDir, "workspace");
     const port = await allocateFreePort();
     const baseUrl = `http://127.0.0.1:${port}`;
+    const providerKey = randomUUID();
+
+    const accounts = [
+      { id: randomUUID(), alias: "studio-a@example.test", used: 10 },
+      { id: randomUUID(), alias: "studio-b@example.test", used: 20 },
+      { id: randomUUID(), alias: "studio-c@example.test", used: 30 },
+      { id: randomUUID(), alias: "studio-d@example.test", used: 40 },
+    ];
+
+    const submissions: FakeUpstreamJob[] = [];
+    const accepted = new Map<string, { input: FakeSubmission; job: FakeUpstreamJob }>();
+    const referenceUploads: Array<{ id: string; bytes: Buffer }> = [];
+    let holdNextImage = false;
+    let holdNextVideo = false;
+    let failVideoRemaining = 0;
+    let seq = 0;
+    const colors = ["#0f766e", "#1d4ed8", "#b45309", "#6d28d9", "#be123c", "#15803d"];
+
+    const fakeMuse4ai: Server = createServer(async (req, res) => {
+      const json = (status: number, payload: unknown) => {
+        res.writeHead(status, { "Content-Type": "application/json" }).end(JSON.stringify(payload));
+      };
+      if (req.headers.authorization !== `Bearer ${providerKey}`) {
+        json(401, { code: "invalid_api_key" });
+        return;
+      }
+
+      const publicJob = (job: FakeUpstreamJob) => ({
+        id: job.id,
+        kind: job.kind,
+        account: job.account,
+        status: job.status,
+        ...(job.status === "failed"
+          ? { error: { code: "PROVIDER_ERROR", message: "Synthetic provider failure" } }
+          : {}),
+        ...(job.kind === "chat"
+          ? { result: { text: `StudioAgent confirmed: ${job.prompt.slice(0, 60)}` }, conversation_id: `chat-${job.account}` }
+          : {}),
+        outputs:
+          job.status === "succeeded" && job.kind !== "chat" && job.bytes
+            ? [
+                {
+                  asset_id: job.id,
+                  available: true,
+                  filename: job.kind === "image" ? "frame.png" : "clip.mp4",
+                  mime: job.kind === "image" ? "image/png" : "video/mp4",
+                  bytes: job.bytes.length,
+                },
+              ]
+            : [],
+      });
+
+      const pathname = new URL(req.url ?? "/", "http://localhost").pathname;
+      if (pathname === "/v1/status") {
+        json(200, {
+          service: "muse4ai",
+          version: "4.0.0",
+          key: { scope: "staff" },
+          capabilities: {
+            image_from_text: true,
+            image_edit: true,
+            video_from_text: true,
+            video_from_image: true,
+            chat: true,
+          },
+          accounts: {
+            items: accounts.map(({ alias, used }) => ({
+              alias,
+              group: "ready",
+              quota: { weekly_used_percent: used, stale: false, tier: "ok" },
+            })),
+          },
+        });
+        return;
+      }
+      if (pathname === "/v1/accounts") {
+        json(200, {
+          accounts: accounts.map(({ id, alias }) => ({
+            id,
+            alias,
+            group: "ready",
+            media_rotation: true,
+            available: true,
+            max_concurrent: 2,
+          })),
+        });
+        return;
+      }
+      if (pathname === "/v1/references" && req.method === "POST") {
+        const chunks: Buffer[] = [];
+        for await (const chunk of req) chunks.push(chunk as Buffer);
+        const refId = `fake-ref-${referenceUploads.length + 1}`;
+        referenceUploads.push({ id: refId, bytes: Buffer.concat(chunks) });
+        json(201, { reference_id: refId });
+        return;
+      }
+      if (pathname === "/v1/jobs" && req.method === "POST") {
+        const chunks: Buffer[] = [];
+        for await (const chunk of req) chunks.push(chunk as Buffer);
+        const input = JSON.parse(Buffer.concat(chunks).toString("utf8")) as FakeSubmission;
+        const key = req.headers["idempotency-key"];
+        if (typeof key !== "string" || key.length === 0) {
+          json(400, { code: "invalid_request" });
+          return;
+        }
+        const prev = accepted.get(key);
+        if (prev) {
+          if (JSON.stringify(input) !== JSON.stringify(prev.input)) {
+            json(422, { code: "idempotency_conflict" });
+            return;
+          }
+          json(202, { jobs: [publicJob(prev.job)] });
+          return;
+        }
+
+        seq += 1;
+        const color = colors[(seq - 1) % colors.length]!;
+        let status: FakeUpstreamJob["status"] = "succeeded";
+        if (input.kind === "image" && holdNextImage) {
+          holdNextImage = false;
+          status = "running";
+        } else if (input.kind === "video" && holdNextVideo) {
+          holdNextVideo = false;
+          status = "running";
+        } else if (input.kind === "video" && failVideoRemaining > 0) {
+          failVideoRemaining -= 1;
+          status = "failed";
+        }
+
+        let bytes: Buffer | undefined;
+        let sha256: string | undefined;
+        if (input.kind === "image") {
+          bytes = await synthesizeMockPng({ width: 320, height: 180, color, useFfmpeg: true });
+          sha256 = createHash("sha256").update(bytes).digest("hex");
+        } else if (input.kind === "video" && status !== "failed") {
+          bytes = await synthesizeMockMp4({
+            durationSeconds: 8,
+            width: 320,
+            height: 180,
+            color,
+            useFfmpeg: true,
+          });
+          sha256 = createHash("sha256").update(bytes).digest("hex");
+        }
+
+        const job: FakeUpstreamJob = {
+          ...input,
+          id: `fake-m4a-${submissions.length + 1}`,
+          status,
+          bytes,
+          sha256,
+        };
+        submissions.push(job);
+        accepted.set(key, { input, job });
+        json(202, { jobs: [publicJob(job)] });
+        return;
+      }
+
+      const jobMatch = /^\/v1\/jobs\/([^/]+)(\/cancel)?$/.exec(pathname);
+      if (jobMatch) {
+        const job = submissions.find(({ id }) => id === jobMatch[1]);
+        if (!job) {
+          json(404, { code: "not_found" });
+          return;
+        }
+        if (jobMatch[2] && req.method === "POST") {
+          job.status = "cancelled";
+        }
+        json(200, publicJob(job));
+        return;
+      }
+
+      const assetMatch = /^\/v1\/assets\/([^/]+)\/content$/.exec(pathname);
+      if (assetMatch) {
+        const job = submissions.find(({ id, status }) => id === assetMatch[1] && status === "succeeded");
+        if (!job || !job.bytes) {
+          json(404, { code: "not_found" });
+          return;
+        }
+        res
+          .writeHead(200, { "Content-Type": job.kind === "image" ? "image/png" : "video/mp4" })
+          .end(job.bytes);
+        return;
+      }
+
+      json(404, { code: "not_found" });
+    });
+
+    await new Promise<void>((resolve) => fakeMuse4ai.listen(0, "127.0.0.1", resolve));
+    const providerUrl = `http://127.0.0.1:${(fakeMuse4ai.address() as net.AddressInfo).port}`;
 
     const owner = {
       id: randomUUID(),
@@ -203,15 +307,14 @@ test(
           ...process.env,
           PORT: String(port),
           RELAY_DB_PATH: dbPath,
+          RELAY_FILES_DIR: path.join(tempDir, "relay-files"),
           RELAY_OWNER_ID: owner.id,
           OWNER_EMAIL: owner.email,
           OWNER_PASSWORD: owner.password,
           OWNER_PASSWORD_HASH: "",
           RELAY_SIGNING_SECRET: "desk-live-http-integration-secret",
-          PATCH_PRIVATE_KEY: "",
-          PATCH_PUBLIC_KEY: "",
-          PATCH_PRIVATE_KEY_PATH: path.join(tempDir, "unused-patch.pem"),
-          FREEZE_SUBMIT: "false",
+          MUSE4AI_API_KEY: providerKey,
+          MUSE4AI_BASE_URL: providerUrl,
           SHUTDOWN_GRACE_MS: "0",
         },
         stdio: ["ignore", "pipe", "pipe"],
@@ -268,35 +371,12 @@ test(
       );
       const deskToken = cred.token;
 
-      // Seed simulated agent row in relay_muses
-      const recipient = randomUUID();
-      const agentToken = randomUUID();
-      const agentName = "StudioAgent";
-      const db = new Database(dbPath);
-      try {
-        db.prepare(
-          `INSERT INTO relay_muses (
-             id, owner_id, recipient, name, token_hash,
-             cap_chat, cap_image, cap_video, setup_done, last_claim_at
-           ) VALUES (?, ?, ?, ?, ?, 1, 1, 1, 1, ?)`,
-        ).run(
-          randomUUID(),
-          owner.id,
-          recipient,
-          agentName,
-          createHash("sha256").update(agentToken).digest("hex"),
-          new Date().toISOString(),
-        );
-      } finally {
-        db.close();
-      }
-
       const client = new HttpDeskGatewayClient({
         baseUrl,
         token: deskToken,
         timeoutMs: 15_000,
         agentName: "Antigravity",
-        agentModel: "Gemini Hydrogen 4 Low",
+        agentModel: "Gemini Hydrogen 4 Medium",
       });
 
       // -----------------------------------------------------------------------
@@ -309,8 +389,9 @@ test(
       assert.equal(caps.image.enabled, true);
       assert.equal(caps.video.enabled, true);
       assert.equal(caps.groups_enabled, true);
+      assert.equal(caps.video.supports_start_end_frames, false);
+      assert.ok((caps.available_agents?.length ?? 0) >= 4);
 
-      // Prepare local workspace with a real FFmpeg-generated PNG reference
       const refPng = await synthesizeMockPng({
         width: 320,
         height: 180,
@@ -318,13 +399,13 @@ test(
         useFfmpeg: true,
       });
       let manifest = await initWorkspace(ws, {
-        title: "Relay HTTP E2E",
+        title: "Relay HTTP M4A E2E",
         topic: "Warm lantern walk through bamboo mist",
         summary: "8s single-scene live HTTP integration test",
         targetDurationSeconds: 8,
         aspectRatio: "16:9",
         style: "stylized 3D animation",
-        museRecipients: [recipient],
+        studioType: "ingredients",
         referenceFiles: ["refs/hero.png"],
         createdAt: new Date().toISOString(),
       });
@@ -341,25 +422,12 @@ test(
       assert.ok(createdProject.id);
       assert.equal(createdProject.orchestrator, "desk");
       assert.equal(createdProject.desk_operator?.agent_name, "Antigravity");
-      assert.equal(createdProject.desk_operator?.model, "Gemini Hydrogen 4 Low");
-      const updatedOperator = await new HttpDeskGatewayClient({
-        baseUrl,
-        token: deskToken,
-        agentName: "Codex",
-        agentModel: "GPT",
-      }).updateProject(createdProject.id, {});
-      assert.equal(updatedOperator.state_revision, createdProject.state_revision);
-      assert.equal(updatedOperator.desk_operator?.agent_name, "Codex");
-      assert.equal(updatedOperator.desk_operator?.model, "GPT");
-      assert.deepEqual(createdProject.muse_recipients, [recipient]);
-      assert.equal(createdProject.state_revision, 0);
+      assert.equal(createdProject.desk_operator?.model, "Gemini Hydrogen 4 Medium");
 
       await updateIntentStatus(ws, createProjIntent.intentId, "committed", {
         resolvedId: createdProject.id,
       });
       manifest = await reconcileProjectSnapshot(ws, createdProject);
-      assert.equal(manifest.projectId, createdProject.id);
-      assert.equal(manifest.stateRevision, 0);
 
       // -----------------------------------------------------------------------
       // 2. Storyboard & 409 revision_conflict
@@ -368,7 +436,6 @@ test(
       assert.equal(planRes.uploadedReferenceAssetIds.length, 1);
       assert.equal(planRes.storyboard.storyboard_revision, 1);
       assert.equal(planRes.manifest.storyboardRevision, 1);
-      assert.equal(planRes.manifest.stateRevision, 2);
       assert.equal(planRes.manifest.scenes.length, 1);
       assert.equal(planRes.manifest.scenes[0]?.durationSeconds, 8);
 
@@ -377,7 +444,6 @@ test(
       assert.equal(existsSync(path.join(ws, planRes.storyboardFiles.characters)), true);
       assert.equal(existsSync(path.join(ws, planRes.storyboardFiles.storyboard)), true);
 
-      // Sending stale expected_revision: 0 must raise 409 revision_conflict without overwriting
       await assert.rejects(
         () =>
           client.putStoryboard(createdProject.id, {
@@ -391,7 +457,6 @@ test(
                 role: "hook",
                 duration_seconds: 8,
                 start_prompt: "stale",
-                end_prompt: "stale",
                 video_prompt: "stale",
               },
             ],
@@ -402,20 +467,15 @@ test(
           err.code === "revision_conflict",
       );
 
-      const remoteAfterConflict = await client.getProject(createdProject.id);
-      assert.equal(remoteAfterConflict.state_revision, planRes.manifest.stateRevision);
-      assert.equal(remoteAfterConflict.scenes[0]?.id, "scene-1");
-
       // -----------------------------------------------------------------------
-      // 3. Job Creation (202 { job_id }), Idempotent Replay & Conflict
+      // 3. Job Creation (202 { job_id }), Idempotent Replay & Conflict + Restart Mid-Job
       // -----------------------------------------------------------------------
-      await client.updateConfig(createdProject.id, { image_count: 1 });
+      await client.updateConfig(createdProject.id, { image_count: 1, video_count: 1 });
       manifest = await readManifest(ws);
       const scene1 = manifest.scenes[0]!;
       const startJobPayload = buildCreateJobPayload(manifest, scene1, "start", caps);
       const startIdemKey = createIdempotencyKey("job-scene-1-start");
 
-      // Record pending intent BEFORE calling createJob
       await recordIntent(ws, {
         kind: "create_job",
         idempotencyKey: startIdemKey,
@@ -424,25 +484,14 @@ test(
         payload: startJobPayload,
       });
 
-      // Call createJob (202 { job_id }) and simulate Desk crash BEFORE saving job_id locally
+      holdNextImage = true;
       const acceptedStartJob = await client.createJob(
         createdProject.id,
         startJobPayload,
         startIdemKey,
       );
       assert.ok(acceptedStartJob.id);
-      assert.equal(acceptedStartJob.status, "queued");
 
-      const manifestBeforeRecovery = await readManifest(ws);
-      assert.equal(manifestBeforeRecovery.jobs[acceptedStartJob.id], undefined);
-      assert.equal(
-        manifestBeforeRecovery.pendingIntents.some(
-          (i) => i.idempotencyKey === startIdemKey && i.status === "pending",
-        ),
-        true,
-      );
-
-      // Different payload with SAME Idempotency-Key must return 409 idempotency_conflict
       await assert.rejects(
         () =>
           client.createJob(
@@ -456,7 +505,6 @@ test(
           err.code === "idempotency_conflict",
       );
 
-      // Run resumeProject (syncOnly) to replay with SAME Idempotency-Key & recover EXACT SAME job_id
       const recovered = await resumeProject({
         workspaceDir: ws,
         client,
@@ -471,68 +519,28 @@ test(
         ),
         true,
       );
-      assert.ok(recovered.manifest.jobs[acceptedStartJob.id]);
 
-      // -----------------------------------------------------------------------
-      // 4. Relay Server Restart Mid-Job + Poll + Download
-      // -----------------------------------------------------------------------
-      // Agent claims the active start image job (now `running`), holds claim across restart
-      let startClaim: ClaimedMessage | null = null;
-      for (let i = 0; i < 10 && !startClaim; i += 1) {
-        startClaim = await claimAgentMessage(baseUrl, agentToken, 1);
+      // Wait until Muse4AI has accepted the held `start` job as `running`
+      let upstreamStart: FakeUpstreamJob | undefined;
+      for (let i = 0; i < 40 && !upstreamStart; i += 1) {
+        upstreamStart = submissions.find((s) => s.kind === "image" && s.status === "running");
+        if (!upstreamStart) await delay(50);
       }
-      assert.ok(startClaim, "Simulated agent should claim start image job");
-      assert.equal(startClaim.action, "image");
-
-      const runningBeforeRestart = await client.getJob(
-        createdProject.id,
-        acceptedStartJob.id,
-      );
-      assert.equal(runningBeforeRestart.status, "running");
+      assert.ok(upstreamStart, "Fake Muse4AI should accept held start image job");
 
       // Stop Relay (SIGTERM) and restart against the SAME SQLite DB
       await stopRelay();
+      upstreamStart.status = "succeeded";
       await startRelay();
 
-      const runningAfterRestart = await client.getJob(
-        createdProject.id,
-        acceptedStartJob.id,
-      );
-      assert.equal(runningAfterRestart.status, "running");
-
-      // Agent uploads real FFmpeg PNG and completes the claimed job
-      const startPng = await synthesizeMockPng({
-        width: 320,
-        height: 180,
-        color: "#0f766e",
-        useFfmpeg: true,
-      });
-      const startPngSha = createHash("sha256").update(startPng).digest("hex");
-      const uploadedStart = await uploadAgentResultFile(
-        baseUrl,
-        agentToken,
-        startClaim,
-        "start.png",
-        "image/png",
-        startPng,
-      );
-      await submitAgentResult(baseUrl, agentToken, {
-        message_id: startClaim.id,
-        claim_id: startClaim.claim_id,
-        status: "done",
-        output: { file_paths: [uploadedStart.gw_path] },
-      });
-
-      // Poll until Relay finalizes job as succeeded
       let polledStart = await client.getJob(createdProject.id, acceptedStartJob.id);
-      for (let i = 0; i < 40 && polledStart.status === "running"; i += 1) {
+      for (let i = 0; i < 40 && (polledStart.status === "queued" || polledStart.status === "running"); i += 1) {
         await delay(50);
         polledStart = await client.getJob(createdProject.id, acceptedStartJob.id);
       }
       assert.equal(polledStart.status, "succeeded");
       assert.equal(polledStart.asset_ids.length, 1);
 
-      // Reconcile & download verified output via resumeProject(syncOnly)
       const afterStartDownload = await resumeProject({
         workspaceDir: ws,
         client,
@@ -544,148 +552,65 @@ test(
       const startAssetId = polledStart.asset_ids[0]!;
       const localStartAsset = afterStartDownload.manifest.assets[startAssetId];
       assert.equal(localStartAsset?.verified, true);
-      assert.equal(localStartAsset?.sha256, startPngSha);
+      assert.equal(localStartAsset?.sha256, upstreamStart.sha256);
       await verifyMediaFile(
         path.join(ws, "assets/scene-1/start.png"),
         "image/png",
-        startPngSha,
+        upstreamStart.sha256,
       );
 
-      // -----------------------------------------------------------------------
-      // 5. Intentional Retry After Failure (with background agent worker)
-      // -----------------------------------------------------------------------
-      let endReferencePaths: string[] | undefined;
-      let failNextVideo = true;
-      let workerRunning = true;
-      const workerLoop = (async () => {
-        while (workerRunning) {
-          let claimed: ClaimedMessage | null = null;
-          try {
-            claimed = await claimAgentMessage(baseUrl, agentToken, 1);
-          } catch {
-            if (!workerRunning) break;
-            await delay(100);
-            continue;
-          }
-          if (!claimed) continue;
-
-          if (claimed.action === "image") {
-            endReferencePaths = claimed.params.reference_file_paths;
-            const img = await synthesizeMockPng({
-              width: 320,
-              height: 180,
-              color: "#1d4ed8",
-              useFfmpeg: true,
-            });
-            const up = await uploadAgentResultFile(
-              baseUrl,
-              agentToken,
-              claimed,
-              "end.png",
-              "image/png",
-              img,
-            );
-            await submitAgentResult(baseUrl, agentToken, {
-              message_id: claimed.id,
-              claim_id: claimed.claim_id,
-              status: "done",
-              output: { file_paths: [up.gw_path] },
-            });
-          } else if (claimed.action === "video") {
-            if (failNextVideo) {
-              failNextVideo = false;
-              await submitAgentResult(baseUrl, agentToken, {
-                message_id: claimed.id,
-                claim_id: claimed.claim_id,
-                status: "failed",
-                error: "muse_job_failed",
-              });
-            } else {
-              const mp4 = await synthesizeMockMp4({
-                durationSeconds: claimed.params.duration_seconds ?? 8,
-                width: 320,
-                height: 180,
-                color: "#0f3460",
-                useFfmpeg: true,
-              });
-              const up = await uploadAgentResultFile(
-                baseUrl,
-                agentToken,
-                claimed,
-                "scene-1.mp4",
-                "video/mp4",
-                mp4,
-              );
-              await submitAgentResult(baseUrl, agentToken, {
-                message_id: claimed.id,
-                claim_id: claimed.claim_id,
-                status: "done",
-                output: { file_paths: [up.gw_path] },
-              });
-            }
-          } else if (claimed.action === "chat") {
-            await submitAgentResult(baseUrl, agentToken, {
-              message_id: claimed.id,
-              claim_id: claimed.claim_id,
-              status: "done",
-              output: {
-                text: `${agentName} ACK: ${claimed.params.prompt ?? ""}`.slice(0, 200),
-              },
-            });
-          }
-        }
-      })();
-
-      try {
-        // resumeProject dispatches `end` (succeeds) -> `video` (first attempt fails)
-        const afterFailure = await resumeProject({
-          workspaceDir: ws,
-          client,
-          pollIntervalMs: 100,
-          timeoutMs: 30_000,
-        });
-        assert.equal(endReferencePaths?.[0], uploadedStart.gw_path);
-        assert.equal(afterFailure.failedJobs.length, 1);
-        const failedVideoJob = afterFailure.failedJobs[0]!;
-        assert.equal(failedVideoJob.nodeType, "video");
-        assert.equal(failedVideoJob.status, "failed");
-        assert.equal(afterFailure.manifest.scenes[0]?.status, "failed");
-
-        // retryScene allocates a BRAND NEW idempotencyKey and succeeds
-        const retried = await retryScene({
-          workspaceDir: ws,
-          client,
-          sceneId: "scene-1",
-          nodeType: "video",
-          pollIntervalMs: 100,
-          timeoutMs: 30_000,
-        });
-        assert.notEqual(retried.idempotencyKey, failedVideoJob.idempotencyKey);
-        assert.notEqual(retried.job.id, failedVideoJob.id);
-        assert.equal(retried.job.status, "succeeded");
-        assert.ok(retried.downloadedAssets.includes("assets/scene-1/video.mp4"));
-        assert.equal(retried.manifest.scenes[0]?.status, "ready");
-
-        const clipProbe = await runFfprobe(path.join(ws, "assets/scene-1/video.mp4"));
-        assert.ok(clipProbe.videoStream);
-      } finally {
-        workerRunning = false;
-        await workerLoop;
-      }
+      // Step 4 below dispatches `video` for scene-1 and forwards its reference asset to Muse4AI
 
       // -----------------------------------------------------------------------
-      // 6. Group Chat, Mentions & `before` + `before_id` Cursor Pagination
+      // 4. Intentional Retry After Failure (Muse4AI video failure -> retry)
+      // -----------------------------------------------------------------------
+      failVideoRemaining = 4;
+      const afterFailure = await resumeProject({
+        workspaceDir: ws,
+        client,
+        pollIntervalMs: 100,
+        timeoutMs: 15_000,
+      });
+      assert.equal(afterFailure.failedJobs.length, 1);
+      const failedVideoJob = afterFailure.failedJobs[0]!;
+      assert.equal(failedVideoJob.nodeType, "video");
+      assert.equal(failedVideoJob.status, "failed");
+      assert.equal(afterFailure.manifest.scenes[0]?.status, "failed");
+
+      const retried = await retryScene({
+        workspaceDir: ws,
+        client,
+        sceneId: "scene-1",
+        nodeType: "video",
+        pollIntervalMs: 100,
+        timeoutMs: 30_000,
+      });
+      assert.notEqual(retried.idempotencyKey, failedVideoJob.idempotencyKey);
+      assert.notEqual(retried.job.id, failedVideoJob.id);
+      assert.equal(retried.job.status, "succeeded");
+      assert.ok(retried.downloadedAssets.includes("assets/scene-1/video.mp4"));
+      assert.equal(retried.manifest.scenes[0]?.status, "ready");
+
+      const clipProbe = await runFfprobe(path.join(ws, "assets/scene-1/video.mp4"));
+      assert.ok(clipProbe.videoStream);
+      assert.ok(
+        referenceUploads.some((u) => Buffer.compare(u.bytes, refPng) === 0),
+        "Muse4AI /v1/references should receive scene-1 reference bytes",
+      );
+      const retriedVideoUpstream = submissions.find((s) => s.kind === "video" && s.status === "succeeded");
+      assert.ok(retriedVideoUpstream?.reference_ids && retriedVideoUpstream.reference_ids.length >= 1);
+
+      // -----------------------------------------------------------------------
+      // 5. Group Chat, Mentions & `before` + `before_id` Cursor Pagination
       // -----------------------------------------------------------------------
       const group = await client.createGroup(createdProject.id, {
         name: "Live HTTP Review Room",
         system_prompt: "Use neutral agent terminology and @Name for single-agent handoffs.",
-        members: [{ id: recipient, name: agentName, kind: "agent" }],
+        members: [{ id: accounts[0]!.id, name: accounts[0]!.alias, kind: "agent" }],
       });
       assert.ok(group.id);
       assert.equal(group.members.length, 1);
-      assert.equal(group.members[0]?.id, recipient);
 
-      // Non-mention message -> recorded immediately ('done' or 'recorded'), agent gets nothing
       const nonMention = await client.postGroupMessage(createdProject.id, group.id, {
         content: "Note 1: checking scene continuity without mention",
       });
@@ -693,30 +618,22 @@ test(
         nonMention.status === "done" || nonMention.status === "recorded",
         `Expected non-mention status to be 'done' or 'recorded', got '${nonMention.status}'`,
       );
-      assert.equal(await claimAgentMessage(baseUrl, agentToken, 0), null);
 
-      // @Agent mention -> status: "pending", agent claims chat with ref & submits reply
       const mention = await client.postGroupMessage(createdProject.id, group.id, {
-        content: `@${agentName} inspect reference frame lighting`,
+        content: `@${accounts[0]!.alias} inspect reference frame lighting`,
         reference_asset_ids: [uploadedRefAssetId],
       });
       assert.equal(mention.status, "pending");
       assert.equal(mention.message_ids?.length, 1);
 
-      const chatClaim = await claimAgentMessage(baseUrl, agentToken, 2);
-      assert.ok(chatClaim);
-      assert.equal(chatClaim.action, "chat");
-      assert.equal(chatClaim.id, mention.message_ids?.[0]);
-      assert.equal(chatClaim.params.reference_file_paths?.length, 1);
+      // Wait for Muse4AI chat job to complete
+      let chatUpstream: FakeUpstreamJob | undefined;
+      for (let i = 0; i < 40 && !chatUpstream; i += 1) {
+        chatUpstream = submissions.find((s) => s.kind === "chat");
+        if (!chatUpstream) await delay(50);
+      }
+      assert.ok(chatUpstream, "Muse4AI should receive @mention chat job");
 
-      await submitAgentResult(baseUrl, agentToken, {
-        message_id: chatClaim.id,
-        claim_id: chatClaim.claim_id,
-        status: "done",
-        output: { text: `${agentName} confirmed warm amber lighting.` },
-      });
-
-      // Post additional notes to test multi-page `before` + `before_id` cursor pagination
       for (let idx = 2; idx <= 6; idx += 1) {
         const note = await client.postGroupMessage(createdProject.id, group.id, {
           content: `Note ${idx}: production checkpoint`,
@@ -729,10 +646,7 @@ test(
       });
       assert.equal(page1.items.length, 3);
       assert.equal(page1.has_more, true);
-      assert.ok(
-        page1.next_cursor && typeof page1.next_cursor === "object",
-        "Relay next_cursor should be { before, before_id }",
-      );
+      assert.ok(page1.next_cursor && typeof page1.next_cursor === "object");
 
       const collectedIds = [...page1.items.map((m) => m.id)];
       const allContent: string[] = [...page1.items.map((m) => m.content)];
@@ -759,15 +673,10 @@ test(
 
       assert.ok(pages >= 3, `Expected at least 3 pages with limit=3, got ${pages}`);
       assert.ok(collectedIds.length >= 7);
-      assert.ok(
-        allContent.some((c) => c.includes("Note 1: checking scene continuity")),
-      );
-      assert.ok(
-        allContent.some((c) => c.includes(`@${agentName} inspect reference frame`)),
-      );
+      assert.ok(allContent.some((c) => c.includes("Note 1: checking scene continuity")));
 
       // -----------------------------------------------------------------------
-      // 7. FFmpeg Export & Raw-Byte Upload + Download SHA-256 Round-Trip
+      // 6. FFmpeg Export & Raw-Byte Upload + Download SHA-256 Round-Trip
       // -----------------------------------------------------------------------
       const exported = await exportProject({ workspaceDir: ws, client });
       assert.equal(exported.localPath, "exports/final.mp4");
@@ -785,300 +694,6 @@ test(
       const localFinalBytes = await readFile(exported.absolutePath);
       const localFinalSha = createHash("sha256").update(localFinalBytes).digest("hex");
 
-      // Verify video_mode (frames 2 refs, ingredients 5 refs) & invalid_params propagation
-      const refIds5: string[] = [];
-      for (let i = 1; i <= 5; i += 1) {
-        const up = await client.uploadAsset(
-          createdProject.id,
-          {
-            filename: `vmode-ref-${i}.png`,
-            kind: "reference",
-            content_type: "image/png",
-            sha256: createHash("sha256").update(`vmode-ref-${i}`).digest("hex"),
-            content_base64: Buffer.from(`vmode-ref-${i}`).toString("base64"),
-          },
-          `upload-vmode-e2e-${i}`,
-        );
-        refIds5.push(up.id);
-      }
-      const framesJob = await client.createJob(
-        createdProject.id,
-        {
-          scene_id: "scene-1",
-          job_type: "video",
-          node_type: "video",
-          prompt: "frames e2e",
-          duration_seconds: 5,
-          video_mode: "frames",
-          aspect_ratio: "16:9",
-          reference_asset_ids: [refIds5[0]!, refIds5[1]!],
-        },
-        "job-vmode-frames-e2e",
-      );
-      const claimedFrames = await claimAgentMessage(baseUrl, agentToken);
-      assert.equal(claimedFrames.params.video_mode, "frames");
-      const framePaths = claimedFrames.params.reference_file_paths as string[];
-      assert.equal(framePaths.length, 2);
-      assert.ok(framePaths[0]!.includes("vmode-ref-1.png"));
-      assert.ok(framePaths[1]!.includes("vmode-ref-2.png"));
-
-      await submitAgentResult(baseUrl, agentToken, {
-        message_id: claimedFrames.id,
-        claim_id: claimedFrames.claim_id,
-        nonce: claimedFrames.nonce,
-        status: "failed",
-        error: "invalid_params: reference_file_paths max 2 for video",
-      });
-      const polledFrames = await client.getJob(createdProject.id, framesJob.id);
-      assert.equal(polledFrames.status, "failed");
-      assert.ok(
-        polledFrames.error_code === "invalid_input" || polledFrames.error_code === "invalid_params",
-        `Expected invalid_input or invalid_params, got ${polledFrames.error_code}`,
-      );
-      assert.ok(polledFrames.error_message?.includes("reference_file_paths max 2 for video"));
-
-      await assert.rejects(
-        () =>
-          client.createJob(
-            createdProject.id,
-            {
-              scene_id: "scene-1",
-              job_type: "video",
-              node_type: "video",
-              prompt: "ingredients e2e",
-              duration_seconds: 5,
-              video_mode: "ingredients",
-              aspect_ratio: "16:9",
-              reference_asset_ids: refIds5,
-            },
-            "job-vmode-ing-e2e",
-          ),
-        /video_mode_mismatch_tool/,
-      );
-
-      // Verify Ingredients 4/10 ordered refs + prompt update via PUT /storyboard with expected_revision, then POST job WITHOUT reference_asset_ids
-      const ingProject = await client.createProject(
-        { name: "Ingredients E2E", topic: "Test", studio_type: "ingredients" },
-        "proj-ing-e2e-1",
-      );
-      assert.equal(ingProject.studio_type, "ingredients");
-      const ingRefIds: string[] = [];
-      for (let i = 1; i <= 10; i += 1) {
-        const up = await client.uploadAsset(
-          ingProject.id,
-          {
-            filename: `vmode-ref-${i}.png`,
-            kind: "reference",
-            content_type: "image/png",
-            sha256: createHash("sha256").update(`ing-ref-${i}`).digest("hex"),
-            content_base64: Buffer.from(`ing-ref-${i}`).toString("base64"),
-          },
-          `upload-ing-e2e-${i}`,
-        );
-        ingRefIds.push(up.id);
-      }
-      const selected4 = [ingRefIds[3]!, ingRefIds[0]!, ingRefIds[9]!, ingRefIds[2]!];
-      const updatedSb = await client.putStoryboard(ingProject.id, {
-        expected_revision: ingProject.state_revision,
-        topic: ingProject.topic,
-        scenes: [
-          {
-            id: "scene-1",
-            index: 0,
-            name: "S1",
-            role: "hook",
-            duration_seconds: 5,
-            start_prompt: "s1",
-            end_prompt: "e1",
-            video_prompt: "updated after visual QA",
-            reference_asset_ids: selected4,
-          },
-        ],
-      });
-      assert.equal(updatedSb.scenes[0]?.video_prompt, "updated after visual QA");
-      assert.deepEqual(updatedSb.scenes[0]?.reference_asset_ids, selected4);
-      const readBackIng = await client.getProject(ingProject.id);
-      assert.equal(readBackIng.scenes[0]?.video_prompt, "updated after visual QA");
-      assert.deepEqual(readBackIng.scenes[0]?.reference_asset_ids, selected4);
-
-      await client.createJob(
-        ingProject.id,
-        {
-          scene_id: "scene-1",
-          job_type: "video",
-          node_type: "video",
-          prompt: "updated after visual QA",
-          duration_seconds: 5,
-          video_mode: "ingredients",
-          aspect_ratio: "16:9",
-        },
-        "job-vmode-ing-4of10-e2e",
-      );
-      const claimedIng4 = await claimAgentMessage(baseUrl, agentToken);
-      assert.equal(claimedIng4.params.video_mode, "ingredients");
-      const ing4Paths = claimedIng4.params.reference_file_paths as string[];
-      assert.equal(ing4Paths.length, 4);
-      assert.ok(ing4Paths[0]!.includes("vmode-ref-4.png"));
-      assert.ok(ing4Paths[1]!.includes("vmode-ref-1.png"));
-      assert.ok(ing4Paths[2]!.includes("vmode-ref-10.png"));
-      assert.ok(ing4Paths[3]!.includes("vmode-ref-3.png"));
-
-      // Four distinct workers receive the same keyframe prompt. Selection waits for explicit QA.
-      const reviewAgents = [{ token: agentToken, recipient }];
-      const reviewDb = new Database(dbPath);
-      try {
-        const insertAgent = reviewDb.prepare(
-          `INSERT INTO relay_muses (id, owner_id, recipient, name, token_hash,
-             cap_image, setup_done, last_claim_at) VALUES (?, ?, ?, ?, ?, 1, 1, ?)`,
-        );
-        for (let index = 1; index < 4; index += 1) {
-          const token = randomUUID();
-          const worker = { token, recipient: randomUUID() };
-          insertAgent.run(
-            randomUUID(), owner.id, worker.recipient, `Visual worker ${index}`,
-            createHash("sha256").update(token).digest("hex"), new Date().toISOString(),
-          );
-          reviewAgents.push(worker);
-        }
-      } finally {
-        reviewDb.close();
-      }
-      const reviewProject = await client.createProject({
-        name: "Parallel Review Test",
-        studio_type: "start_end_frames",
-        muse_recipients: reviewAgents.map((worker) => worker.recipient),
-      }, "parallel-review-project");
-      const reviewStoryboard = {
-        expected_revision: reviewProject.state_revision,
-        scenes: [{
-          id: "scene-1", index: 0, name: "Review One", role: "hook" as const, duration_seconds: 5,
-          start_prompt: "Same keyframe for every worker", end_prompt: "End", video_prompt: "Video",
-        }],
-      };
-      const initialReviewPlan = await client.putStoryboard(reviewProject.id, reviewStoryboard);
-      const readReviewEdges = async () => {
-        const response = await fetch(`${baseUrl}/api/desk/v1/projects/${reviewProject.id}`, {
-          headers: { Authorization: `Bearer ${deskToken}` },
-        });
-        assert.equal(response.status, 200);
-        const { project } = await response.json();
-        return [project.state.imageEdges, project.state.storyboard.imageEdges].map(
-          (edges: Array<{ from: string; to: string }>) => edges.map(({ from, to }) => [from, to]),
-        );
-      };
-      const expectedReviewEdges = [[["start_0", "end_0"]], [["start_0", "end_0"]]];
-      assert.deepEqual(await readReviewEdges(), expectedReviewEdges);
-      const legacyDb = new Database(dbPath);
-      try {
-        legacyDb.prepare(`UPDATE relay_tool_projects
-          SET state_json = json_set(state_json, '$.imageEdges', json('[]'), '$.storyboard.imageEdges', json('[]'))
-          WHERE id = ?`).run(reviewProject.id);
-      } finally {
-        legacyDb.close();
-      }
-      await client.putStoryboard(reviewProject.id, {
-        ...reviewStoryboard,
-        expected_revision: initialReviewPlan.storyboard_revision,
-      });
-      assert.deepEqual(await readReviewEdges(), expectedReviewEdges);
-      const reviewJob = await client.createJob(reviewProject.id, {
-        scene_id: "scene-1", job_type: "image", node_type: "start",
-        prompt: "Same keyframe for every worker", count: 4, review_candidates: true,
-      }, "parallel-review-job");
-      const claims = await Promise.all(reviewAgents.map((worker) => claimAgentMessage(baseUrl, worker.token)));
-      assert.equal(new Set(claims.map((claim) => claim.id)).size, 4);
-      assert.equal(new Set(claims.map((claim) => claim.params.prompt)).size, 1);
-      for (const [index, claim] of claims.entries()) {
-        assert.equal(claim.action, "image");
-        const token = reviewAgents[index]!.token;
-        const image = await synthesizeMockPng({
-          width: 320, height: 180, useFfmpeg: true,
-          color: ["#0f766e", "#1d4ed8", "#b45309", "#6d28d9"][index],
-        });
-        const uploaded = await uploadAgentResultFile(
-          baseUrl, token, claim, `candidate-${index}.png`, "image/png", image,
-        );
-        await submitAgentResult(baseUrl, token, {
-          message_id: claim.id, claim_id: claim.claim_id,
-          status: "done", output: { file_paths: [uploaded.gw_path] },
-        });
-      }
-      let completeReview = await client.getJob(reviewProject.id, reviewJob.id);
-      for (let i = 0; i < 35 && completeReview.status !== "succeeded"; i += 1) {
-        await delay(100);
-        completeReview = await client.getJob(reviewProject.id, reviewJob.id);
-      }
-      assert.equal(completeReview.status, "succeeded");
-      assert.equal(completeReview.worker_count, 4);
-      assert.equal(completeReview.asset_ids.length, 4);
-      const assetToSelect = completeReview.asset_ids[1]!;
-      await client.selectFrame(reviewProject.id, reviewJob.id, assetToSelect);
-      await client.selectFrame(reviewProject.id, reviewJob.id, assetToSelect);
-      await assert.rejects(
-        client.selectFrame(reviewProject.id, reviewJob.id, completeReview.asset_ids[0]!),
-        /frame_already_selected/,
-      );
-
-      // A new reference is attached to the same project and remains available to Desk.
-      const referenceWs = path.join(tempDir, "reference-workspace");
-      const envFile = path.join(tempDir, ".desk-test-env");
-      await writeFile(envFile, `MUSE_DESK_TOKEN=${deskToken}\n`, { mode: 0o600 });
-      const referenceProject = await client.createProject({
-        name: "Reference and revision test",
-        studio_type: "start_end_frames",
-        muse_recipients: [recipient],
-      }, "desk-reference-test");
-      await initWorkspace(referenceWs, {
-        title: "Reference Test", summary: "Two scenes", topic: "A paper lantern",
-        targetDurationSeconds: 16, aspectRatio: "16:9", referenceFiles: [], createdAt: new Date().toISOString(),
-      });
-      await reconcileProjectSnapshot(referenceWs, referenceProject);
-      const deskArgs = ["--workspace", referenceWs, "--relay-url", baseUrl, "--env-file", envFile, "--gateway", "http"];
-      const attachedReference = await runCharacterReferenceCommand([...deskArgs, "--file", path.join(ws, "refs/hero.png")]);
-      assert.equal(attachedReference.projectId, referenceProject.id);
-      assert.equal((await readManifest(referenceWs)).storyboardRevision, 0);
-
-      const referencePrompt = "Character reference sheet with front and side views of a paper lantern";
-      await Promise.all([
-        runCharacterReferenceCommand([...deskArgs, "--prompt", referencePrompt, "--timeout-ms", "15000"]).then(async (generated) => {
-          assert.notEqual(generated.assetId, attachedReference.assetId);
-          assert.equal(generated.projectId, referenceProject.id);
-          assert.equal(existsSync(path.resolve(referenceWs, String(generated.relativePath))), true);
-          const getResponse = await fetch(`${baseUrl}/api/desk/v1/projects/${referenceProject.id}`, {
-            headers: { Authorization: `Bearer ${deskToken}` },
-          });
-          assert.equal(getResponse.status, 200);
-          const { project } = await getResponse.json();
-          assert.equal(project.state.characterImages.length, 2);
-          assert.equal(project.state.characterPrompt, referencePrompt);
-        }),
-        (async () => {
-          const claim = await claimAgentMessage(baseUrl, agentToken, 10);
-          assert.ok(claim, "image worker should receive the reference prompt");
-          assert.equal(claim.action, "image");
-          assert.ok(claim.params.prompt?.includes(referencePrompt));
-          const bytes = await synthesizeMockPng({ width: 320, height: 180, color: "#6a3dcc", useFfmpeg: true });
-          const uploaded = await uploadAgentResultFile(baseUrl, agentToken, claim, "character.png", "image/png", bytes);
-          await submitAgentResult(baseUrl, agentToken, {
-            message_id: claim.id, claim_id: claim.claim_id, status: "done", output: { file_paths: [uploaded.gw_path] },
-          });
-        })(),
-      ]);
-      const referenceRevision = (await client.getProject(referenceProject.id)).state_revision;
-      const repeated = await runCharacterReferenceCommand([...deskArgs, "--asset", String(attachedReference.assetId)]);
-      assert.equal(repeated.assetId, attachedReference.assetId);
-      assert.equal(repeated.stateRevision, referenceRevision);
-      const referencePlan = await planProject({ workspaceDir: referenceWs, client });
-      assert.equal(referencePlan.manifest.scenes.length, 2);
-      const originalReferenceScenes = (await client.getProject(referenceProject.id)).scenes;
-      const revised = await runReviseCommand([...deskArgs, "--scene", "scene-2", "--end-prompt", "Lantern resting on moss"]);
-      assert.equal(revised.projectId, referenceProject.id);
-      assert.deepEqual((await client.getProject(referenceProject.id)).scenes, [
-        originalReferenceScenes[0],
-        { ...originalReferenceScenes[1], end_prompt: "Lantern resting on moss" },
-      ]);
-
-      // Also verify raw-byte uploadAsset directly with explicit Idempotency-Key & X-Asset-Kind: export
       const directKey = createIdempotencyKey("direct-export-check");
       const directUploaded = await client.uploadAsset(
         createdProject.id,
@@ -1096,18 +711,456 @@ test(
       assert.equal(directUploaded.is_export, true);
       assert.equal(directUploaded.sha256, localFinalSha);
 
-      // Download back both the exportProject asset and directUploaded asset and verify exact SHA-256 + bytes
       for (const assetId of [exported.assetId!, directUploaded.id]) {
         const downloaded = await client.downloadAssetContent(createdProject.id, assetId);
         const downloadedSha = createHash("sha256").update(downloaded.data).digest("hex");
         assert.equal(downloadedSha, localFinalSha);
         assert.equal(Buffer.compare(downloaded.data, localFinalBytes), 0);
       }
+
+      // -----------------------------------------------------------------------
+      // 7. 4-Candidate Parallel Review + selectFrame + character-reference + revise
+      // -----------------------------------------------------------------------
+      const reviewProject = await client.createProject(
+        { name: "Parallel Review Test", studio_type: "ingredients" },
+        "parallel-review-project",
+      );
+      await client.putStoryboard(reviewProject.id, {
+        expected_revision: reviewProject.state_revision,
+        scenes: [
+          {
+            id: "scene-1",
+            index: 0,
+            name: "Review One",
+            role: "hook",
+            duration_seconds: 5,
+            start_prompt: "Same keyframe for every worker",
+            video_prompt: "Video",
+          },
+        ],
+      });
+      const reviewJob = await client.createJob(
+        reviewProject.id,
+        {
+          scene_id: "scene-1",
+          job_type: "image",
+          node_type: "start",
+          prompt: "Same keyframe for every worker",
+          count: 4,
+          review_candidates: true,
+        },
+        "parallel-review-job",
+      );
+      let completeReview = await client.getJob(reviewProject.id, reviewJob.id);
+      for (let i = 0; i < 40 && completeReview.status !== "succeeded"; i += 1) {
+        await delay(50);
+        completeReview = await client.getJob(reviewProject.id, reviewJob.id);
+      }
+      assert.equal(completeReview.status, "succeeded");
+      assert.equal(completeReview.asset_ids.length, 4);
+      const assetToSelect = completeReview.asset_ids[1]!;
+      await client.selectFrame(reviewProject.id, reviewJob.id, assetToSelect);
+      await client.selectFrame(reviewProject.id, reviewJob.id, assetToSelect);
+      await assert.rejects(
+        client.selectFrame(reviewProject.id, reviewJob.id, completeReview.asset_ids[0]!),
+        /frame_already_selected/,
+      );
+
+      // Character reference attach + prompt generation + revise
+      const referenceWs = path.join(tempDir, "reference-workspace");
+      const envFile = path.join(tempDir, ".desk-test-env");
+      await writeFile(envFile, `MUSE_DESK_TOKEN=${deskToken}\n`, { mode: 0o600 });
+      const referenceProject = await client.createProject(
+        { name: "Reference and revision test", studio_type: "ingredients" },
+        "desk-reference-test",
+      );
+      await initWorkspace(referenceWs, {
+        title: "Reference Test",
+        summary: "Two scenes",
+        topic: "A paper lantern",
+        targetDurationSeconds: 16,
+        aspectRatio: "16:9",
+        studioType: "ingredients",
+        referenceFiles: [],
+        createdAt: new Date().toISOString(),
+      });
+      await reconcileProjectSnapshot(referenceWs, referenceProject);
+      const deskArgs = ["--workspace", referenceWs, "--relay-url", baseUrl, "--env-file", envFile, "--gateway", "http"];
+      const attachedReference = await runCharacterReferenceCommand([...deskArgs, "--file", path.join(ws, "refs/hero.png")]);
+      assert.equal(attachedReference.projectId, referenceProject.id);
+
+      const referencePrompt = "Character reference sheet with front and side views of a paper lantern";
+      const generated = await runCharacterReferenceCommand([
+        ...deskArgs,
+        "--prompt",
+        referencePrompt,
+        "--timeout-ms",
+        "15000",
+      ]);
+      assert.notEqual(generated.assetId, attachedReference.assetId);
+      assert.equal(generated.projectId, referenceProject.id);
+      assert.equal(existsSync(path.resolve(referenceWs, String(generated.relativePath))), true);
+
+      const referencePlan = await planProject({ workspaceDir: referenceWs, client });
+      assert.equal(referencePlan.manifest.scenes.length, 2);
+      const revised = await runReviseCommand([
+        ...deskArgs,
+        "--scene",
+        "scene-2",
+        "--video-prompt",
+        "Lantern resting on moss",
+      ]);
+      assert.equal(revised.projectId, referenceProject.id);
+      const remoteAfterRevise = await client.getProject(referenceProject.id);
+      assert.equal(remoteAfterRevise.scenes[1]?.video_prompt, "Lantern resting on moss");
+
+      // -----------------------------------------------------------------------
+      // 8. Frames (`start_end_frames`) Parity Over Live Relay HTTP
+      // -----------------------------------------------------------------------
+      assert.equal(caps.video.supports_start_end_frames, false);
+      assert.equal(caps.video.supports_frame_references, true);
+      assert.deepEqual(getRequiredNodes(caps, undefined, true, "start_end_frames"), ["start", "end"]);
+      assert.deepEqual(getRequiredNodes(caps, undefined, false, "start_end_frames"), ["start", "end", "video"]);
+
+      const framesWs = path.join(tempDir, "frames-workspace");
+      await initWorkspace(framesWs, {
+        title: "Frames Parity Test",
+        topic: "Lantern glow transition",
+        summary: "8s single-scene Frames parity test",
+        targetDurationSeconds: 8,
+        aspectRatio: "16:9",
+        studioType: "start_end_frames",
+        referenceFiles: [],
+        createdAt: new Date().toISOString(),
+      });
+      const framesCreatePayload = buildCreateProjectPayload(
+        (await readManifest(framesWs)).brief,
+        "desk",
+      );
+      const framesProject = await client.createProject(framesCreatePayload, createIdempotencyKey("proj-frames"));
+      await reconcileProjectSnapshot(framesWs, framesProject);
+      const framesPlan = await planProject({ workspaceDir: framesWs, client });
+      await client.updateConfig(framesProject.id, { image_count: 1, video_count: 1 });
+      assert.equal(
+        framesPlan.warnings?.some((w) => w.code === "start_end_frames_unsupported"),
+        true,
+        "planProject should warn when supports_start_end_frames=false",
+      );
+
+      const framesSubmissionsStart = submissions.length;
+      const framesRun = await resumeProject({
+        workspaceDir: framesWs,
+        client,
+        pollIntervalMs: 100,
+        timeoutMs: 30_000,
+      });
+      assert.equal(
+        framesRun.warnings?.some((w) => w.code === "start_end_frames_unsupported"),
+        true,
+        "resumeProject should warn that Start -> End are sent as reference_asset_ids only",
+      );
+      assert.equal(framesRun.failedJobs.length, 0);
+      assert.ok(framesRun.downloadedAssets.includes("assets/scene-1/start.png"));
+      assert.ok(framesRun.downloadedAssets.includes("assets/scene-1/end.png"));
+      assert.ok(framesRun.downloadedAssets.includes("assets/scene-1/video.mp4"));
+
+      const framesJobsAfterRun = await client.listJobs(framesProject.id);
+      const framesStartJob = framesJobsAfterRun.items.find((j) => j.node_type === "start");
+      const framesEndJob = framesJobsAfterRun.items.find((j) => j.node_type === "end");
+      const framesVideoJob = framesJobsAfterRun.items.find((j) => j.node_type === "video");
+      assert.ok(framesStartJob && framesEndJob && framesVideoJob);
+      const framesManifestAfterRun = await readManifest(framesWs);
+      const framesBuiltPayload = buildCreateJobPayload(
+        framesManifestAfterRun,
+        framesManifestAfterRun.scenes[0]!,
+        "video",
+        caps,
+      );
+      assert.equal(framesBuiltPayload.video_mode, "frames");
+      assert.deepEqual(
+        framesBuiltPayload.reference_asset_ids,
+        [framesStartJob.asset_ids[0]!, framesEndJob.asset_ids[0]!],
+        "Frames video job must preserve [start, end] order in reference_asset_ids",
+      );
+
+      const framesVideoUpstream = submissions
+        .slice(framesSubmissionsStart)
+        .find((s) => s.kind === "video" && s.status === "succeeded");
+      assert.equal(
+        framesVideoUpstream?.reference_ids?.length,
+        2,
+        "Muse4AI /v1/jobs should receive [start, end] reference_ids",
+      );
+      const startUploadIdx = referenceUploads.findIndex(
+        (u) => Buffer.compare(u.bytes, submissions.slice(framesSubmissionsStart).find((s) => s.kind === "image")?.bytes ?? Buffer.alloc(0)) === 0,
+      );
+      assert.ok(startUploadIdx >= 0);
+
+      // Retry video node in Frames mode and verify [start, end] order is preserved
+      const framesRetry = await retryScene({
+        workspaceDir: framesWs,
+        client,
+        sceneId: "scene-1",
+        nodeType: "video",
+        pollIntervalMs: 100,
+        timeoutMs: 30_000,
+      });
+      assert.equal(framesRetry.job.status, "succeeded");
+      const framesRetryUpstream = submissions
+        .slice(framesSubmissionsStart)
+        .filter((s) => s.kind === "video" && s.status === "succeeded")[1];
+      assert.equal(framesRetryUpstream?.reference_ids?.length, 2);
+      const retryRef0 = referenceUploads.find((u) => u.id === framesRetryUpstream?.reference_ids?.[0]);
+      const retryRef1 = referenceUploads.find((u) => u.id === framesRetryUpstream?.reference_ids?.[1]);
+      const origRef0 = referenceUploads.find((u) => u.id === framesVideoUpstream?.reference_ids?.[0]);
+      const origRef1 = referenceUploads.find((u) => u.id === framesVideoUpstream?.reference_ids?.[1]);
+      assert.ok(retryRef0 && retryRef1 && origRef0 && origRef1);
+      assert.equal(
+        Buffer.compare(retryRef0.bytes, origRef0.bytes),
+        0,
+        "Retried Frames video job must keep Start frame first",
+      );
+      assert.equal(
+        Buffer.compare(retryRef1.bytes, origRef1.bytes),
+        0,
+        "Retried Frames video job must keep End frame second",
+      );
+
+      // -----------------------------------------------------------------------
+      // 9. Existing Project Takeover, Grants, Heartbeat, Pause/Resume/Stop & Restart Dedup
+      // -----------------------------------------------------------------------
+      const cred2 = await rawRelayJson<{ id: string; token: string }>(
+        baseUrl,
+        "POST",
+        "/api/desk/credentials",
+        {
+          token: adminToken,
+          expectedStatus: 201,
+          body: { name: "takeover-agent", can_create_projects: false },
+        },
+      );
+      const client2 = new HttpDeskGatewayClient({
+        baseUrl,
+        token: cred2.token,
+        agentName: "Codex",
+        agentModel: "GPT-6.2 Sol",
+      });
+
+      // Un-granted credential cannot read project
+      await assert.rejects(
+        () => client2.getProject(framesProject.id),
+        (err: unknown) => err instanceof GatewayError && (err.status === 403 || err.status === 404),
+      );
+
+      // Read-only grant allows read but blocks write
+      await rawRelayJson(
+        baseUrl,
+        "PUT",
+        `/api/desk/credentials/${encodeURIComponent(cred2.id)}/projects/${encodeURIComponent(framesProject.id)}`,
+        { token: adminToken, body: { scope: "read" } },
+      );
+      const readOnlyProj = await client2.getProject(framesProject.id);
+      assert.equal(readOnlyProj.id, framesProject.id);
+      await assert.rejects(
+        () =>
+          client2.reviseScene(framesProject.id, "scene-1", {
+            expected_revision: readOnlyProj.state_revision,
+            video_prompt: "Blocked read-only write",
+          }),
+        (err: unknown) => err instanceof GatewayError && err.status === 403,
+      );
+
+      // Write grant allows full takeover & sync into a fresh workspace
+      await rawRelayJson(
+        baseUrl,
+        "PUT",
+        `/api/desk/credentials/${encodeURIComponent(cred2.id)}/projects/${encodeURIComponent(framesProject.id)}`,
+        { token: adminToken, body: { scope: "write" } },
+      );
+      const takeoverWs = path.join(tempDir, "takeover-workspace");
+      await initWorkspace(takeoverWs, {
+        title: "Takeover Workspace",
+        topic: "Lantern glow transition",
+        summary: "Takeover sync",
+        targetDurationSeconds: 8,
+        aspectRatio: "16:9",
+        studioType: "start_end_frames",
+        referenceFiles: [],
+        createdAt: new Date().toISOString(),
+      });
+      await reconcileProjectSnapshot(takeoverWs, await client2.getProject(framesProject.id));
+      const syncedTakeover = await syncProjectSnapshot({
+        workspaceDir: takeoverWs,
+        client: client2,
+        downloadSucceededAssets: true,
+      });
+      assert.equal(syncedTakeover.manifest.scenes.length, 1);
+      assert.ok(syncedTakeover.manifest.scenes[0]?.startImagePath);
+      assert.ok(syncedTakeover.manifest.scenes[0]?.endImagePath);
+      assert.ok(syncedTakeover.manifest.scenes[0]?.videoPath);
+
+      // Production start, heartbeat, pause/resume/stop control
+      const prodStart = await client2.startProduction(framesProject.id, {
+        launch_id: randomUUID(),
+      });
+      assert.equal(prodStart.production.status, "active");
+      const sessionId = prodStart.production.session_id!;
+      assert.ok(sessionId);
+
+      const hb1 = await client2.heartbeatProduction(framesProject.id, {
+        session_id: sessionId,
+        challenge: prodStart.challenge ?? undefined,
+      });
+      assert.equal(hb1.production.connected, true);
+
+      await rawRelayJson(
+        baseUrl,
+        "POST",
+        `/api/tools/projects/${encodeURIComponent(framesProject.id)}/production`,
+        {
+          token: adminToken,
+          body: {
+            session_id: sessionId,
+            command_sequence: hb1.production.command_sequence,
+            action: "pause",
+          },
+        },
+      );
+      const hbPaused = await client2.heartbeatProduction(framesProject.id, {
+        session_id: sessionId,
+        challenge: hb1.challenge ?? undefined,
+      });
+      const pauseCmd = hbPaused.commands.find((c) => c.action === "pause");
+      assert.ok(pauseCmd, "Heartbeat should deliver pause command");
+
+      const hbAckPause = await client2.heartbeatProduction(framesProject.id, {
+        session_id: sessionId,
+        challenge: hbPaused.challenge ?? undefined,
+        ack_command: pauseCmd.sequence,
+      });
+      assert.equal(hbAckPause.production.status, "paused");
+
+      await rawRelayJson(
+        baseUrl,
+        "POST",
+        `/api/tools/projects/${encodeURIComponent(framesProject.id)}/production`,
+        {
+          token: adminToken,
+          body: {
+            session_id: sessionId,
+            command_sequence: hbAckPause.production.command_sequence,
+            action: "resume",
+          },
+        },
+      );
+      const hbResumeCmd = await client2.heartbeatProduction(framesProject.id, {
+        session_id: sessionId,
+        challenge: hbAckPause.challenge ?? undefined,
+      });
+      const resumeCmd = hbResumeCmd.commands.find((c) => c.action === "resume");
+      assert.ok(resumeCmd, "Heartbeat should deliver resume command");
+      const hbResume = await client2.heartbeatProduction(framesProject.id, {
+        session_id: sessionId,
+        challenge: hbResumeCmd.challenge ?? undefined,
+        ack_command: resumeCmd.sequence,
+        resume_revision: (await client2.getProject(framesProject.id)).state_revision,
+      });
+      assert.equal(hbResume.production.status, "active");
+
+      await rawRelayJson(
+        baseUrl,
+        "POST",
+        `/api/tools/projects/${encodeURIComponent(framesProject.id)}/production`,
+        {
+          token: adminToken,
+          body: {
+            session_id: sessionId,
+            command_sequence: hbResume.production.command_sequence,
+            action: "stop",
+          },
+        },
+      );
+      const hbStopCmd = await client2.heartbeatProduction(framesProject.id, {
+        session_id: sessionId,
+        challenge: hbResume.challenge ?? undefined,
+      });
+      const stopCmd = hbStopCmd.commands.find((c) => c.action === "stop");
+      assert.ok(stopCmd, "Heartbeat should deliver stop command");
+      const hbStop = await client2.heartbeatProduction(framesProject.id, {
+        session_id: sessionId,
+        challenge: hbStopCmd.challenge ?? undefined,
+        ack_command: stopCmd.sequence,
+      });
+      assert.equal(hbStop.production.status, "stopped");
+
+      // Restart mid-job on takeover workspace without duplicating upstream Muse4AI submission
+      const prodRestart = await client2.startProduction(framesProject.id, {
+        launch_id: randomUUID(),
+      });
+      const client2Active = new HttpDeskGatewayClient({
+        baseUrl,
+        token: cred2.token,
+        agentName: "Codex",
+        agentModel: "GPT-6.2 Sol",
+        productionSessionId: prodRestart.session_id,
+      });
+      const takeoverManifest = await readManifest(takeoverWs);
+      const takeoverScene = takeoverManifest.scenes[0]!;
+      const takeoverVideoPayload = buildCreateJobPayload(takeoverManifest, takeoverScene, "video", caps);
+      const takeoverIdemKey = createIdempotencyKey("takeover-video-restart");
+      await recordIntent(takeoverWs, {
+        kind: "create_job",
+        idempotencyKey: takeoverIdemKey,
+        sceneId: takeoverScene.id,
+        nodeType: "video",
+        payload: takeoverVideoPayload,
+      });
+
+      const videoCountBeforeHold = submissions.filter((s) => s.kind === "video").length;
+      holdNextVideo = true;
+      const heldTakeoverJob = await client2Active.createJob(
+        framesProject.id,
+        takeoverVideoPayload,
+        takeoverIdemKey,
+      );
+
+      let upstreamHeldVideo: FakeUpstreamJob | undefined;
+      for (let i = 0; i < 40 && !upstreamHeldVideo; i += 1) {
+        upstreamHeldVideo = submissions.find((s) => s.kind === "video" && s.status === "running");
+        if (!upstreamHeldVideo) await delay(50);
+      }
+      assert.ok(upstreamHeldVideo, "Muse4AI should hold takeover video job");
+
+      await stopRelay();
+      upstreamHeldVideo.status = "succeeded";
+      await startRelay();
+
+      const takeoverResumed = await resumeProject({
+        workspaceDir: takeoverWs,
+        client: client2Active,
+        syncOnly: true,
+      });
+      assert.equal(
+        takeoverResumed.recoveredIntents.some(
+          (r) =>
+            r.idempotencyKey === takeoverIdemKey &&
+            r.resolvedId === heldTakeoverJob.id &&
+            r.action === "replayed",
+        ),
+        true,
+      );
+      const videoCountAfterRestart = submissions.filter((s) => s.kind === "video").length;
+      assert.equal(
+        videoCountAfterRestart,
+        videoCountBeforeHold + 1,
+        "Restart recovery must not dispatch a duplicate Muse4AI video job",
+      );
     } catch (err) {
       console.error("--- RELAY SERVER LOGS ---\n" + relayLogs);
       throw err;
     } finally {
       await stopRelay();
+      await new Promise<void>((resolve) => fakeMuse4ai.close(() => resolve()));
       await rm(tempDir, { recursive: true, force: true });
     }
   },

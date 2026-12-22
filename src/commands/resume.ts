@@ -90,6 +90,7 @@ export async function runResumeCommand(argv: string[]): Promise<Record<string, u
       ? { qualityRequirements: result.manifest.productionConfig.qualityRequirements }
       : {}),
     qualityWarnings: collectQualityWarnings(Object.values(result.manifest.jobs)),
+    ...(result.warnings && result.warnings.length > 0 ? { warnings: result.warnings } : {}),
     webUrl: result.manifest.webUrl,
     recoveredIntents: result.recoveredIntents,
     jobsSynced: result.jobsSynced,

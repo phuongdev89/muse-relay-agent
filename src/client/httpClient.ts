@@ -89,6 +89,28 @@ interface RelayCapabilitiesResponse {
   supports_character_reference?: boolean;
   quality_presets?: unknown;
   can_create_projects?: boolean;
+  groups_enabled?: boolean;
+  orchestrators?: Array<"desk" | "cinema_manager">;
+  polling_interval_ms?: number;
+  idempotency_ttl_seconds?: number;
+  image?: {
+    enabled?: boolean;
+    supported_aspect_ratios?: string[];
+    max_reference_assets?: number;
+    max_file_size_mb?: number;
+    max_prompt_chars?: number;
+  };
+  video?: {
+    enabled?: boolean;
+    supported_durations_seconds?: number[];
+    max_duration_seconds?: number;
+    supported_aspect_ratios?: string[];
+    max_reference_assets?: number;
+    max_file_size_mb?: number;
+    supports_start_end_frames?: boolean;
+    supports_frame_references?: boolean;
+    supports_text?: boolean;
+  };
   projects?: ProjectGrantSummary[];
   media?: Array<"image" | "video">;
   muses?: Array<{
@@ -427,6 +449,23 @@ export class HttpDeskGatewayClient implements DeskGatewayClient, ProductionGatew
         };
       });
     const qualityPresets = parseQualityPresets(raw.quality_presets);
+    const maxVideoDuration =
+      typeof raw.video?.max_duration_seconds === "number" &&
+      Number.isFinite(raw.video.max_duration_seconds) &&
+      raw.video.max_duration_seconds > 0
+        ? Math.round(raw.video.max_duration_seconds)
+        : 10;
+    const rawDurations = Array.isArray(raw.video?.supported_durations_seconds)
+      ? raw.video.supported_durations_seconds.filter(
+          (d): d is number =>
+            typeof d === "number" && Number.isFinite(d) && d > 0 && d <= maxVideoDuration,
+        )
+      : [];
+    const supportedDurations =
+      rawDurations.length > 0
+        ? rawDurations
+        : SUPPORTED_VIDEO_DURATIONS.filter((d) => d <= maxVideoDuration);
+
     return {
       api_version: "1.0.0",
       can_create_projects: Boolean(raw.can_create_projects),
@@ -434,27 +473,84 @@ export class HttpDeskGatewayClient implements DeskGatewayClient, ProductionGatew
       supports_character_reference: raw.supports_character_reference === true,
       ...(qualityPresets ? { quality_presets: qualityPresets } : {}),
       project_grants: Array.isArray(raw.projects) ? raw.projects : [],
-      orchestrators: ["desk", "cinema_manager"],
+      orchestrators:
+        Array.isArray(raw.orchestrators) && raw.orchestrators.length > 0
+          ? raw.orchestrators
+          : ["desk", "cinema_manager"],
       available_agents: availableAgents,
       image: {
-        enabled: media.includes("image"),
-        supported_aspect_ratios: [...SUPPORTED_ASPECT_RATIOS],
-        max_reference_assets: 4,
-        max_file_size_mb: 100,
-        max_prompt_chars: 6000,
+        enabled:
+          typeof raw.image?.enabled === "boolean"
+            ? raw.image.enabled
+            : media.includes("image"),
+        supported_aspect_ratios:
+          Array.isArray(raw.image?.supported_aspect_ratios) &&
+          raw.image.supported_aspect_ratios.length > 0
+            ? raw.image.supported_aspect_ratios
+            : [...SUPPORTED_ASPECT_RATIOS],
+        max_reference_assets:
+          typeof raw.image?.max_reference_assets === "number" &&
+          Number.isFinite(raw.image.max_reference_assets)
+            ? raw.image.max_reference_assets
+            : 4,
+        max_file_size_mb:
+          typeof raw.image?.max_file_size_mb === "number" &&
+          Number.isFinite(raw.image.max_file_size_mb)
+            ? raw.image.max_file_size_mb
+            : 100,
+        max_prompt_chars:
+          typeof raw.image?.max_prompt_chars === "number" &&
+          Number.isFinite(raw.image.max_prompt_chars)
+            ? raw.image.max_prompt_chars
+            : 6000,
       },
       video: {
-        enabled: media.includes("video"),
-        supported_durations_seconds: [...SUPPORTED_VIDEO_DURATIONS],
-        max_duration_seconds: 10,
-        supported_aspect_ratios: [...SUPPORTED_ASPECT_RATIOS],
-        max_reference_assets: 6,
-        max_file_size_mb: 100,
-        supports_start_end_frames: true,
+        enabled:
+          typeof raw.video?.enabled === "boolean"
+            ? raw.video.enabled
+            : media.includes("video"),
+        supported_durations_seconds: supportedDurations,
+        max_duration_seconds: maxVideoDuration,
+        supported_aspect_ratios:
+          Array.isArray(raw.video?.supported_aspect_ratios) &&
+          raw.video.supported_aspect_ratios.length > 0
+            ? raw.video.supported_aspect_ratios
+            : [...SUPPORTED_ASPECT_RATIOS],
+        max_reference_assets:
+          typeof raw.video?.max_reference_assets === "number" &&
+          Number.isFinite(raw.video.max_reference_assets)
+            ? raw.video.max_reference_assets
+            : 6,
+        max_file_size_mb:
+          typeof raw.video?.max_file_size_mb === "number" &&
+          Number.isFinite(raw.video.max_file_size_mb)
+            ? raw.video.max_file_size_mb
+            : 100,
+        supports_start_end_frames:
+          typeof raw.video?.supports_start_end_frames === "boolean"
+            ? raw.video.supports_start_end_frames
+            : true,
+        ...(typeof raw.video?.supports_frame_references === "boolean"
+          ? { supports_frame_references: raw.video.supports_frame_references }
+          : {}),
+        ...(typeof raw.video?.supports_text === "boolean"
+          ? { supports_text: raw.video.supports_text }
+          : {}),
       },
-      groups_enabled: true,
-      polling_interval_ms: 2000,
-      idempotency_ttl_seconds: 86400,
+      groups_enabled:
+        typeof raw.groups_enabled === "boolean" ? raw.groups_enabled : true,
+      polling_interval_ms:
+        typeof raw.polling_interval_ms === "number" &&
+        Number.isFinite(raw.polling_interval_ms) &&
+        raw.polling_interval_ms > 0
+          ? raw.polling_interval_ms
+          : 2000,
+      idempotency_ttl_seconds:
+        typeof raw.idempotency_ttl_seconds === "number" &&
+        Number.isFinite(raw.idempotency_ttl_seconds) &&
+        raw.idempotency_ttl_seconds > 0
+          ? raw.idempotency_ttl_seconds
+          : 86400,
     };
   }
 
@@ -1277,27 +1373,47 @@ async function parseGatewayErrorResponse(
       const parsed = JSON.parse(rawText) as Partial<GatewayErrorBody> & {
         error?: unknown;
       };
+      const nestedError =
+        parsed.error && typeof parsed.error === "object" && !Array.isArray(parsed.error)
+          ? (parsed.error as Partial<GatewayErrorBody>)
+          : undefined;
       const code =
         typeof parsed.code === "string" && parsed.code
           ? parsed.code
-          : typeof parsed.error === "string" && parsed.error
-            ? parsed.error
-            : undefined;
+          : typeof nestedError?.code === "string" && nestedError.code
+            ? nestedError.code
+            : typeof parsed.error === "string" && parsed.error
+              ? parsed.error
+              : undefined;
       if (code) {
-        const message =
+        const rawMessage =
           typeof parsed.message === "string" && parsed.message
             ? parsed.message
-            : `Gateway ${method} ${route} failed with '${code}' (HTTP ${response.status})`;
+            : typeof nestedError?.message === "string" && nestedError.message
+              ? nestedError.message
+              : undefined;
+        const message =
+          rawMessage ??
+          `Gateway ${method} ${route} failed with '${code}' (HTTP ${response.status})`;
+        const retryable =
+          typeof parsed.retryable === "boolean"
+            ? parsed.retryable
+            : typeof nestedError?.retryable === "boolean"
+              ? nestedError.retryable
+              : retryableDefault;
+        const requestId =
+          typeof parsed.request_id === "string"
+            ? parsed.request_id
+            : typeof nestedError?.request_id === "string"
+              ? nestedError.request_id
+              : undefined;
+        const rawDetails = parsed.details ?? nestedError?.details;
         return new GatewayError(response.status, {
           code,
           message,
-          retryable:
-            typeof parsed.retryable === "boolean"
-              ? parsed.retryable
-              : retryableDefault,
-          request_id:
-            typeof parsed.request_id === "string" ? parsed.request_id : undefined,
-          details: parsed.details ? redactObject(parsed.details) : undefined,
+          retryable,
+          request_id: requestId,
+          details: rawDetails ? redactObject(rawDetails) : undefined,
         });
       }
     } catch {

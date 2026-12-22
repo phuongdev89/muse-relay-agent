@@ -3,7 +3,7 @@ import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
-import { createRequire } from "node:module";
+import { createServer, type Server } from "node:http";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -327,7 +327,7 @@ test("CLI select-frame supports replacing start/end/video in new review round af
 });
 
 test(
-  "Live Relay HTTP E2E: ready -> revise -> retry --review-candidates -> select-frame replaces start/end/video and sync recovers downstream",
+  "Live Relay HTTP E2E (Muse4AI): ready -> revise -> retry --review-candidates -> select-frame replaces video candidate cleanly",
   { timeout: 120_000 },
   async (t) => {
     if (!existsSync(RELAY_SERVER_ENTRY)) {
@@ -335,14 +335,112 @@ test(
       return;
     }
 
-    const Database = createRequire(RELAY_SERVER_PKG)("better-sqlite3") as SqliteConstructor;
     const tempDir = await mkdtemp(path.join(os.tmpdir(), "desk-live-new-round-"));
     const dbPath = path.join(tempDir, "relay.db");
     const ws = path.join(tempDir, "workspace");
     const envFile = path.join(tempDir, ".desk.env");
     const port = await allocateFreePort();
     const baseUrl = `http://127.0.0.1:${port}`;
+    const providerKey = randomUUID();
     const owner = { id: randomUUID(), email: "round-owner@relay.invalid", password: "Round-Test-Password-2026!" };
+
+    const accounts = [
+      { id: randomUUID(), alias: "round-a@example.test", used: 10 },
+      { id: randomUUID(), alias: "round-b@example.test", used: 20 },
+    ];
+    const submissions: Array<{ id: string; kind: string; account: string; status: string; bytes: Buffer }> = [];
+    const accepted = new Map<string, { input: unknown; job: { id: string; kind: string; account: string; status: string; bytes: Buffer } }>();
+    const colors = ["#0f766e", "#1d4ed8", "#b45309", "#6d28d9", "#be123c", "#15803d"];
+    let seq = 0;
+
+    const fakeMuse4ai: Server = createServer(async (req, res) => {
+      const json = (status: number, payload: unknown) => {
+        res.writeHead(status, { "Content-Type": "application/json" }).end(JSON.stringify(payload));
+      };
+      if (req.headers.authorization !== `Bearer ${providerKey}`) {
+        json(401, { code: "invalid_api_key" });
+        return;
+      }
+      const publicJob = (job: { id: string; kind: string; account: string; status: string; bytes: Buffer }) => ({
+        id: job.id,
+        kind: job.kind,
+        account: job.account,
+        status: job.status,
+        outputs: [
+          {
+            asset_id: job.id,
+            available: true,
+            filename: job.kind === "image" ? "frame.png" : "clip.mp4",
+            mime: job.kind === "image" ? "image/png" : "video/mp4",
+            bytes: job.bytes.length,
+          },
+        ],
+      });
+      const pathname = new URL(req.url ?? "/", "http://localhost").pathname;
+      if (pathname === "/v1/status") {
+        json(200, {
+          service: "muse4ai",
+          version: "4.0.0",
+          key: { scope: "staff" },
+          capabilities: { image_from_text: true, image_edit: true, video_from_text: true, video_from_image: true, chat: true },
+          accounts: { items: accounts.map(({ alias, used }) => ({ alias, group: "ready", quota: { weekly_used_percent: used, stale: false, tier: "ok" } })) },
+        });
+        return;
+      }
+      if (pathname === "/v1/accounts") {
+        json(200, { accounts: accounts.map(({ id, alias }) => ({ id, alias, group: "ready", media_rotation: true, available: true, max_concurrent: 2 })) });
+        return;
+      }
+      if (pathname === "/v1/jobs" && req.method === "POST") {
+        const chunks: Buffer[] = [];
+        for await (const chunk of req) chunks.push(chunk as Buffer);
+        const input = JSON.parse(Buffer.concat(chunks).toString("utf8")) as { kind: "image" | "video"; account: string };
+        const key = req.headers["idempotency-key"];
+        if (typeof key !== "string" || !key) {
+          json(400, { code: "invalid_request" });
+          return;
+        }
+        const prev = accepted.get(key);
+        if (prev) {
+          json(202, { jobs: [publicJob(prev.job)] });
+          return;
+        }
+        seq += 1;
+        const color = colors[(seq - 1) % colors.length]!;
+        const bytes =
+          input.kind === "image"
+            ? await synthesizeMockPng({ width: 320, height: 180, color, useFfmpeg: true })
+            : await synthesizeMockMp4({ durationSeconds: 5, width: 320, height: 180, color, useFfmpeg: true });
+        const job = { id: `round-m4a-${submissions.length + 1}`, kind: input.kind, account: input.account, status: "succeeded", bytes };
+        submissions.push(job);
+        accepted.set(key, { input, job });
+        json(202, { jobs: [publicJob(job)] });
+        return;
+      }
+      const jobMatch = /^\/v1\/jobs\/([^/]+)$/.exec(pathname);
+      if (jobMatch) {
+        const job = submissions.find((j) => j.id === jobMatch[1]);
+        if (!job) {
+          json(404, { code: "not_found" });
+          return;
+        }
+        json(200, publicJob(job));
+        return;
+      }
+      const assetMatch = /^\/v1\/assets\/([^/]+)\/content$/.exec(pathname);
+      if (assetMatch) {
+        const job = submissions.find((j) => j.id === assetMatch[1]);
+        if (!job) {
+          json(404, { code: "not_found" });
+          return;
+        }
+        res.writeHead(200, { "Content-Type": job.kind === "image" ? "image/png" : "video/mp4" }).end(job.bytes);
+        return;
+      }
+      json(404, { code: "not_found" });
+    });
+    await new Promise<void>((resolve) => fakeMuse4ai.listen(0, "127.0.0.1", resolve));
+    const providerUrl = `http://127.0.0.1:${(fakeMuse4ai.address() as net.AddressInfo).port}`;
 
     let relayChild: ChildProcess | undefined;
     let relayLogs = "";
@@ -360,10 +458,8 @@ test(
           OWNER_PASSWORD: owner.password,
           OWNER_PASSWORD_HASH: "",
           RELAY_SIGNING_SECRET: "desk-live-select-new-round-secret",
-          PATCH_PRIVATE_KEY: "",
-          PATCH_PUBLIC_KEY: "",
-          PATCH_PRIVATE_KEY_PATH: path.join(tempDir, "unused.pem"),
-          FREEZE_SUBMIT: "false",
+          MUSE4AI_API_KEY: providerKey,
+          MUSE4AI_BASE_URL: providerUrl,
           SHUTDOWN_GRACE_MS: "0",
         },
         stdio: ["ignore", "pipe", "pipe"],
@@ -396,167 +492,66 @@ test(
       });
       await writeFile(envFile, `MUSE_DESK_TOKEN=${cred.token}\n`, { mode: 0o600 });
 
-      const recipient = randomUUID();
-      const agentToken = randomUUID();
-      const db = new Database(dbPath);
-      try {
-        db.prepare(
-          `INSERT INTO relay_muses (
-             id, owner_id, recipient, name, token_hash,
-             cap_chat, cap_image, cap_video, setup_done, last_claim_at
-           ) VALUES (?, ?, ?, ?, ?, 1, 1, 1, 1, ?)`,
-        ).run(
-          randomUUID(),
-          owner.id,
-          recipient,
-          "LiveWorker",
-          createHash("sha256").update(agentToken).digest("hex"),
-          new Date().toISOString(),
-        );
-      } finally {
-        db.close();
-      }
+      const client = new HttpDeskGatewayClient({ baseUrl, token: cred.token, timeoutMs: 15_000 });
+      await initWorkspace(ws, {
+        title: "Live Round Test",
+        topic: "Lantern bridge",
+        summary: "5s",
+        targetDurationSeconds: 5,
+        aspectRatio: "16:9",
+        studioType: "ingredients",
+        referenceFiles: [],
+        createdAt: new Date().toISOString(),
+      });
+      const project = await client.createProject({
+        name: "Live Round Test",
+        topic: "Lantern bridge",
+        studio_type: "ingredients",
+      });
+      await reconcileProjectSnapshot(ws, project);
+      await planProject({
+        workspaceDir: ws,
+        client,
+        scenes: [
+          { id: "scene-1", name: "S1", role: "hook", duration_seconds: 5, start_prompt: "S1s", video_prompt: "S1v" },
+        ],
+      });
+      await client.updateConfig(project.id, { image_count: 1, video_count: 1, video_duration: 5 });
 
-      let workerActive = true;
-      const workerAbort = new AbortController();
-      const colors = ["#0f766e", "#1d4ed8", "#b45309", "#6d28d9", "#be123c", "#15803d", "#0369a1", "#7c2d12"];
-      const workerLoop = (async () => {
-        let seq = 0;
-        while (workerActive) {
-          const claimRes = await fetch(`${baseUrl}/functions/v1/claim_message`, {
-            method: "POST",
-            headers: { "X-Relay-Token": agentToken, "Content-Type": "application/json" },
-            body: JSON.stringify({ wait_seconds: 1 }),
-            signal: workerAbort.signal,
-          }).catch(() => null);
-          if (!claimRes || !claimRes.ok) {
-            await delay(50);
-            continue;
-          }
-          const payload = (await claimRes.json()) as { message: { id: string; claim_id: string; action: string } | null };
-          const msg = payload.message;
-          if (!msg) continue;
-          seq += 1;
-          if (msg.action === "image" || msg.action === "video") {
-            const isVideo = msg.action === "video";
-            const color = colors[(seq - 1) % colors.length]!;
-            const uniqueBytes = isVideo
-              ? await synthesizeMockMp4({ durationSeconds: 5, width: 320, height: 180, color, useFfmpeg: true })
-              : await synthesizeMockPng({ width: 320, height: 180, color, useFfmpeg: true });
-            const sha256 = createHash("sha256").update(uniqueBytes).digest("hex");
-            const upRes = await fetch(`${baseUrl}/functions/v1/upload`, {
-              method: "POST",
-              headers: {
-                "X-Relay-Token": agentToken,
-                "Content-Type": "application/octet-stream",
-                "X-File-Name": encodeURIComponent(`out-${seq}.${isVideo ? "mp4" : "png"}`),
-                "X-Mime-Type": isVideo ? "video/mp4" : "image/png",
-                "X-Message-Id": msg.id,
-                "X-Claim-Id": msg.claim_id,
-                "X-Content-Sha256": sha256,
-              },
-              body: new Uint8Array(uniqueBytes),
-            });
-            const upText = await upRes.text();
-            assert.ok(upRes.ok, `upload failed: ${upRes.status} ${upText}`);
-            const up = JSON.parse(upText) as { gw_path: string };
-            const subRes = await fetch(`${baseUrl}/functions/v1/submit_result`, {
-              method: "POST",
-              headers: { "X-Relay-Token": agentToken, "Content-Type": "application/json" },
-              body: JSON.stringify({
-                message_id: msg.id,
-                claim_id: msg.claim_id,
-                status: "done",
-                output: { file_paths: [up.gw_path] },
-              }),
-            });
-            assert.equal(subRes.status, 200);
-          }
-        }
-      })();
+      const firstReady = await resumeProject({ workspaceDir: ws, client, pollIntervalMs: 50, timeoutMs: 30_000 });
+      assert.equal(firstReady.manifest.scenes[0]?.status, "ready");
+      const initialVideoAssetId = (await client.getProject(project.id)).scenes[0]!.video!.asset_id!;
 
-      try {
-        const client = new HttpDeskGatewayClient({ baseUrl, token: cred.token, timeoutMs: 15_000 });
-        await initWorkspace(ws, {
-          title: "Live Round Test",
-          topic: "Lantern bridge",
-          summary: "5s",
-          targetDurationSeconds: 5,
-          aspectRatio: "16:9",
-          studioType: "start_end_frames",
-          museRecipients: [recipient],
-          referenceFiles: [],
-          createdAt: new Date().toISOString(),
-        });
-        const project = await client.createProject({
-          name: "Live Round Test",
-          topic: "Lantern bridge",
-          studio_type: "start_end_frames",
-          muse_recipients: [recipient],
-        });
-        await reconcileProjectSnapshot(ws, project);
-        await planProject({
-          workspaceDir: ws,
-          client,
-          scenes: [
-            { id: "scene-1", name: "S1", role: "hook", duration_seconds: 5, start_prompt: "S1s", end_prompt: "S1e", video_prompt: "S1v" },
-          ],
-        });
-        await client.updateConfig(project.id, { image_count: 1, video_count: 1, video_duration: 5 });
+      const cliBase = ["--workspace", ws, "--relay-url", baseUrl, "--env-file", envFile, "--gateway", "http"];
+      await runReviseCommand([...cliBase, "--scene", "scene-1", "--video-prompt", "S1v revised"]);
+      const retryVideoRes = await retryScenes({
+        workspaceDir: ws,
+        client,
+        sceneIds: ["scene-1"],
+        nodeType: "video",
+        countOverride: 2,
+        reviewCandidates: true,
+        pollIntervalMs: 50,
+        timeoutMs: 30_000,
+      });
+      const newVideoJob = retryVideoRes.results[0]!.job!;
+      assert.equal(newVideoJob.asset_ids.length, 2);
 
-        // Complete initial scene to `ready`
-        const firstReady = await resumeProject({ workspaceDir: ws, client, pollIntervalMs: 50, timeoutMs: 30_000 });
-        assert.equal(firstReady.manifest.scenes[0]?.status, "ready");
-        const initialStartPath = firstReady.manifest.scenes[0]!.startImagePath!;
-        const initialVideoAssetId = (await client.getProject(project.id)).scenes[0]!.video!.asset_id!;
+      // Old approved video asset stays intact until selection!
+      assert.equal((await client.getProject(project.id)).scenes[0]?.video?.asset_id, initialVideoAssetId);
 
-        // CLI revise -> retry --review-candidates on start -> select-frame replaces start & resets end + video!
-        const cliBase = ["--workspace", ws, "--relay-url", baseUrl, "--env-file", envFile, "--gateway", "http"];
-        await runReviseCommand([...cliBase, "--scene", "scene-1", "--start-prompt", "S1s revised"]);
-        const retryStartRes = await retryScenes({
-          workspaceDir: ws,
-          client,
-          sceneIds: ["scene-1"],
-          nodeType: "start",
-          countOverride: 2,
-          reviewCandidates: true,
-          pollIntervalMs: 50,
-          timeoutMs: 30_000,
-        });
-        const newStartJob = retryStartRes.results[0]!.job!;
-        assert.equal(newStartJob.asset_ids.length, 2);
+      const selRes = await runCliJson(["select-frame", ...cliBase, "--job", newVideoJob.id, "--asset", newVideoJob.asset_ids[1]!]);
+      assert.equal(selRes.exitCode, 0, JSON.stringify(selRes.json));
 
-        // Old approved start asset stays intact until selection!
-        assert.equal((await readManifest(ws)).scenes[0]?.startImagePath, initialStartPath);
-        assert.equal((await client.getProject(project.id)).scenes[0]?.video?.asset_id, initialVideoAssetId);
+      const remoteAfterSelect = await client.getProject(project.id);
+      assert.equal(remoteAfterSelect.scenes[0]?.video?.asset_id, newVideoJob.asset_ids[1]!);
 
-        const selRes = await runCliJson(["select-frame", ...cliBase, "--job", newStartJob.id, "--asset", newStartJob.asset_ids[1]!]);
-        assert.equal(selRes.exitCode, 0, JSON.stringify(selRes.json));
-        assert.deepEqual(selRes.json.resetNodes, ["end", "video"]);
-
-        // Gateway & CLI both reset downstream end and video!
-        const remoteAfterSelect = await client.getProject(project.id);
-        assert.equal(remoteAfterSelect.scenes[0]?.start_frame?.asset_id, newStartJob.asset_ids[1]!);
-        assert.equal(remoteAfterSelect.scenes[0]?.end_frame?.file_path ?? null, null);
-        assert.equal(remoteAfterSelect.scenes[0]?.video?.file_path ?? null, null);
-
-        // Switching to alt candidate in same newly-approved round is rejected
-        const altFail = await runCliJson(["select-frame", ...cliBase, "--job", newStartJob.id, "--asset", newStartJob.asset_ids[0]!]);
-        assert.equal(altFail.exitCode, 1);
-        assert.equal((altFail.json.error as { code?: string }).code, "frame_already_selected");
-
-        // Resume rebuilds End & Video -> ready!
-        const rebuilt = await resumeProject({ workspaceDir: ws, client, pollIntervalMs: 50, timeoutMs: 30_000 });
-        assert.equal(rebuilt.manifest.scenes[0]?.status, "ready");
-        const finalRemote = await client.getProject(project.id);
-        assert.notEqual(finalRemote.scenes[0]?.video?.asset_id, initialVideoAssetId);
-      } finally {
-        workerActive = false;
-        workerAbort.abort();
-        await workerLoop;
-      }
+      const altFail = await runCliJson(["select-frame", ...cliBase, "--job", newVideoJob.id, "--asset", newVideoJob.asset_ids[0]!]);
+      assert.equal(altFail.exitCode, 1);
+      assert.equal((altFail.json.error as { code?: string }).code, "frame_already_selected");
     } finally {
       await stopRelay();
+      await new Promise<void>((resolve) => fakeMuse4ai.close(() => resolve()));
       await rm(tempDir, { recursive: true, force: true });
     }
   },

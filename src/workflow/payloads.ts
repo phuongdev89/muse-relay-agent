@@ -12,7 +12,76 @@ import type {
   OrchestratorMode,
   ProjectBrief,
   ProjectManifest,
+  StudioType,
 } from "../types.js";
+
+export interface VideoCapabilityWarning {
+  code: string;
+  message: string;
+  remediation: string;
+  affectedSceneIds?: string[];
+}
+
+/** Returns true when the Gateway supports passing Start/End frame references to video jobs. */
+export function supportsVideoFrameReferences(capabilities?: GatewayCapabilities): boolean {
+  if (!capabilities) return true;
+  if (capabilities.video.enabled === false) return false;
+  if (capabilities.video.supports_start_end_frames === true) return true;
+  if (typeof capabilities.video.supports_frame_references === "boolean") {
+    return (
+      capabilities.video.supports_frame_references &&
+      capabilities.video.max_reference_assets >= 2
+    );
+  }
+  return capabilities.video.max_reference_assets >= 2;
+}
+
+/** Builds structured warnings for Frames mode when exact locking or frame references are unavailable. */
+export function buildVideoCapabilityWarnings(
+  capabilities: GatewayCapabilities,
+  options?: {
+    studioType?: StudioType;
+    keyframes?: boolean;
+    affectedSceneIds?: string[];
+  },
+): VideoCapabilityWarning[] {
+  const studioType = options?.studioType;
+  const affected = options?.affectedSceneIds;
+  const warnings: VideoCapabilityWarning[] = [];
+  const hasFrameRefs = supportsVideoFrameReferences(capabilities);
+
+  if (capabilities.video.supports_start_end_frames === false) {
+    if (studioType === "start_end_frames" || (affected && affected.length > 0)) {
+      warnings.push({
+        code: "start_end_frames_unsupported",
+        message: hasFrameRefs
+          ? "Gateway capabilities report supports_start_end_frames=false; Start -> End images are sent as reference_asset_ids only, so generated video may drift from exact first/last frames."
+          : "Gateway capabilities report supports_start_end_frames=false; exact first/last keyframe locking is not supported by this Gateway.",
+        remediation:
+          "Use studio-type 'ingredients' (single opening frame + detailed video_prompt end state) or route affected scenes to an external first/last frame service.",
+        ...(affected && affected.length > 0 ? { affectedSceneIds: affected } : {}),
+      });
+    }
+  }
+
+  if (
+    studioType !== "ingredients" &&
+    options?.keyframes !== false &&
+    !hasFrameRefs &&
+    (studioType === "start_end_frames" || capabilities.video.supports_frame_references === false)
+  ) {
+    warnings.push({
+      code: "frame_references_unsupported",
+      message:
+        "Gateway lacks video frame-reference support (supports_frame_references=false or max_reference_assets < 2); default Frames video will dispatch without Start/End frame references.",
+      remediation:
+        "Enable video_from_image on a Muse4AI video account, pass --no-keyframes when video_from_text is supported, or use an external service.",
+      ...(affected && affected.length > 0 ? { affectedSceneIds: affected } : {}),
+    });
+  }
+
+  return warnings;
+}
 
 /** Builds the canonical `POST /projects` payload from workspace brief & orchestrator. */
 export function buildCreateProjectPayload(
@@ -156,15 +225,19 @@ export function buildCreateJobPayload(
       // Start-End Frames: use verified Start & End in order Start -> End when available.
       const startAsset = findVerifiedSceneAssetId(manifest, scene.id, scene.startImagePath);
       const endAsset = findVerifiedSceneAssetId(manifest, scene.id, scene.endImagePath);
+      const canUseFrameRefs = supportsVideoFrameReferences(capabilities);
       if (startAsset && endAsset && startAsset !== endAsset) {
         videoMode = "frames";
-        candidateRefs.push(startAsset, endAsset);
+        if (canUseFrameRefs) {
+          candidateRefs.push(startAsset, endAsset);
+        }
       } else {
         const requireStartEndFrames =
           options?.keyframes !== false &&
-          capabilities?.video.supports_start_end_frames !== false &&
+          canUseFrameRefs &&
           Boolean(
             capabilities?.video.supports_start_end_frames ||
+              capabilities?.video.supports_frame_references ||
               manifest.brief.studioType === "start_end_frames" ||
               scene.startImagePath ||
               scene.endImagePath,
@@ -173,6 +246,9 @@ export function buildCreateJobPayload(
           throw new Error(
             `Cannot dispatch video for scene '${scene.id}' in start_end_frames mode: both verified Start and End frames are required.`,
           );
+        }
+        if (manifest.brief.studioType === "start_end_frames") {
+          videoMode = "frames";
         }
       }
     }
@@ -189,7 +265,7 @@ export function buildCreateJobPayload(
   const ingredientsCap = manifest.orchestrator === "desk" ? 3 : 5;
   const effectiveMax = isVideo
     ? videoMode === "frames"
-      ? 2
+      ? (supportsVideoFrameReferences(capabilities) ? Math.min(maxRefs, 2) : 0)
       : Math.min(maxRefs, ingredientsCap)
     : maxRefs;
   const referenceAssetIds = candidateRefs.slice(0, Math.max(0, effectiveMax));

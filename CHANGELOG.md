@@ -1,5 +1,12 @@
 # Changelog
 
+## [Unreleased] - Kế hoạch Agent Desk cho Relay v3
+
+- Thêm kế hoạch triển khai CLI và skill Muse Desk trên Codex và Antigravity với Gateway Muse4AI.
+- Đồng bộ mã lỗi CLI (`missing_token`, đọc `error` lồng nhau từ Relay), đọc đầy đủ `capabilities` thực tế (`groups_enabled`, `supports_start_end_frames`, `max_duration_seconds`, `max_reference_assets`, `orchestrators`), cảnh báo `start_end_frames_unsupported`, và kiểm tra `max_duration_seconds` ở `plan`, `revise`, và `--scenes-file`.
+- Cập nhật `contracts/desk-v1.openapi.yaml`, `docs/cli-setup.md`, `docs/cli-reference.md`, `skills/muse-desk/SKILL.md`, và thay fixture HTTP Helper bằng giả lập Muse4AI trong kiểm thử tích hợp.
+- Giữ luồng `Start → End → Video` và `video_mode=frames` (`reference_asset_ids=[start,end]`) khi Gateway hỗ trợ `supports_frame_references`, cảnh báo rõ khi `supports_start_end_frames=false` hoặc thiếu ảnh tham chiếu; bổ sung kiểm thử HTTP cho Frames, takeover dự án cũ (grant/scope, heartbeat, pause/resume/stop) và khôi phục job qua restart không phát trùng.
+
 ## [Unreleased] - Ràng buộc cảnh đích và đồng bộ đồng thời cho `desk attach-asset`
 
 - `desk attach-asset --node start|end` lấy `sceneIndex` và `state_revision` trực tiếp từ Gateway (`getProject`), khôi phục asset khớp SHA-256 nếu đã gắn trên node đích, đưa `prevFrameTarget` vào `idempotencyKey` để ca `A → B → A` chọn lại ảnh `A` trên Gateway, và gửi `X-Expected-Revision` (không đưa `expected_revision` vào idempotency fingerprint của `MockDeskGatewayClient`).

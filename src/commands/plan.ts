@@ -34,6 +34,7 @@ export async function runPlanCommand(argv: string[]): Promise<Record<string, unk
     supportedVideoDurations: result.capabilities.video.supported_durations_seconds,
     uploadedReferenceAssetIds: result.uploadedReferenceAssetIds,
     storyboardFiles: result.storyboardFiles,
+    ...(result.warnings && result.warnings.length > 0 ? { warnings: result.warnings } : {}),
     scenes: result.manifest.scenes.map((s) => ({
       id: s.id,
       name: s.name,

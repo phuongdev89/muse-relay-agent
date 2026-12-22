@@ -268,6 +268,8 @@ export class MockDeskGatewayClient implements DeskGatewayClient {
         max_reference_assets: 2,
         max_file_size_mb: 50,
         supports_start_end_frames: true,
+        supports_frame_references: true,
+        supports_text: true,
       },
       groups_enabled: true,
       polling_interval_ms: 500,

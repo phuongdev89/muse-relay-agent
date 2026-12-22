@@ -14,6 +14,7 @@ import {
 import type { GroupMember, OrchestratorMode, ProjectBrief } from "../types.js";
 import {
   buildCreateProjectPayload,
+  buildVideoCapabilityWarnings,
   intentStatusForError,
   listAllAssets,
   withTransientRetry,
@@ -253,12 +254,21 @@ export async function runInitCommand(argv: string[]): Promise<Record<string, unk
   });
 
   let createdGroup: Record<string, unknown> | null = null;
+  const warnings: Array<{ code: string; message: string; remediation: string }> = [];
 
   if (!noRemote) {
     const client = await runtime.getClient();
-    if (museRecipients.length === 0) {
-      const caps = await withTransientRetry(() => client.getCapabilities());
-      const agents = caps.available_agents ?? [];
+    let cachedCaps: Awaited<ReturnType<typeof client.getCapabilities>> | undefined;
+    if (museRecipients.length === 0 || studioTypeRaw === "start_end_frames") {
+      cachedCaps = await withTransientRetry(() => client.getCapabilities());
+    }
+    if (studioTypeRaw === "start_end_frames" && cachedCaps) {
+      warnings.push(
+        ...buildVideoCapabilityWarnings(cachedCaps, { studioType: studioTypeRaw }),
+      );
+    }
+    if (museRecipients.length === 0 && cachedCaps) {
+      const agents = cachedCaps.available_agents ?? [];
       const liveAgents = agents.filter((a) => a.live);
       const selected = (liveAgents.length > 0 ? liveAgents : agents).map(
         (a) => a.id,
@@ -296,7 +306,7 @@ export async function runInitCommand(argv: string[]): Promise<Record<string, unk
     }
 
     if (wantGroup && manifest.projectId) {
-      const caps = await withTransientRetry(() => client.getCapabilities());
+      const caps = cachedCaps ?? (await withTransientRetry(() => client.getCapabilities()));
       if (!caps.groups_enabled) {
         throw new CliError(
           "groups_disabled",
@@ -373,6 +383,7 @@ export async function runInitCommand(argv: string[]): Promise<Record<string, unk
     group: createdGroup,
     referenceFiles: manifest.brief.referenceFiles,
     remoteCreated: !noRemote,
+    ...(warnings.length > 0 ? { warnings } : {}),
   };
 }
 

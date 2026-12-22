@@ -33,7 +33,7 @@ Both `desk` and `muse-desk` invoke the same JSON-first CLI (`dist/cli.js`). Ever
 }
 ```
 
-(`status`, `retryable`, `request_id`, and `details` are included when present on `GatewayError` or `CliError`. All sensitive fields are redacted automatically.)
+(`status`, `retryable`, `request_id`, and `details` are included when present on `GatewayError` or `CliError`. Common codes include `missing_token`, `unauthorized`, `insufficient_scope`, `not_found`, `muse4ai_not_configured`, `groups_disabled`, `slot_exhausted`, `revision_conflict`, and `idempotency_conflict`. All sensitive fields are redacted automatically.)
 
 ---
 

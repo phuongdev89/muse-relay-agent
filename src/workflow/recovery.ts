@@ -31,11 +31,14 @@ import {
 import {
   buildCreateJobPayload,
   buildCreateProjectPayload,
+  buildVideoCapabilityWarnings,
   listAllAssets,
   listAllJobs,
   resolveEffectiveReviewCandidates,
   sleep,
+  supportsVideoFrameReferences,
   withTransientRetry,
+  type VideoCapabilityWarning,
 } from "./payloads.js";
 import { JobProgressTracker, manifestJobToGatewayJob } from "./progressLogger.js";
 import { syncStoryboardArtifactsFromManifest } from "./planner.js";
@@ -334,6 +337,7 @@ export interface ResumeProjectResult {
   failedJobs: ProjectManifest["jobs"][string][];
   cancelledJobs: ProjectManifest["jobs"][string][];
   timedOut: boolean;
+  warnings?: VideoCapabilityWarning[];
 }
 
 /**
@@ -701,6 +705,7 @@ export async function resumeProject(
     failedJobs: orchestrated.failedJobs,
     cancelledJobs: orchestrated.cancelledJobs,
     timedOut: orchestrated.timedOut,
+    ...(orchestrated.warnings?.length ? { warnings: orchestrated.warnings } : {}),
   };
 }
 
@@ -1026,7 +1031,8 @@ export async function retryScenes(
       if (
         targetNode === "video" &&
         refreshedManifest.brief.studioType !== "ingredients" &&
-        capabilities.video.supports_start_end_frames
+        (capabilities.video.supports_start_end_frames ||
+          supportsVideoFrameReferences(capabilities))
       ) {
         const missingPrereqs = requiredNodes
           .filter((n) => n !== "video")

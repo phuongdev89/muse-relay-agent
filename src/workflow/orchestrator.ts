@@ -20,9 +20,12 @@ import { downloadVerifyAndRegisterAsset } from "./mediaVerify.js";
 import { reviseScene } from "./planner.js";
 import {
   buildCreateJobPayload,
+  buildVideoCapabilityWarnings,
   resolveNodeTargetCount,
   sleep,
+  supportsVideoFrameReferences,
   withTransientRetry,
+  type VideoCapabilityWarning,
 } from "./payloads.js";
 import { JobProgressTracker, manifestJobToGatewayJob } from "./progressLogger.js";
 
@@ -54,6 +57,7 @@ export interface OrchestrateResult {
   failedJobs: ManifestJob[];
   cancelledJobs: ManifestJob[];
   timedOut: boolean;
+  warnings?: VideoCapabilityWarning[];
 }
 
 /** Classifies `invalid_params` error messages and returns a payload patch if auto-fixable. */
@@ -117,7 +121,7 @@ export function getRequiredNodes(
   const useStartEnd =
     keyframes !== undefined
       ? keyframes
-      : Boolean(capabilities.video.supports_start_end_frames);
+      : supportsVideoFrameReferences(capabilities);
   return useStartEnd ? ["start", "end", "video"] : ["video"];
 }
 
@@ -258,6 +262,17 @@ export async function dispatchAndPollSceneJobs(
   const capabilities =
     options.capabilities ??
     (await withTransientRetry(() => client.getCapabilities()));
+  const warnings = buildVideoCapabilityWarnings(capabilities, {
+    studioType: manifest.brief.studioType,
+    keyframes: options.keyframes,
+  });
+  if (!options.quiet && warnings.length > 0) {
+    const warnWriter =
+      options.progressWriter ?? ((line: string) => process.stderr.write(`${line}\n`));
+    for (const warning of warnings) {
+      warnWriter(`[warn:${warning.code}] ${warning.message}`);
+    }
+  }
   const requiredNodes = getRequiredNodes(
     capabilities,
     options.keyframes,
@@ -612,6 +627,7 @@ export async function dispatchAndPollSceneJobs(
     failedJobs: latestTerminalPerNode.filter((j) => j.status === "failed"),
     cancelledJobs: latestTerminalPerNode.filter((j) => j.status === "cancelled"),
     timedOut,
+    ...(warnings.length > 0 ? { warnings } : {}),
   };
 }
 

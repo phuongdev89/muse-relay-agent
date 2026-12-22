@@ -1487,6 +1487,9 @@ components:
         api_version:
           type: string
           example: "1.0.0"
+        can_create_projects:
+          type: boolean
+          description: Whether this Desk credential is permitted to create new projects.
         supports_character_reference:
           type: boolean
           description: The Gateway supports generating and attaching canvas reference images.
@@ -2340,6 +2343,12 @@ components:
       properties:
         code:
           type: string
+          description: |
+            Machine-readable error code. Common codes include:
+            - Auth/Scope: `missing_token`, `unauthorized`, `insufficient_scope`, `forbidden`
+            - Gateway/Provider: `not_found`, `muse4ai_not_configured`, `capability_unsupported`, `groups_disabled`, `slot_exhausted`
+            - Concurrency/Idempotency: `revision_conflict`, `idempotency_conflict`, `production_busy`
+            - Job Execution: `worker_timeout`, `worker_quota_exceeded`, `upstream_error`, `content_policy_rejected`
           example: revision_conflict
         message:
           type: string

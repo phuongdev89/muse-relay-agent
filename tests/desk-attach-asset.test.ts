@@ -711,10 +711,10 @@ test("desk attach-asset --node video preserves all refs under concurrent attache
         res.end(JSON.stringify({
           media: [
             { kind: "image", max_reference_assets: 4, supported_aspect_ratios: ["16:9"] },
-            { kind: "video", max_reference_assets: 2, supported_durations_seconds: [4, 5, 6, 8, 10], supports_start_end_frames: true },
+            { kind: "video", max_reference_assets: 3, supported_durations_seconds: [4, 5, 6, 8, 10], supports_start_end_frames: true },
           ],
           image: { max_reference_assets: 4, supported_aspect_ratios: ["16:9"] },
-          video: { max_reference_assets: 2, supported_durations_seconds: [4, 5, 6, 8, 10], supports_start_end_frames: true },
+          video: { max_reference_assets: 3, supported_durations_seconds: [4, 5, 6, 8, 10], supports_start_end_frames: true },
           supports_frame_candidate_review: true,
         }));
         return;

@@ -2,6 +2,7 @@ import { existsSync } from "node:fs";
 import { chmod, readFile, stat } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { CliError } from "./commands/context.js";
 import { atomicWriteFile, atomicWriteJson } from "./fsAtomic.js";
 
 export type CredentialSource = "auto" | "env" | "yaml" | "keychain-ref" | "file";
@@ -487,8 +488,10 @@ export async function resolveToken(
   if (config.credentialSource === "env") {
     if (envToken) return envToken;
     if (config.gatewayMode === "mock") return undefined;
-    throw new Error(
+    throw new CliError(
+      "missing_token",
       "Missing bearer token: set MUSE_DESK_TOKEN in your shell or .env file.",
+      { status: 401, retryable: false },
     );
   }
 
@@ -507,8 +510,10 @@ export async function resolveToken(
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code === "ENOENT") {
         if (config.gatewayMode === "mock") return undefined;
-        throw new Error(
+        throw new CliError(
+          "missing_token",
           `Credentials file not found at ${credPath}. Set 'token' in ${activeConfigPath} or set MUSE_DESK_TOKEN.`,
+          { status: 401, retryable: false },
         );
       }
       throw err;
@@ -544,8 +549,10 @@ export async function resolveToken(
   }
 
   if (config.gatewayMode === "mock") return undefined;
-  throw new Error(
+  throw new CliError(
+    "missing_token",
     `Missing bearer token: set 'token' in ${activeConfigPath} (chmod 600) or set MUSE_DESK_TOKEN in env / .env.`,
+    { status: 401, retryable: false },
   );
 }
 
