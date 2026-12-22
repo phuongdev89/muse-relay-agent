@@ -103,7 +103,7 @@ test("desk asset-node CLI: create (--file, --asset, --prompt), retry idempotency
     assert.equal(c3.code, 0, c3.stderr || c3.stdout);
     assert.equal((c3.json.asset_node as { asset_id: string | null }).asset_id, null);
 
-    // 4. Swap image on node1
+    // 4. Swap image A -> B on node1 WITHOUT --scenes: while c2 still shares A, S01 & S02 keep A
     const swapped = await runCliJson([
       "asset-node", "--workspace", workspace, "--gateway", "mock", "--mock-state", mockState,
       "--node", node1.id, "--file", img2Path,
@@ -111,6 +111,44 @@ test("desk asset-node CLI: create (--file, --asset, --prompt), retry idempotency
     assert.equal(swapped.code, 0, swapped.stderr || swapped.stdout);
     const swappedNode = swapped.json.asset_node as { asset_id: string };
     assert.notEqual(swappedNode.asset_id, node1.asset_id);
+
+    const gwSharedKeep = await adapter.getProject(projectId);
+    const manifestSharedKeep = await readManifest(workspace);
+    assert.equal(manifestSharedKeep.stateRevision, gwSharedKeep.state_revision);
+    assert.deepEqual(
+      manifestSharedKeep.scenes.find((s) => s.id === "S02")?.referenceAssetIds,
+      [node1.asset_id],
+    );
+    assert.deepEqual(
+      gwSharedKeep.scenes.find((s) => s.id === "S02")?.reference_asset_ids,
+      [node1.asset_id],
+    );
+
+    // 4b. Now swap c2 (the last node holding A) from A -> B WITHOUT --scenes: both Gateway and manifest update A -> B
+    const c2Swap = await runCliJson([
+      "asset-node", "--workspace", workspace, "--gateway", "mock", "--mock-state", mockState,
+      "--node", (c2.json.asset_node as { id: string }).id, "--file", img2Path,
+    ]);
+    assert.equal(c2Swap.code, 0, c2Swap.stderr || c2Swap.stdout);
+    const gwAfterSwap = await adapter.getProject(projectId);
+    const manifestAfterSwap = await readManifest(workspace);
+    assert.equal(manifestAfterSwap.stateRevision, gwAfterSwap.state_revision);
+    assert.deepEqual(
+      manifestAfterSwap.scenes.find((s) => s.id === "S01")?.referenceAssetIds,
+      [swappedNode.asset_id],
+    );
+    assert.deepEqual(
+      gwAfterSwap.scenes.find((s) => s.id === "S01")?.reference_asset_ids,
+      [swappedNode.asset_id],
+    );
+    assert.deepEqual(
+      manifestAfterSwap.scenes.find((s) => s.id === "S02")?.referenceAssetIds,
+      [swappedNode.asset_id],
+    );
+    assert.deepEqual(
+      gwAfterSwap.scenes.find((s) => s.id === "S02")?.reference_asset_ids,
+      [swappedNode.asset_id],
+    );
 
     // 5. Reject unknown scene
     const badScene = await runCliJson([

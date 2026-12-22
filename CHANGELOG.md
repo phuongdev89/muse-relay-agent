@@ -3,7 +3,7 @@
 ## [Unreleased] - Lệnh `desk asset-node` cho Asset Node độc lập trên Canvas
 
 - Thêm `supports_asset_nodes` và CRUD `listAssetNodes` / `createAssetNode` / `updateAssetNode` / `deleteAssetNode` vào `DeskGatewayClient`, `HttpGatewayClient` và `MockGatewayAdapter`.
-- Thêm lệnh `desk asset-node` (`src/commands/assetNode.ts`, `src/cli.ts`) hỗ trợ `--list`, `--file` (dedupe SHA-256), `--asset`, `--prompt`, `--kind <prop|product|background|character>`, `--name`, `--scenes`, `--node`, `--delete` với idempotency key và trạng thái `assetNodes` lưu trong `project.json`.
+- Thêm lệnh `desk asset-node` (`src/commands/assetNode.ts`, `src/cli.ts`) hỗ trợ `--list`, `--file` (dedupe SHA-256), `--asset`, `--prompt`, `--kind <prop|product|background|character>`, `--name`, `--scenes`, `--node`, `--delete` với idempotency key và trạng thái `assetNodes` lưu trong `project.json`; đồng bộ `referenceAssetIds` trong `project.json` khi đổi ảnh node (kể cả khi không truyền `--scenes` và giữ nguyên ảnh cũ nếu node khác còn dùng chung).
 - Cập nhật `skills/muse-desk/SKILL.md`, `skills/muse-desk/references/cli-workflow.md` và bổ sung `tests/asset-node.test.ts`.
 
 ## [Unreleased] - Luồng `start` → `video` cho Ingredients khi `supports_start_end_frames: false`

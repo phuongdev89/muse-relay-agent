@@ -634,7 +634,7 @@ export class MockDeskGatewayClient implements DeskGatewayClient {
       const prevAssetId = node.asset_id;
       node.asset_id = request.asset_id;
       node.file_path = asset.file_path ?? `gw://${asset.id}/${asset.filename}`;
-      if (prevAssetId && prevAssetId !== request.asset_id) {
+      if (prevAssetId && prevAssetId !== request.asset_id && !nodes.some((n) => n.id !== node.id && n.asset_id === prevAssetId)) {
         for (const scene of proj.project.scenes) {
           if (!scene.reference_asset_ids?.includes(prevAssetId)) continue;
           scene.reference_asset_ids = [

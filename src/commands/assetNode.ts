@@ -52,6 +52,7 @@ function syncAssetNodesToManifest(
   stateRevision: number,
   attachedScenes?: { assetId: string | null; sceneIds: string[] },
   deletedAssetId?: string | null,
+  swappedAsset?: { prevAssetId: string | null; nextAssetId: string | null },
 ) {
   const assetNodes: Record<string, DeskAssetNode> = {};
   for (const n of nodes) {
@@ -59,6 +60,20 @@ function syncAssetNodesToManifest(
   }
   manifest.assetNodes = assetNodes;
   manifest.stateRevision = stateRevision;
+
+  if (
+    swappedAsset?.prevAssetId &&
+    swappedAsset.nextAssetId &&
+    swappedAsset.prevAssetId !== swappedAsset.nextAssetId &&
+    !nodes.some((n) => n.asset_id === swappedAsset.prevAssetId)
+  ) {
+    const { prevAssetId, nextAssetId } = swappedAsset;
+    for (const scene of manifest.scenes) {
+      if (!scene.referenceAssetIds.includes(prevAssetId)) continue;
+      const mapped = scene.referenceAssetIds.map((id) => (id === prevAssetId ? nextAssetId : id));
+      scene.referenceAssetIds = [...new Set(mapped)];
+    }
+  }
 
   if (attachedScenes?.assetId && attachedScenes.sceneIds.length > 0) {
     const id = attachedScenes.assetId;
@@ -146,7 +161,9 @@ export async function runAssetNodeCommand(argv: string[]): Promise<Record<string
   }
 
   if (del && nodeId) {
-    const existingNode = manifest.assetNodes?.[nodeId];
+    const existingNode = Object.values(manifest.assetNodes ?? {}).find(
+      (n) => n.id.toLowerCase() === nodeId.toLowerCase() || n.node_key.toLowerCase() === nodeId.toLowerCase(),
+    );
     const res = await withTransientRetry(() => client.deleteAssetNode!(projectId, nodeId));
     syncAssetNodesToManifest(manifest, res.asset_nodes, res.state_revision, undefined, existingNode?.asset_id ?? null);
     await writeManifest(workspaceDir, manifest);
@@ -193,12 +210,20 @@ export async function runAssetNodeCommand(argv: string[]): Promise<Record<string
     const res = await withTransientRetry(() => client.updateAssetNode!(projectId, nodeId, reqBody));
     const currentNodes = Object.values(manifest.assetNodes ?? {});
     const idx = currentNodes.findIndex((n) => n.id === res.asset_node.id || n.node_key === res.asset_node.node_key);
+    const prevAssetId = idx >= 0 ? (currentNodes[idx]?.asset_id ?? null) : null;
     if (idx >= 0) currentNodes[idx] = res.asset_node;
     else currentNodes.push(res.asset_node);
-    syncAssetNodesToManifest(manifest, currentNodes, res.state_revision, {
-      assetId: res.asset_node.asset_id,
-      sceneIds: res.attached_scene_ids ?? sceneIds ?? [],
-    });
+    syncAssetNodesToManifest(
+      manifest,
+      currentNodes,
+      res.state_revision,
+      {
+        assetId: res.asset_node.asset_id,
+        sceneIds: res.attached_scene_ids ?? sceneIds ?? [],
+      },
+      undefined,
+      { prevAssetId, nextAssetId: res.asset_node.asset_id },
+    );
     await writeManifest(workspaceDir, manifest);
     return { ok: true, ...res };
   }
