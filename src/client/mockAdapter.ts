@@ -5,9 +5,13 @@ import { atomicWriteFile, atomicWriteJson } from "../fsAtomic.js";
 import { computePayloadFingerprint } from "../manifest.js";
 import type {
   AssetListResponse,
+  AssetNodeResponse,
+  CreateAssetNodeRequest,
   CreateGroupRequest,
   CreateJobRequest,
   CreateProjectRequest,
+  DeleteAssetNodeResponse,
+  DeskAssetNode,
   GatewayAsset,
   GatewayCapabilities,
   GatewayGroup,
@@ -19,6 +23,7 @@ import type {
   GroupMessage,
   GroupMessagesPage,
   JobListResponse,
+  ListAssetNodesResponse,
   NodeType,
   PostGroupMessageRequest,
   PostGroupMessageResponse,
@@ -35,6 +40,7 @@ import type {
   ReviseSceneResponse,
   StoryboardAssetRef,
   StoryboardScene,
+  UpdateAssetNodeRequest,
   UpdateGroupRequest,
   UpdateProjectRequest,
   UploadAssetRequest,
@@ -114,6 +120,7 @@ interface MockProjectState {
   jobs: Record<string, GatewayJob>;
   jobMeta: Record<string, InternalJobMeta>;
   assets: Record<string, GatewayAsset>;
+  assetNodes?: DeskAssetNode[];
   groups: Record<string, GatewayGroup>;
   messagesByGroup: Record<string, GroupMessage[]>;
 }
@@ -252,6 +259,7 @@ export class MockDeskGatewayClient implements DeskGatewayClient {
       orchestrators: ["desk", "cinema_manager"],
       supports_frame_candidate_review: true,
       supports_character_reference: true,
+      supports_asset_nodes: true,
       quality_presets: buildMockQualityPresets(agents),
       image: {
         enabled: true,
@@ -491,6 +499,246 @@ export class MockDeskGatewayClient implements DeskGatewayClient {
 
     await this.saveState(state);
     return structuredClone(entry.project);
+  }
+
+  async listAssetNodes(projectId: string): Promise<ListAssetNodesResponse> {
+    const state = await this.loadState();
+    const proj = this.requireProject(state, projectId);
+    return {
+      project_id: projectId,
+      state_revision: proj.project.state_revision,
+      asset_nodes: (proj.assetNodes ?? []).map((n) => ({ ...n, scene_ids: [...n.scene_ids] })),
+    };
+  }
+
+  async createAssetNode(
+    projectId: string,
+    request: CreateAssetNodeRequest,
+    idempotencyKey: string,
+  ): Promise<AssetNodeResponse> {
+    const state = await this.loadState();
+    const proj = this.requireProject(state, projectId);
+    const scope = `asset_node.create:${projectId}`;
+    const cacheKey = `${scope}:${idempotencyKey}`;
+    const payloadHash = computePayloadFingerprint(request);
+    const existing = state.idempotency[cacheKey];
+    if (existing) {
+      if (existing.payloadHash !== payloadHash) {
+        throw new GatewayError(409, {
+          code: "idempotency_conflict",
+          message: "Idempotency key reused with a different payload",
+          retryable: false,
+        });
+      }
+      return existing.response as AssetNodeResponse;
+    }
+
+    const assetId = request.asset_id ?? null;
+    if (!assetId && !request.prompt?.trim()) {
+      throw new GatewayError(400, {
+        code: "invalid_asset_node_request",
+        message: "Pass asset_id or prompt",
+        retryable: false,
+      });
+    }
+    if (request.scene_ids?.length && !assetId) {
+      throw new GatewayError(400, {
+        code: "asset_required_for_scenes",
+        message: "scene_ids requires an attached asset_id",
+        retryable: false,
+      });
+    }
+    let filePath: string | null = null;
+    if (assetId) {
+      const asset = proj.assets[assetId];
+      if (!asset) {
+        throw new GatewayError(404, {
+          code: "asset_not_found",
+          message: "Referenced asset was not found in this project",
+          retryable: false,
+        });
+      }
+      filePath = asset.file_path ?? `gw://${asset.id}/${asset.filename}`;
+    }
+
+    const nodes = proj.assetNodes ?? (proj.assetNodes = []);
+    if (nodes.length >= 8) {
+      throw new GatewayError(400, {
+        code: "asset_limit_exceeded",
+        message: "At most 8 asset nodes are supported",
+        retryable: false,
+      });
+    }
+
+    const attachedSceneIds = this.attachMockAssetToScenes(proj, assetId, request.scene_ids);
+    const nodeKey = `asset_${nodes.length}`;
+    const node: DeskAssetNode = {
+      id: randomUUID(),
+      node_key: nodeKey,
+      kind: request.kind ?? "other",
+      name: request.name?.trim() || `Tài sản ${nodes.length + 1}`,
+      prompt: request.prompt?.trim() ?? "",
+      asset_id: assetId,
+      file_path: filePath,
+      scene_ids: [...attachedSceneIds],
+    };
+    nodes.push(node);
+    proj.project.state_revision += 1;
+    proj.project.updated_at = new Date().toISOString();
+
+    const response: AssetNodeResponse = {
+      project_id: projectId,
+      state_revision: proj.project.state_revision,
+      asset_node: { ...node, scene_ids: [...node.scene_ids] },
+      attached_scene_ids: attachedSceneIds,
+    };
+    state.idempotency[cacheKey] = {
+      scope,
+      key: idempotencyKey,
+      payloadHash,
+      resourceId: node.id,
+      response,
+      createdAt: new Date().toISOString(),
+    };
+    await this.saveState(state);
+    return response;
+  }
+
+  async updateAssetNode(
+    projectId: string,
+    nodeId: string,
+    request: UpdateAssetNodeRequest,
+  ): Promise<AssetNodeResponse> {
+    const state = await this.loadState();
+    const proj = this.requireProject(state, projectId);
+    const nodes = proj.assetNodes ?? [];
+    const node = nodes.find(
+      (n) => n.id.toLowerCase() === nodeId.toLowerCase() || n.node_key.toLowerCase() === nodeId.toLowerCase(),
+    );
+    if (!node) {
+      throw new GatewayError(404, {
+        code: "asset_node_not_found",
+        message: "Asset node was not found",
+        retryable: false,
+      });
+    }
+    if (request.asset_id !== undefined) {
+      const asset = proj.assets[request.asset_id];
+      if (!asset) {
+        throw new GatewayError(404, {
+          code: "asset_not_found",
+          message: "Referenced asset was not found in this project",
+          retryable: false,
+        });
+      }
+      const prevAssetId = node.asset_id;
+      node.asset_id = request.asset_id;
+      node.file_path = asset.file_path ?? `gw://${asset.id}/${asset.filename}`;
+      if (prevAssetId && prevAssetId !== request.asset_id) {
+        for (const scene of proj.project.scenes) {
+          if (!scene.reference_asset_ids?.includes(prevAssetId)) continue;
+          scene.reference_asset_ids = [
+            ...new Set(scene.reference_asset_ids.map((id) => (id === prevAssetId ? request.asset_id! : id))),
+          ];
+        }
+      }
+    }
+    if (request.kind !== undefined) node.kind = request.kind;
+    if (request.name !== undefined) node.name = request.name.trim() || node.name;
+    if (request.prompt !== undefined) node.prompt = request.prompt.trim();
+
+    let attachedSceneIds: string[] = [];
+    if (request.scene_ids !== undefined) {
+      if (!node.asset_id) {
+        throw new GatewayError(400, {
+          code: "asset_required_for_scenes",
+          message: "scene_ids requires an attached asset_id",
+          retryable: false,
+        });
+      }
+      attachedSceneIds = this.attachMockAssetToScenes(proj, node.asset_id, request.scene_ids);
+      node.scene_ids = [...new Set([...node.scene_ids, ...attachedSceneIds])];
+    }
+
+    proj.project.state_revision += 1;
+    proj.project.updated_at = new Date().toISOString();
+    await this.saveState(state);
+    return {
+      project_id: projectId,
+      state_revision: proj.project.state_revision,
+      asset_node: { ...node, scene_ids: [...node.scene_ids] },
+      attached_scene_ids: attachedSceneIds,
+    };
+  }
+
+  async deleteAssetNode(
+    projectId: string,
+    nodeId: string,
+  ): Promise<DeleteAssetNodeResponse> {
+    const state = await this.loadState();
+    const proj = this.requireProject(state, projectId);
+    const nodes = proj.assetNodes ?? [];
+    const idx = nodes.findIndex(
+      (n) => n.id.toLowerCase() === nodeId.toLowerCase() || n.node_key.toLowerCase() === nodeId.toLowerCase(),
+    );
+    if (idx < 0) {
+      throw new GatewayError(404, {
+        code: "asset_node_not_found",
+        message: "Asset node was not found",
+        retryable: false,
+      });
+    }
+    const removed = nodes.splice(idx, 1)[0]!;
+    nodes.forEach((n, i) => { n.node_key = `asset_${i}`; });
+    if (removed.asset_id && !nodes.some((n) => n.asset_id === removed.asset_id)) {
+      for (const scene of proj.project.scenes) {
+        if (!scene.reference_asset_ids?.length) continue;
+        scene.reference_asset_ids = scene.reference_asset_ids.filter((id) => id !== removed.asset_id);
+      }
+    }
+    proj.project.state_revision += 1;
+    proj.project.updated_at = new Date().toISOString();
+    await this.saveState(state);
+    return {
+      ok: true,
+      project_id: projectId,
+      deleted_node_id: removed.id,
+      state_revision: proj.project.state_revision,
+      asset_nodes: nodes.map((n) => ({ ...n, scene_ids: [...n.scene_ids] })),
+    };
+  }
+
+  private attachMockAssetToScenes(
+    proj: MockProjectState,
+    assetId: string | null,
+    sceneIds?: string[],
+  ): string[] {
+    if (!sceneIds?.length || !assetId) return [];
+    const maxRefs = proj.project.studio_type === "start_end_frames" ? 2 : 5;
+    const attached: string[] = [];
+    for (const sid of sceneIds) {
+      const scene = proj.project.scenes.find((s) => s.id === sid);
+      if (!scene) {
+        throw new GatewayError(404, {
+          code: "scene_not_found",
+          message: `Scene '${sid}' was not found in this project`,
+          retryable: false,
+        });
+      }
+      const refs = scene.reference_asset_ids ?? (scene.reference_asset_ids = []);
+      if (!refs.includes(assetId)) {
+        if (refs.length + 1 > maxRefs) {
+          throw new GatewayError(400, {
+            code: "reference_asset_limit_exceeded",
+            message: `Reference asset count (${refs.length + 1}) exceeds max_reference_assets (${maxRefs})`,
+            retryable: false,
+          });
+        }
+        refs.push(assetId);
+      }
+      if (!attached.includes(scene.id)) attached.push(scene.id);
+    }
+    return attached;
   }
 
   async updateConfig(

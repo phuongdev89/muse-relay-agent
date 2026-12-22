@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased] - Lệnh `desk asset-node` cho Asset Node độc lập trên Canvas
+
+- Thêm `supports_asset_nodes` và CRUD `listAssetNodes` / `createAssetNode` / `updateAssetNode` / `deleteAssetNode` vào `DeskGatewayClient`, `HttpGatewayClient` và `MockGatewayAdapter`.
+- Thêm lệnh `desk asset-node` (`src/commands/assetNode.ts`, `src/cli.ts`) hỗ trợ `--list`, `--file` (dedupe SHA-256), `--asset`, `--prompt`, `--kind <prop|product|background|character>`, `--name`, `--scenes`, `--node`, `--delete` với idempotency key và trạng thái `assetNodes` lưu trong `project.json`.
+- Cập nhật `skills/muse-desk/SKILL.md`, `skills/muse-desk/references/cli-workflow.md` và bổ sung `tests/asset-node.test.ts`.
+
 ## [Unreleased] - Luồng `start` → `video` cho Ingredients khi `supports_start_end_frames: false`
 
 - Sửa `getRequiredNodes` và `dispatchAndPollSceneJobs` trong `src/workflow/orchestrator.ts` để chế độ `ingredients` khi `capabilities.image.enabled: true` vẫn tạo ảnh `start` trước rồi mới đính kèm vào job `video` (kể cả khi `supports_start_end_frames: false` và `supports_frame_references: true`), giữ nguyên chạy gối đầu giữa các cảnh, `--keyframes-only`, và tái sử dụng ảnh `start` đã attach sẵn.

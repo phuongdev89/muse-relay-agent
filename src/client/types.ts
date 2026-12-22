@@ -1,11 +1,14 @@
 import type {
   AssetKind,
   AssetListResponse,
+  AssetNodeResponse,
   CharacterReferenceRequest,
   CharacterReferenceResponse,
+  CreateAssetNodeRequest,
   CreateGroupRequest,
   CreateJobRequest,
   CreateProjectRequest,
+  DeleteAssetNodeResponse,
   GatewayAsset,
   GatewayCapabilities,
   GatewayErrorBody,
@@ -17,6 +20,7 @@ import type {
   GroupMessagesPage,
   JobListResponse,
   JobStatus,
+  ListAssetNodesResponse,
   PostGroupMessageRequest,
   PostGroupMessageResponse,
   ProjectConfigRequest,
@@ -25,6 +29,7 @@ import type {
   PutStoryboardResponse,
   ReviseSceneRequest,
   ReviseSceneResponse,
+  UpdateAssetNodeRequest,
   UpdateGroupRequest,
   UpdateProjectRequest,
   UploadAssetRequest,
@@ -123,6 +128,21 @@ export interface DeskGatewayClient {
     projectId: string,
     assetId?: string,
   ): Promise<{ candidates: unknown[]; state_revision: number; updated_at: string }>;
+  listAssetNodes?(projectId: string): Promise<ListAssetNodesResponse>;
+  createAssetNode?(
+    projectId: string,
+    request: CreateAssetNodeRequest,
+    idempotencyKey: string,
+  ): Promise<AssetNodeResponse>;
+  updateAssetNode?(
+    projectId: string,
+    nodeId: string,
+    request: UpdateAssetNodeRequest,
+  ): Promise<AssetNodeResponse>;
+  deleteAssetNode?(
+    projectId: string,
+    nodeId: string,
+  ): Promise<DeleteAssetNodeResponse>;
   updateConfig?(
     projectId: string,
     request: ProjectConfigRequest,

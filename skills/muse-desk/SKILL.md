@@ -243,6 +243,28 @@ Use `--asset <assetId>` for an approved image already uploaded to the same proje
   3. an explicit **target node** (`start_i`, `end_i`, `video_i`, or `asset_k`) — scoped only to that target.
 - If a project needs multiple characters or branch/node-specific character links, direct the owner to open Canvas (`webUrl`) to add and connect those character nodes. Gateway automatically merges and deduplicates character references along `root -> branch_i -> direct target` when launching jobs.
 
+### Manage Standalone Asset Nodes (`desk asset-node`)
+
+When a project needs reusable props, products, backgrounds, or additional character assets beyond the 2-image `character-reference` limit (requires `capabilities.supports_asset_nodes: true`), manage standalone Canvas Asset Nodes (`prop`, `product`, `background`, `character`):
+
+```bash
+# Create an asset node from a local image and attach to scenes S01, S02
+desk asset-node --workspace ./my-project --kind prop --name "Brass Wall Lamp" --file ./lamp.png --scenes S01,S02
+
+# Create from an existing project asset or prompt-only
+desk asset-node --workspace ./my-project --kind background --name "Workshop" --prompt "Warm rustic electrical shop"
+desk asset-node --workspace ./my-project --kind product --asset <assetId> --scenes S03
+
+# List, swap image/update, or delete an asset node
+desk asset-node --workspace ./my-project --list
+desk asset-node --workspace ./my-project --node <nodeId> --file ./lamp_v2.png
+desk asset-node --workspace ./my-project --delete --node <nodeId>
+```
+
+- `--file` deduplicates uploads by SHA-256 and reuses deterministic idempotency keys saved in `project.json` so retries never duplicate nodes.
+- `--scenes` attaches the node's `asset_id` to `reference_asset_ids` on those scenes while enforcing `max_reference_assets` (`5` in `ingredients`, `2` in `frames`).
+- `--delete` removes the canvas node, re-indexes remaining `asset_k` nodes, and cleans up its scene references.
+
 ### Step 3: Plan & Sync Storyboard (`desk plan`)
 
 Lock screen direction (`screen_direction`: `left-to-right` | `right-to-left` | `vertical-up`) and relative character positions (`chaser` always behind along the motion axis, `runner` always ahead) consistently across `storyboard/storyboard.json`, `storyboard/characters.md`, `start_prompt`, `end_prompt`, and `video_prompt` to prevent 180°-rule axis breaks.
