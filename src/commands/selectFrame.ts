@@ -7,7 +7,7 @@ import {
   isEarlyReviewReady,
   syncSceneStatuses,
 } from "../workflow/orchestrator.js";
-import { withTransientRetry } from "../workflow/payloads.js";
+import { findSceneKeyframeAssetIds, withTransientRetry } from "../workflow/payloads.js";
 import { asString, buildCommandRuntime, CliError, parseCommandArgs } from "./context.js";
 
 function selectedPathForNode(scene: ManifestScene | undefined, nodeType: NodeType): string | undefined {
@@ -35,7 +35,7 @@ function downstreamNodesToReset(
   nodeType: NodeType,
 ): NodeType[] {
   if (nodeType === "start") {
-    return studioType === "ingredients" ? [] : ["end", "video"];
+    return studioType === "ingredients" ? ["video"] : ["end", "video"];
   }
   if (nodeType === "end") {
     return ["video"];
@@ -215,12 +215,22 @@ export async function runSelectFrameCommand(argv: string[]): Promise<Record<stri
       }
     }
 
+    const sceneKeyframes =
+      job.nodeType === "start" && current.brief.studioType === "ingredients"
+        ? findSceneKeyframeAssetIds(current, job.sceneId)
+        : undefined;
+
     const nextScenes = current.scenes.map((curScene) => {
       if (curScene.id !== job.sceneId) return curScene;
       const updatedScene: ManifestScene = { ...curScene };
       if (job.nodeType === "start") {
         updatedScene.startSelectedJobId = jobId;
         updatedScene.startSelectedRoundJobIds = roundJobIds;
+        if (sceneKeyframes) {
+          updatedScene.referenceAssetIds = updatedScene.referenceAssetIds.filter(
+            (id) => id === assetId || !sceneKeyframes.has(id),
+          );
+        }
       } else if (job.nodeType === "end") {
         updatedScene.endSelectedJobId = jobId;
         updatedScene.endSelectedRoundJobIds = roundJobIds;

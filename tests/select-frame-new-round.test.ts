@@ -391,6 +391,12 @@ test(
         json(200, { accounts: accounts.map(({ id, alias }) => ({ id, alias, group: "ready", media_rotation: true, available: true, max_concurrent: 2 })) });
         return;
       }
+      if (pathname === "/v1/references" && req.method === "POST") {
+        const chunks: Buffer[] = [];
+        for await (const chunk of req) chunks.push(chunk as Buffer);
+        json(201, { reference_id: `round-ref-${submissions.length + 1}` });
+        return;
+      }
       if (pathname === "/v1/jobs" && req.method === "POST") {
         const chunks: Buffer[] = [];
         for await (const chunk of req) chunks.push(chunk as Buffer);

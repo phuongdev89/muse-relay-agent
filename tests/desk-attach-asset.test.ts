@@ -161,6 +161,11 @@ test("desk attach-asset with 2 global refs + S15-S19 pre-existing start images i
     // S01-S14 should generate start + video, while S15-S19 MUST NOT regenerate start
     // and their video jobs MUST receive their attached start asset + the 2 global refs.
     const client = new MockDeskGatewayClient({ statePath: mockState });
+    const origCaps = client.getCapabilities.bind(client);
+    client.getCapabilities = async () => {
+      const caps = await origCaps();
+      return { ...caps, video: { ...caps.video, max_reference_assets: 5 } };
+    };
     const resumeRes = await resumeProject({
       workspaceDir: wsDir,
       client,

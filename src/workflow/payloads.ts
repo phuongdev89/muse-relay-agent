@@ -213,12 +213,12 @@ export function buildCreateJobPayload(
     if (studioType === "ingredients") {
       videoMode = "ingredients";
       const startAsset = findVerifiedSceneAssetId(manifest, scene.id, scene.startImagePath);
-      const endAsset = findVerifiedSceneAssetId(manifest, scene.id, scene.endImagePath);
-      if (startAsset && startAsset !== endAsset) {
+      const sceneKeyframes = findSceneKeyframeAssetIds(manifest, scene.id);
+      if (startAsset) {
         candidateRefs.push(startAsset);
       }
       for (const refId of scene.referenceAssetIds) {
-        if (endAsset && refId === endAsset) continue;
+        if (sceneKeyframes.has(refId)) continue;
         if (!candidateRefs.includes(refId)) candidateRefs.push(refId);
       }
     } else {
@@ -268,14 +268,34 @@ export function buildCreateJobPayload(
       ? (supportsVideoFrameReferences(capabilities) ? Math.min(maxRefs, 2) : 0)
       : Math.min(maxRefs, ingredientsCap)
     : maxRefs;
+  if (isVideo && videoMode === "ingredients") {
+    const startAsset = findVerifiedSceneAssetId(manifest, scene.id, scene.startImagePath);
+    if (
+      startAsset &&
+      (capabilities?.video.supports_frame_references === false || effectiveMax < 1)
+    ) {
+      throw new Error(
+        `Cannot attach start frame '${startAsset}' to video for scene '${scene.id}': Gateway video capabilities do not allow frame references.`,
+      );
+    }
+  }
   const referenceAssetIds = candidateRefs.slice(0, Math.max(0, effectiveMax));
 
   const prompt =
     nodeType === "start"
-      ? scene.startPrompt
+      ? (scene.startPrompt?.trim()
+          ? scene.startPrompt
+          : manifest.brief.studioType === "ingredients" && scene.videoPrompt?.trim()
+            ? scene.videoPrompt.trim()
+            : scene.startPrompt)
       : nodeType === "end"
         ? scene.endPrompt
         : scene.videoPrompt;
+  if (nodeType === "start" && manifest.brief.studioType === "ingredients" && !prompt?.trim()) {
+    throw new Error(
+      `Cannot build start job payload for scene '${scene.id}': missing start_prompt.`,
+    );
+  }
 
   const explicitCount = options?.countOverride ?? resolveExplicitNodeCount(manifest, scene, nodeType);
   const qaMode = manifest.productionConfig?.qaMode;
@@ -286,7 +306,7 @@ export function buildCreateJobPayload(
     (qaMode === undefined && (qualityTier === "balanced" || qualityTier === "strict"));
   const effectiveReview = resolveEffectiveReviewCandidates(manifest, reviewCandidates);
 
-  const reviewFrame = !isVideo && effectiveReview && manifest.brief.studioType !== "ingredients";
+  const reviewFrame = !isVideo && effectiveReview;
   const reviewVideo =
     isVideo &&
     effectiveReview &&
@@ -317,6 +337,41 @@ export function buildCreateJobPayload(
     ...(options?.preferredAgent ? { preferred_agent: options.preferredAgent } : {}),
     ...(options?.excludeAgentIds?.length ? { exclude_agent_ids: options.excludeAgentIds } : {}),
   };
+}
+
+/**
+ * Returns asset IDs belonging to start/end keyframes of `sceneId` so stale
+ * keyframes (e.g. a replaced start frame A) are never kept in `reference_asset_ids`.
+ */
+export function findSceneKeyframeAssetIds(
+  manifest: ProjectManifest,
+  sceneId: string,
+): Set<string> {
+  const scene = manifest.scenes.find((s) => s.id === sceneId);
+  const ids = new Set<string>();
+  for (const asset of Object.values(manifest.assets)) {
+    if (asset.sceneId !== sceneId) continue;
+    if (
+      (scene?.startImagePath && asset.relativePath === scene.startImagePath) ||
+      (scene?.endImagePath && asset.relativePath === scene.endImagePath)
+    ) {
+      ids.add(asset.assetId);
+      continue;
+    }
+    const jobNode = asset.jobId ? manifest.jobs[asset.jobId]?.nodeType : undefined;
+    if (jobNode === "start" || jobNode === "end") {
+      ids.add(asset.assetId);
+      continue;
+    }
+    const fileName = asset.relativePath.split("/").pop() ?? "";
+    if (
+      (asset.kind === "image" || asset.kind === "reference") &&
+      (fileName.startsWith("start") || fileName.startsWith("end"))
+    ) {
+      ids.add(asset.assetId);
+    }
+  }
+  return ids;
 }
 
 function findVerifiedSceneAssetId(
