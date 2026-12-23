@@ -3,12 +3,15 @@ import { createIdempotencyKey } from "../manifest.js";
 import {
   type AssetKind,
   type AssetListResponse,
+  type AssetNodeResponse,
   type AssignedAgent,
   type CharacterReferenceRequest,
   type CharacterReferenceResponse,
+  type CreateAssetNodeRequest,
   type CreateGroupRequest,
   type CreateJobRequest,
   type CreateProjectRequest,
+  type DeleteAssetNodeResponse,
   type GatewayAsset,
   type GatewayCapabilities,
   type GatewayErrorBody,
@@ -22,6 +25,7 @@ import {
   type GroupMessageCursor,
   type GroupMessagesPage,
   type JobListResponse,
+  type ListAssetNodesResponse,
   type NodeType,
   normalizeAssignedAgent,
   type PostGroupMessageRequest,
@@ -38,6 +42,7 @@ import {
   type QualityTier,
   type ReviseChangedField,
   type ReviseSceneRequest,
+  type UpdateAssetNodeRequest,
   type ReviseSceneResponse,
   type SceneRole,
   type StoryboardScene,
@@ -87,6 +92,7 @@ const VALID_SCENE_ROLES = new Set<SceneRole>(["hook", "setup", "body", "reward"]
 interface RelayCapabilitiesResponse {
   supports_frame_candidate_review?: boolean;
   supports_character_reference?: boolean;
+  supports_asset_nodes?: boolean;
   quality_presets?: unknown;
   can_create_projects?: boolean;
   groups_enabled?: boolean;
@@ -471,6 +477,7 @@ export class HttpDeskGatewayClient implements DeskGatewayClient, ProductionGatew
       can_create_projects: Boolean(raw.can_create_projects),
       supports_frame_candidate_review: raw.supports_frame_candidate_review === true,
       supports_character_reference: raw.supports_character_reference === true,
+      supports_asset_nodes: raw.supports_asset_nodes === true,
       ...(qualityPresets ? { quality_presets: qualityPresets } : {}),
       project_grants: Array.isArray(raw.projects) ? raw.projects : [],
       orchestrators:
@@ -679,6 +686,47 @@ export class HttpDeskGatewayClient implements DeskGatewayClient, ProductionGatew
     const query = assetId ? `?asset_id=${encodeURIComponent(assetId)}` : "";
     return this.requestJson(
       "DELETE", `/projects/${encodeURIComponent(projectId)}/character-reference${query}`,
+    );
+  }
+
+  async listAssetNodes(projectId: string): Promise<ListAssetNodesResponse> {
+    return this.requestJson<ListAssetNodesResponse>(
+      "GET",
+      `/projects/${encodeURIComponent(projectId)}/asset-nodes`,
+    );
+  }
+
+  async createAssetNode(
+    projectId: string,
+    request: CreateAssetNodeRequest,
+    idempotencyKey: string,
+  ): Promise<AssetNodeResponse> {
+    return this.requestJson<AssetNodeResponse>(
+      "POST",
+      `/projects/${encodeURIComponent(projectId)}/asset-nodes`,
+      { body: request, idempotencyKey },
+    );
+  }
+
+  async updateAssetNode(
+    projectId: string,
+    nodeId: string,
+    request: UpdateAssetNodeRequest,
+  ): Promise<AssetNodeResponse> {
+    return this.requestJson<AssetNodeResponse>(
+      "PATCH",
+      `/projects/${encodeURIComponent(projectId)}/asset-nodes/${encodeURIComponent(nodeId)}`,
+      { body: request },
+    );
+  }
+
+  async deleteAssetNode(
+    projectId: string,
+    nodeId: string,
+  ): Promise<DeleteAssetNodeResponse> {
+    return this.requestJson<DeleteAssetNodeResponse>(
+      "DELETE",
+      `/projects/${encodeURIComponent(projectId)}/asset-nodes/${encodeURIComponent(nodeId)}`,
     );
   }
 

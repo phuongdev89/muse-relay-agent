@@ -7,6 +7,7 @@ import {
   formatErrorPayload,
   printJsonOutput,
 } from "./commands/context.js";
+import { runAssetNodeCommand } from "./commands/assetNode.js";
 import { runCharacterReferenceCommand } from "./commands/characterReference.js";
 import { runProjectConfigCommand } from "./commands/projectConfig.js";
 import { runExportCommand } from "./commands/export.js";
@@ -63,6 +64,7 @@ function getTopLevelHelp(): Record<string, unknown> {
       status: "Show workspace manifest status, optionally --sync with Relay snapshot",
       resume: "Recover crashed intents, sync Relay snapshot, dispatch/poll remaining scene jobs, download & verify assets (--sync-only, --poll-interval-ms, --timeout-ms, --quiet)",
       "character-reference": "Generate, attach, update prompt, or clear images in the canvas reference node",
+      "asset-node": "Create, list, update, delete standalone canvas Asset Nodes and attach to scenes (--file, --asset, --prompt, --kind, --name, --scenes, --node, --delete, --list)",
       "project-config": "Update canvas config node settings (--quality-tier, --qa-mode, --aspect-ratio, --image-count, --video-count, --video-duration)",
       "select-frame": "Approve one reviewed keyframe candidate (--job, --asset)",
       retry: "Retry failed/cancelled scene node(s) with new idempotency key(s) (--scene, --scenes, --node, --count, --review-candidates, --agent, --exclude-agent, --poll-interval-ms, --timeout-ms, --no-wait, --quiet)",
@@ -125,6 +127,9 @@ export async function runCli(argv: string[]): Promise<number> {
         break;
       case "character-reference":
         data = await runCharacterReferenceCommand(commandArgs);
+        break;
+      case "asset-node":
+        data = await runAssetNodeCommand(commandArgs);
         break;
       case "project-config":
         data = await runProjectConfigCommand(commandArgs);

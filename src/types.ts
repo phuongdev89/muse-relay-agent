@@ -284,6 +284,7 @@ export interface ProjectManifest {
   idempotencyKeys: Record<string, IdempotencyRecord>;
   jobs: Record<string, ManifestJob>;
   assets: Record<string, ManifestAsset>;
+  assetNodes?: Record<string, DeskAssetNode>;
   exports: ManifestExport[];
   createdAt: string;
   updatedAt: string;
@@ -308,6 +309,7 @@ export interface ProjectGrantSummary {
 export interface GatewayCapabilities {
   supports_frame_candidate_review?: boolean;
   supports_character_reference?: boolean;
+  supports_asset_nodes?: boolean;
   quality_presets?: QualityPresets;
   api_version: string;
   can_create_projects?: boolean;
@@ -721,6 +723,65 @@ export interface GroupMessagesPage {
   items: GroupMessage[];
   next_cursor?: string | GroupMessageCursor | null;
   has_more: boolean;
+}
+
+export type DeskAssetNodeKind = "prop" | "product" | "background" | "character" | "setting" | "other";
+
+export interface DeskAssetNode {
+  id: string;
+  node_key: string;
+  kind: DeskAssetNodeKind;
+  name: string;
+  prompt: string;
+  asset_id: string | null;
+  file_path: string | null;
+  scene_ids: string[];
+}
+
+export interface CreateAssetNodeRequest {
+  kind?: DeskAssetNodeKind;
+  name?: string;
+  prompt?: string;
+  asset_id?: string;
+  scene_ids?: string[];
+}
+
+export interface UpdateAssetNodeRequest {
+  kind?: DeskAssetNodeKind;
+  name?: string;
+  prompt?: string;
+  asset_id?: string;
+  scene_ids?: string[];
+}
+
+export interface DeskSceneReferenceSnapshot {
+  scene_id: string;
+  reference_asset_ids: string[];
+}
+
+export interface AssetNodeResponse {
+  project_id: string;
+  state_revision: number;
+  asset_node: DeskAssetNode;
+  asset_nodes?: DeskAssetNode[];
+  scene_references?: DeskSceneReferenceSnapshot[];
+  attached_scene_ids?: string[];
+}
+
+export interface ListAssetNodesResponse {
+  project_id: string;
+  state_revision: number;
+  asset_nodes: DeskAssetNode[];
+  scene_references?: DeskSceneReferenceSnapshot[];
+}
+
+export interface DeleteAssetNodeResponse {
+  ok: boolean;
+  project_id: string;
+  deleted_node_id: string;
+  state_revision: number;
+  asset_nodes: DeskAssetNode[];
+  scene_references?: DeskSceneReferenceSnapshot[];
 }
 
 export interface GatewayErrorBody {
