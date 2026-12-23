@@ -754,10 +754,17 @@ export interface UpdateAssetNodeRequest {
   scene_ids?: string[];
 }
 
+export interface DeskSceneReferenceSnapshot {
+  scene_id: string;
+  reference_asset_ids: string[];
+}
+
 export interface AssetNodeResponse {
   project_id: string;
   state_revision: number;
   asset_node: DeskAssetNode;
+  asset_nodes?: DeskAssetNode[];
+  scene_references?: DeskSceneReferenceSnapshot[];
   attached_scene_ids?: string[];
 }
 
@@ -765,6 +772,7 @@ export interface ListAssetNodesResponse {
   project_id: string;
   state_revision: number;
   asset_nodes: DeskAssetNode[];
+  scene_references?: DeskSceneReferenceSnapshot[];
 }
 
 export interface DeleteAssetNodeResponse {
@@ -773,6 +781,7 @@ export interface DeleteAssetNodeResponse {
   deleted_node_id: string;
   state_revision: number;
   asset_nodes: DeskAssetNode[];
+  scene_references?: DeskSceneReferenceSnapshot[];
 }
 
 export interface GatewayErrorBody {

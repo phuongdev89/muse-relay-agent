@@ -10,6 +10,7 @@ import type {
   CreateAssetNodeRequest,
   DeskAssetNode,
   DeskAssetNodeKind,
+  DeskSceneReferenceSnapshot,
   UpdateAssetNodeRequest,
 } from "../types.js";
 import { verifyMediaFile } from "../workflow/mediaVerify.js";
@@ -50,9 +51,7 @@ function syncAssetNodesToManifest(
   manifest: Awaited<ReturnType<typeof readManifest>>,
   nodes: DeskAssetNode[],
   stateRevision: number,
-  attachedScenes?: { assetId: string | null; sceneIds: string[] },
-  deletedAssetId?: string | null,
-  swappedAsset?: { prevAssetId: string | null; nextAssetId: string | null },
+  sceneReferences?: DeskSceneReferenceSnapshot[],
 ) {
   const assetNodes: Record<string, DeskAssetNode> = {};
   for (const n of nodes) {
@@ -61,32 +60,13 @@ function syncAssetNodesToManifest(
   manifest.assetNodes = assetNodes;
   manifest.stateRevision = stateRevision;
 
-  if (
-    swappedAsset?.prevAssetId &&
-    swappedAsset.nextAssetId &&
-    swappedAsset.prevAssetId !== swappedAsset.nextAssetId &&
-    !nodes.some((n) => n.asset_id === swappedAsset.prevAssetId)
-  ) {
-    const { prevAssetId, nextAssetId } = swappedAsset;
+  if (sceneReferences) {
+    const byScene = new Map(sceneReferences.map((s) => [s.scene_id, s.reference_asset_ids]));
     for (const scene of manifest.scenes) {
-      if (!scene.referenceAssetIds.includes(prevAssetId)) continue;
-      const mapped = scene.referenceAssetIds.map((id) => (id === prevAssetId ? nextAssetId : id));
-      scene.referenceAssetIds = [...new Set(mapped)];
-    }
-  }
-
-  if (attachedScenes?.assetId && attachedScenes.sceneIds.length > 0) {
-    const id = attachedScenes.assetId;
-    for (const sid of attachedScenes.sceneIds) {
-      const scene = manifest.scenes.find((s) => s.id === sid);
-      if (scene && !scene.referenceAssetIds.includes(id)) {
-        scene.referenceAssetIds = [...scene.referenceAssetIds, id];
+      const nextRefs = byScene.get(scene.id);
+      if (nextRefs) {
+        scene.referenceAssetIds = [...nextRefs];
       }
-    }
-  }
-  if (deletedAssetId && !nodes.some((n) => n.asset_id === deletedAssetId)) {
-    for (const scene of manifest.scenes) {
-      scene.referenceAssetIds = scene.referenceAssetIds.filter((id) => id !== deletedAssetId);
     }
   }
 }
@@ -155,17 +135,14 @@ export async function runAssetNodeCommand(argv: string[]): Promise<Record<string
 
   if (list) {
     const res = await withTransientRetry(() => client.listAssetNodes!(projectId));
-    syncAssetNodesToManifest(manifest, res.asset_nodes, res.state_revision);
+    syncAssetNodesToManifest(manifest, res.asset_nodes, res.state_revision, res.scene_references);
     await writeManifest(workspaceDir, manifest);
     return { ok: true, ...res };
   }
 
   if (del && nodeId) {
-    const existingNode = Object.values(manifest.assetNodes ?? {}).find(
-      (n) => n.id.toLowerCase() === nodeId.toLowerCase() || n.node_key.toLowerCase() === nodeId.toLowerCase(),
-    );
     const res = await withTransientRetry(() => client.deleteAssetNode!(projectId, nodeId));
-    syncAssetNodesToManifest(manifest, res.asset_nodes, res.state_revision, undefined, existingNode?.asset_id ?? null);
+    syncAssetNodesToManifest(manifest, res.asset_nodes, res.state_revision, res.scene_references);
     await writeManifest(workspaceDir, manifest);
     return { ...res };
   }
@@ -208,22 +185,14 @@ export async function runAssetNodeCommand(argv: string[]): Promise<Record<string
       ...(sceneIds !== undefined ? { scene_ids: sceneIds } : {}),
     };
     const res = await withTransientRetry(() => client.updateAssetNode!(projectId, nodeId, reqBody));
-    const currentNodes = Object.values(manifest.assetNodes ?? {});
-    const idx = currentNodes.findIndex((n) => n.id === res.asset_node.id || n.node_key === res.asset_node.node_key);
-    const prevAssetId = idx >= 0 ? (currentNodes[idx]?.asset_id ?? null) : null;
-    if (idx >= 0) currentNodes[idx] = res.asset_node;
-    else currentNodes.push(res.asset_node);
-    syncAssetNodesToManifest(
-      manifest,
-      currentNodes,
-      res.state_revision,
-      {
-        assetId: res.asset_node.asset_id,
-        sceneIds: res.attached_scene_ids ?? sceneIds ?? [],
-      },
-      undefined,
-      { prevAssetId, nextAssetId: res.asset_node.asset_id },
-    );
+    const currentNodes = res.asset_nodes ?? (() => {
+      const listCopy = Object.values(manifest.assetNodes ?? {});
+      const idx = listCopy.findIndex((n) => n.id === res.asset_node.id || n.node_key === res.asset_node.node_key);
+      if (idx >= 0) listCopy[idx] = res.asset_node;
+      else listCopy.push(res.asset_node);
+      return listCopy;
+    })();
+    syncAssetNodesToManifest(manifest, currentNodes, res.state_revision, res.scene_references);
     await writeManifest(workspaceDir, manifest);
     return { ok: true, ...res };
   }
@@ -237,8 +206,11 @@ export async function runAssetNodeCommand(argv: string[]): Promise<Record<string
   };
   const idemKey = deterministicIdempotencyKey(`asset-node-${projectId}`, reqBody);
   const res = await withTransientRetry(() => client.createAssetNode!(projectId, reqBody, idemKey));
-  const currentNodes = Object.values(manifest.assetNodes ?? {}).filter((n) => n.id !== res.asset_node.id);
-  currentNodes.push(res.asset_node);
+  const currentNodes = res.asset_nodes ?? (() => {
+    const listCopy = Object.values(manifest.assetNodes ?? {}).filter((n) => n.id !== res.asset_node.id);
+    listCopy.push(res.asset_node);
+    return listCopy;
+  })();
   const now = new Date().toISOString();
   manifest.idempotencyKeys[`asset-node:${idemKey}`] = {
     key: idemKey,
@@ -250,10 +222,7 @@ export async function runAssetNodeCommand(argv: string[]): Promise<Record<string
     createdAt: now,
     updatedAt: now,
   };
-  syncAssetNodesToManifest(manifest, currentNodes, res.state_revision, {
-    assetId: res.asset_node.asset_id,
-    sceneIds: res.attached_scene_ids ?? sceneIds ?? [],
-  });
+  syncAssetNodesToManifest(manifest, currentNodes, res.state_revision, res.scene_references);
   await writeManifest(workspaceDir, manifest);
   return { ok: true, ...res };
 }

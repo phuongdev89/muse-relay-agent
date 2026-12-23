@@ -508,6 +508,10 @@ export class MockDeskGatewayClient implements DeskGatewayClient {
       project_id: projectId,
       state_revision: proj.project.state_revision,
       asset_nodes: (proj.assetNodes ?? []).map((n) => ({ ...n, scene_ids: [...n.scene_ids] })),
+      scene_references: proj.project.scenes.map((s) => ({
+        scene_id: s.id,
+        reference_asset_ids: [...(s.reference_asset_ids ?? [])],
+      })),
     };
   }
 
@@ -590,6 +594,11 @@ export class MockDeskGatewayClient implements DeskGatewayClient {
       project_id: projectId,
       state_revision: proj.project.state_revision,
       asset_node: { ...node, scene_ids: [...node.scene_ids] },
+      asset_nodes: nodes.map((n) => ({ ...n, scene_ids: [...n.scene_ids] })),
+      scene_references: proj.project.scenes.map((s) => ({
+        scene_id: s.id,
+        reference_asset_ids: [...(s.reference_asset_ids ?? [])],
+      })),
       attached_scene_ids: attachedSceneIds,
     };
     state.idempotency[cacheKey] = {
@@ -667,6 +676,11 @@ export class MockDeskGatewayClient implements DeskGatewayClient {
       project_id: projectId,
       state_revision: proj.project.state_revision,
       asset_node: { ...node, scene_ids: [...node.scene_ids] },
+      asset_nodes: nodes.map((n) => ({ ...n, scene_ids: [...n.scene_ids] })),
+      scene_references: proj.project.scenes.map((s) => ({
+        scene_id: s.id,
+        reference_asset_ids: [...(s.reference_asset_ids ?? [])],
+      })),
       attached_scene_ids: attachedSceneIds,
     };
   }
@@ -705,6 +719,10 @@ export class MockDeskGatewayClient implements DeskGatewayClient {
       deleted_node_id: removed.id,
       state_revision: proj.project.state_revision,
       asset_nodes: nodes.map((n) => ({ ...n, scene_ids: [...n.scene_ids] })),
+      scene_references: proj.project.scenes.map((s) => ({
+        scene_id: s.id,
+        reference_asset_ids: [...(s.reference_asset_ids ?? [])],
+      })),
     };
   }
 
