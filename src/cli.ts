@@ -66,7 +66,7 @@ function getTopLevelHelp(): Record<string, unknown> {
       "character-reference": "Generate, attach, update prompt, or clear images in the canvas reference node",
       "asset-node": "Create, list, update, delete standalone canvas Asset Nodes and attach to scenes (--file, --asset, --prompt, --kind, --name, --scenes, --node, --delete, --list)",
       "project-config": "Update canvas config node settings (--quality-tier, --qa-mode, --aspect-ratio, --image-count, --video-count, --video-duration)",
-      "select-frame": "Approve one reviewed keyframe candidate (--job, --asset)",
+      "select-frame": "Approve a candidate (--job, --asset) or attach an image directly to start/end (--scene, --node, --file|--asset)",
       retry: "Retry failed/cancelled scene node(s) with new idempotency key(s) (--scene, --scenes, --node, --count, --review-candidates, --agent, --exclude-agent, --poll-interval-ms, --timeout-ms, --no-wait, --quiet)",
       group: "Manage project groups: create | link | info | update | send | messages",
       session: "Watch production control and process verified owner messages: watch | claim | pause | complete",

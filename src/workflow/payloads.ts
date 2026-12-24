@@ -212,7 +212,7 @@ export function buildCreateJobPayload(
     const studioType = manifest.brief.studioType ?? "start_end_frames";
     if (studioType === "ingredients") {
       videoMode = "ingredients";
-      const startAsset = findVerifiedSceneAssetId(manifest, scene.id, scene.startImagePath);
+      const startAsset = findVerifiedSceneAssetId(manifest, scene.id, scene.startImagePath, scene.startAssetId);
       const sceneKeyframes = findSceneKeyframeAssetIds(manifest, scene.id);
       if (startAsset) {
         candidateRefs.push(startAsset);
@@ -223,10 +223,14 @@ export function buildCreateJobPayload(
       }
     } else {
       // Start-End Frames: use verified Start & End in order Start -> End when available.
-      const startAsset = findVerifiedSceneAssetId(manifest, scene.id, scene.startImagePath);
-      const endAsset = findVerifiedSceneAssetId(manifest, scene.id, scene.endImagePath);
+      const startAsset = findVerifiedSceneAssetId(manifest, scene.id, scene.startImagePath, scene.startAssetId);
+      const endAsset = findVerifiedSceneAssetId(manifest, scene.id, scene.endImagePath, scene.endAssetId);
       const canUseFrameRefs = supportsVideoFrameReferences(capabilities);
-      if (startAsset && endAsset && startAsset !== endAsset) {
+      if (
+        startAsset &&
+        endAsset &&
+        (startAsset !== endAsset || (scene.startAssetId === startAsset && scene.endAssetId === endAsset))
+      ) {
         videoMode = "frames";
         if (canUseFrameRefs) {
           candidateRefs.push(startAsset, endAsset);
@@ -254,7 +258,7 @@ export function buildCreateJobPayload(
     }
   } else {
     if (nodeType === "end" && manifest.brief.studioType !== "ingredients") {
-      const startAsset = findVerifiedSceneAssetId(manifest, scene.id, scene.startImagePath);
+      const startAsset = findVerifiedSceneAssetId(manifest, scene.id, scene.startImagePath, scene.startAssetId);
       if (startAsset) candidateRefs.push(startAsset);
     }
     for (const refId of scene.referenceAssetIds) {
@@ -268,7 +272,7 @@ export function buildCreateJobPayload(
       : Math.max(0, Math.min(maxRefs, 5))
     : maxRefs;
   if (isVideo && videoMode === "ingredients") {
-    const startAsset = findVerifiedSceneAssetId(manifest, scene.id, scene.startImagePath);
+    const startAsset = findVerifiedSceneAssetId(manifest, scene.id, scene.startImagePath, scene.startAssetId);
     if (
       startAsset &&
       (capabilities?.video.supports_frame_references === false || effectiveMax < 1)
@@ -377,8 +381,12 @@ function findVerifiedSceneAssetId(
   manifest: ProjectManifest,
   sceneId: string,
   relativePath?: string,
+  explicitAssetId?: string,
 ): string | undefined {
   if (!relativePath) return undefined;
+  if (explicitAssetId && manifest.assets[explicitAssetId]?.verified) {
+    return explicitAssetId;
+  }
   const match = Object.values(manifest.assets).find(
     (asset) =>
       asset.sceneId === sceneId &&

@@ -1,5 +1,13 @@
 # Changelog
 
+## [Unreleased] - Tích hợp `fix/audit-regressions` & `codex/desk-approved-keyframes`
+
+- Tích hợp `bbb0547` (`fix/audit-regressions`): xử lý thêm `error_code === "invalid_input"` trong vòng lặp auto-fix retry hữu hạn của `src/workflow/orchestrator.ts` và bổ sung kiểm thử trong `tests/desk-video-failover.test.ts`.
+- Tích hợp `f9e213c` (`codex/desk-approved-keyframes`) tương thích với `main` hiện tại (giữ trần Ingredients theo Gateway và `cinemaflow-canvas-v2`):
+  - Hỗ trợ gắn trực tiếp keyframe qua `desk select-frame --scene <id> --node <start|end> (--file <path> | --asset <id>)` và `start_asset_id`/`end_asset_id`/`start_file`/`end_file` trong `desk plan --scenes-file` (`src/commands/selectFrame.ts`, `src/workflow/planner.ts`, `src/workflow/mediaVerify.ts`, `src/workflow/recovery.ts`, `src/manifest.ts`, `src/client/mockAdapter.ts`).
+  - `syncReferenceAssets` tải toàn bộ tệp trong `refs/*` (dedupe SHA-256) trong khi vẫn giới hạn `reference_asset_ids` mặc định theo capability của Gateway.
+  - Bổ sung `tests/approved-keyframes.test.ts` (Mock CLI đạt; ca Live Gateway E2E đánh dấu skip do `muse-relay` ngoài phạm vi chưa hỗ trợ `start_asset_id`/`end_asset_id` trên `PUT /storyboard`).
+
 ## [0.1.2] - 2026-12-24
 
 - Đồng bộ giới hạn tham chiếu chế độ `ingredients` theo `capabilities.video.max_reference_assets` thực tế của Gateway (tối đa `5`, hoặc thấp hơn/`0` khi Gateway quảng bá mức thấp) tại `src/commands/attachAsset.ts`, `src/workflow/orchestrator.ts`, `src/workflow/payloads.ts` và `src/workflow/planner.ts`, bỏ trần cứng `3` dành riêng cho `orchestrator === "desk"` trong khi giữ nguyên trần `2` cho chế độ `frames` và quy tắc đặt `start` lên đầu danh sách tham chiếu.

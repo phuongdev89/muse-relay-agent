@@ -187,6 +187,15 @@ export function isNodeLocallyVerified(
         ? scene.endImagePath
         : scene.videoPath;
   if (!relPath) return false;
+  const explicitAssetId =
+    nodeType === "start"
+      ? scene.startAssetId
+      : nodeType === "end"
+        ? scene.endAssetId
+        : scene.videoAssetId;
+  if (explicitAssetId && manifest.assets[explicitAssetId]?.verified) {
+    return true;
+  }
   return Object.values(manifest.assets).some(
     (asset) =>
       asset.sceneId === scene.id &&
@@ -570,7 +579,8 @@ export async function dispatchAndPollSceneJobs(
         await reconcileJob(workspaceDir, updatedJob);
         if (
           updatedJob.status === "failed" &&
-          updatedJob.error_code === "invalid_params"
+          (updatedJob.error_code === "invalid_params" ||
+            updatedJob.error_code === "invalid_input")
         ) {
           const nodeKey = `${updatedJob.scene_id}:${updatedJob.node_type}`;
           const scene = manifest.scenes.find((s) => s.id === updatedJob.scene_id);
