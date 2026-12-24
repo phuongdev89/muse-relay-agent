@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto";
 import { readdir, readFile, unlink } from "node:fs/promises";
 import path from "node:path";
 import { CliError } from "../commands/context.js";
@@ -6,19 +5,19 @@ import { GatewayError, type DeskGatewayClient } from "../client/types.js";
 import { atomicWriteFile, atomicWriteJson } from "../fsAtomic.js";
 import {
   createIdempotencyKey,
-  deterministicIdempotencyKey,
   getManifestPath,
   readManifest,
   reconcileSceneRevision,
   reconcileStoryboard,
   recordIntent,
-  registerVerifiedAsset,
   resolveWorkspacePath,
   toWorkspaceRelativePath,
   updateIntentStatus,
+  updateManifest,
   writeManifest,
 } from "../manifest.js";
 import type {
+  GatewayAsset,
   GatewayCapabilities,
   ManifestScene,
   NodeType,
@@ -31,6 +30,11 @@ import type {
   StoryboardAssetRef,
   StoryboardScene,
 } from "../types.js";
+import {
+  materializeVerifiedNodeAsset,
+  uploadDeduplicatedProjectImage,
+} from "./mediaVerify.js";
+import { getRequiredNodes, syncSceneStatuses } from "./orchestrator.js";
 import {
   buildVideoCapabilityWarnings,
   intentStatusForError,
@@ -228,11 +232,15 @@ export async function planProject(
     throw new Error("Relay capabilities indicate video generation is disabled");
   }
 
+  const remoteAssetsCache = await listAllAssets(client, manifest.projectId!);
+  const uploadedBySha = new Map<string, GatewayAsset>();
   const uploadedReferenceAssetIds = await syncReferenceAssets(
     workspaceDir,
     client,
     manifest,
     capabilities,
+    remoteAssetsCache,
+    uploadedBySha,
   );
   manifest = await readManifest(workspaceDir);
 
@@ -240,7 +248,8 @@ export async function planProject(
   const sceneRefLimit = isIngredients
     ? Math.min(5, Math.max(0, capabilities.video.max_reference_assets))
     : Math.max(0, capabilities.video.max_reference_assets);
-  const sceneRefIds = uploadedReferenceAssetIds.slice(0, sceneRefLimit);
+  const uniqueUploadedRefs = [...new Set(uploadedReferenceAssetIds)];
+  const sceneRefIds = uniqueUploadedRefs.slice(0, sceneRefLimit);
 
   let scenes: StoryboardScene[];
   let totalDurationSeconds = manifest.brief.targetDurationSeconds;
@@ -248,16 +257,25 @@ export async function planProject(
   let category = "animated-short";
   let assets: StoryboardAssetRef[] = buildStoryboardAssetRefs(
     manifest,
-    uploadedReferenceAssetIds.slice(0, capabilities.image.max_reference_assets),
+    uniqueUploadedRefs.slice(0, capabilities.image.max_reference_assets),
   );
+  let localNodeSources = new Map<string, string>();
 
   if (options.scenesFile) {
     const loaded = await loadCustomScenesFile(
       options.scenesFile,
       capabilities,
       sceneRefIds,
+      {
+        workspaceDir,
+        client,
+        projectId: manifest.projectId!,
+        remoteAssetsCache,
+        uploadedBySha,
+      },
     );
     scenes = loaded.scenes;
+    localNodeSources = loaded.localNodeSources;
     totalDurationSeconds = loaded.totalDurationSeconds;
     category = loaded.category ?? category;
     if (loaded.assets) assets = loaded.assets;
@@ -365,7 +383,113 @@ export async function planProject(
     throw surfaceErr;
   }
 
+  const prevScenesBeforePlan = new Map(manifest.scenes.map((s) => [s.id, s]));
   let updatedManifest = await reconcileStoryboard(workspaceDir, response);
+  const nodeMaterializations = new Map<string, { path: string; assetId: string }>();
+  for (const remoteScene of response.scenes) {
+    for (const nodeType of ["start", "end"] as const) {
+      const ref = nodeType === "start" ? remoteScene.start_frame : remoteScene.end_frame;
+      const assetId = ref?.asset_id?.trim();
+      if (!assetId) continue;
+      const { relativePath } = await materializeVerifiedNodeAsset({
+        workspaceDir,
+        client,
+        projectId: response.project_id,
+        assetId,
+        sceneId: remoteScene.id,
+        nodeType,
+        jobId: ref?.selected_job_id ?? null,
+        sourceFilePath: localNodeSources.get(`${remoteScene.id}:${nodeType}`),
+        remoteAsset: remoteAssetsCache.find((a) => a.id === assetId),
+      });
+      nodeMaterializations.set(`${remoteScene.id}:${nodeType}`, { path: relativePath, assetId });
+    }
+  }
+  const staleTargets = new Set<string>();
+  const now = new Date().toISOString();
+  for (const remoteScene of response.scenes) {
+    const prevScene = prevScenesBeforePlan.get(remoteScene.id);
+    if (!prevScene) continue;
+    const checkNodeStale = (
+      nodeType: NodeType,
+      prevAssetId: string | undefined,
+      prevPath: string | undefined,
+      nextAssetId: string | null | undefined,
+      nextPath: string | null | undefined,
+    ) => {
+      const mat = nodeMaterializations.get(`${remoteScene.id}:${nodeType}`);
+      const resolvedNextAssetId = mat?.assetId ?? nextAssetId ?? undefined;
+      const resolvedNextPath = mat?.path ?? nextPath ?? undefined;
+      const changed =
+        (resolvedNextAssetId && resolvedNextAssetId !== prevAssetId) ||
+        (!resolvedNextAssetId && !resolvedNextPath && (Boolean(prevAssetId) || Boolean(prevPath)));
+      if (changed) {
+        staleTargets.add(`${remoteScene.id}:${nodeType}`);
+        if (nodeType === "start") {
+          if (manifest.brief.studioType !== "ingredients") staleTargets.add(`${remoteScene.id}:end`);
+          staleTargets.add(`${remoteScene.id}:video`);
+        } else if (nodeType === "end") {
+          staleTargets.add(`${remoteScene.id}:video`);
+        }
+      }
+    };
+    checkNodeStale(
+      "start",
+      prevScene.startAssetId,
+      prevScene.startImagePath,
+      remoteScene.start_frame?.asset_id,
+      remoteScene.start_frame?.file_path,
+    );
+    checkNodeStale(
+      "end",
+      prevScene.endAssetId,
+      prevScene.endImagePath,
+      remoteScene.end_frame?.asset_id,
+      remoteScene.end_frame?.file_path,
+    );
+    checkNodeStale(
+      "video",
+      prevScene.videoAssetId,
+      prevScene.videoPath,
+      remoteScene.video?.asset_id,
+      remoteScene.video?.file_path,
+    );
+  }
+  if (nodeMaterializations.size > 0 || staleTargets.size > 0) {
+    updatedManifest = await updateManifest(workspaceDir, (current) => {
+      const nextJobs = { ...current.jobs };
+      for (const [id, existingJob] of Object.entries(nextJobs)) {
+        if (!staleTargets.has(`${existingJob.sceneId}:${existingJob.nodeType}`) || existingJob.stale) {
+          continue;
+        }
+        nextJobs[id] = {
+          ...existingJob,
+          stale: true,
+          ...(existingJob.status === "queued" || existingJob.status === "running"
+            ? { status: "cancelled" as const, completedAt: now, updatedAt: now }
+            : {}),
+        };
+      }
+      return {
+        ...current,
+        jobs: nextJobs,
+        scenes: current.scenes.map((curScene) => {
+          const startMat = nodeMaterializations.get(`${curScene.id}:start`);
+          const endMat = nodeMaterializations.get(`${curScene.id}:end`);
+          if (!startMat && !endMat) return curScene;
+          return {
+            ...curScene,
+            ...(startMat ? { startImagePath: startMat.path, startAssetId: startMat.assetId } : {}),
+            ...(endMat ? { endImagePath: endMat.path, endAssetId: endMat.assetId } : {}),
+          };
+        }),
+      };
+    });
+    updatedManifest = await syncSceneStatuses(
+      workspaceDir,
+      getRequiredNodes(capabilities, undefined, undefined, manifest.brief.studioType),
+    );
+  }
   const setReference = client.setCharacterReference?.bind(client);
   if (manifest.scenes.length === 0 && capabilities.supports_character_reference && setReference) {
     for (const assetId of uploadedReferenceAssetIds.slice(0, 2)) {
@@ -610,107 +734,32 @@ async function syncReferenceAssets(
   workspaceDir: string,
   client: DeskGatewayClient,
   manifest: ProjectManifest,
-  capabilities: GatewayCapabilities,
+  _capabilities: GatewayCapabilities,
+  remoteAssetsCache?: GatewayAsset[],
+  uploadedBySha?: Map<string, GatewayAsset>,
 ): Promise<string[]> {
   const projectId = manifest.projectId!;
-  const maxRefs = Math.max(
-    capabilities.image.max_reference_assets,
-    capabilities.video.max_reference_assets,
-  );
-  if (maxRefs === 0) return [];
-
-  const refPaths = (await discoverReferenceFiles(workspaceDir, manifest)).slice(
-    0,
-    maxRefs,
-  );
+  const refPaths = await discoverReferenceFiles(workspaceDir, manifest);
   if (refPaths.length === 0) return [];
 
-  const remoteAssets = await listAllAssets(client, projectId, { kind: "reference" });
+  const remoteAssets = remoteAssetsCache ?? (await listAllAssets(client, projectId));
+  const shaCache = uploadedBySha ?? new Map<string, GatewayAsset>();
   const assetIds: string[] = [];
 
   for (const relPath of refPaths) {
-    const absPath = resolveWorkspacePath(workspaceDir, relPath);
-    const bytes = await readFile(absPath);
-    const sha256 = createHash("sha256").update(bytes).digest("hex");
-    const ext = path.extname(relPath).toLowerCase();
-    const contentType = IMAGE_MIME_BY_EXT[ext] ?? "application/octet-stream";
-    const filename = path.basename(relPath);
-
-    // Check local manifest first
-    const existingLocal = Object.values(manifest.assets).find(
-      (a) => a.kind === "reference" && a.sha256 === sha256 && a.verified,
-    );
-    if (existingLocal) {
-      assetIds.push(existingLocal.assetId);
-      continue;
-    }
-
-    // Check remote assets by SHA-256
-    const existingRemote = remoteAssets.find((a) => a.sha256 === sha256);
-    if (existingRemote) {
-      await registerVerifiedAsset(workspaceDir, {
-        assetId: existingRemote.id,
-        projectId,
-        sceneId: null,
-        jobId: null,
-        kind: "reference",
-        relativePath: relPath,
-        contentType: existingRemote.content_type,
-        expectedSha256: existingRemote.sha256,
-        uploadedAt: existingRemote.created_at,
-      });
-      assetIds.push(existingRemote.id);
-      continue;
-    }
-
-    const uploadPayload = {
-      kind: "reference" as const,
-      filename,
-      content_type: contentType,
-      sha256,
-      content_base64: bytes.toString("base64"),
-      metadata: { source_path: relPath },
-    };
-
-    const idempotencyKey = deterministicIdempotencyKey(`ref-${projectId}`, {
-      filename,
-      sha256,
+    const { asset } = await uploadDeduplicatedProjectImage({
+      workspaceDir,
+      client,
+      projectId,
+      filePath: relPath,
+      kind: "reference",
+      verifyMedia: false,
+      registerRelPath: relPath,
+      sourceLabel: relPath,
+      remoteAssetsCache: remoteAssets,
+      uploadedBySha: shaCache,
     });
-
-    const { intent } = await recordIntent(workspaceDir, {
-      kind: "upload_asset",
-      idempotencyKey,
-      payload: { filename, sha256, kind: "reference" },
-    });
-
-    try {
-      const uploaded = await withTransientRetry(() =>
-        client.uploadAsset(projectId, uploadPayload, idempotencyKey),
-      );
-      await updateIntentStatus(workspaceDir, intent.intentId, "committed", {
-        resolvedId: uploaded.id,
-      });
-      await registerVerifiedAsset(workspaceDir, {
-        assetId: uploaded.id,
-        projectId,
-        sceneId: null,
-        jobId: null,
-        kind: "reference",
-        relativePath: relPath,
-        contentType: uploaded.content_type,
-        expectedSha256: uploaded.sha256,
-        uploadedAt: uploaded.created_at,
-      });
-      assetIds.push(uploaded.id);
-    } catch (err) {
-      await updateIntentStatus(
-        workspaceDir,
-        intent.intentId,
-        intentStatusForError(err),
-        { error: (err as Error).message },
-      );
-      throw err;
-    }
+    assetIds.push(asset.id);
   }
 
   return assetIds;
@@ -1007,14 +1056,24 @@ async function loadCustomScenesFile(
   scenesFile: string,
   capabilities: GatewayCapabilities,
   defaultRefIds: string[],
+  context: {
+    workspaceDir: string;
+    client: DeskGatewayClient;
+    projectId: string;
+    remoteAssetsCache: GatewayAsset[];
+    uploadedBySha: Map<string, GatewayAsset>;
+  },
 ): Promise<{
   scenes: StoryboardScene[];
+  localNodeSources: Map<string, string>;
   totalDurationSeconds: number;
   category?: string;
   dependencyExplanation?: string;
   assets?: StoryboardAssetRef[];
 }> {
-  const raw = await readFile(path.resolve(scenesFile), "utf8");
+  const resolvedScenesFile = path.resolve(scenesFile);
+  const scenesDir = path.dirname(resolvedScenesFile);
+  const raw = await readFile(resolvedScenesFile, "utf8");
   const parsed = JSON.parse(raw) as unknown;
 
   let rawScenes: unknown[];
@@ -1075,7 +1134,14 @@ async function loadCustomScenesFile(
 
   const maxDuration = capabilities.video.max_duration_seconds;
   const supported = new Set(capabilities.video.supported_durations_seconds);
-  const scenes: StoryboardScene[] = rawScenes.map((rawScene, idx) => {
+  const localNodeSources = new Map<string, string>();
+  const scenes: StoryboardScene[] = [];
+
+  for (const [idx, rawScene] of rawScenes.entries()) {
+    const rawObj =
+      rawScene && typeof rawScene === "object"
+        ? (rawScene as Record<string, unknown>)
+        : {};
     const scene = normalizeCustomScene(rawScene, idx, rawScenes.length, isIngredientsMode);
     if (typeof maxDuration === "number" && Number.isFinite(maxDuration) && scene.duration_seconds > maxDuration) {
       throw new Error(
@@ -1087,16 +1153,67 @@ async function loadCustomScenesFile(
         `Scene '${scene.id || idx + 1}' duration ${scene.duration_seconds}s is not supported by Relay capabilities [${[...supported].join(", ")}]`,
       );
     }
-    return {
-      ...scene,
-      reference_asset_ids: Array.isArray(scene.reference_asset_ids)
-        ? scene.reference_asset_ids.slice(0, capabilities.video.max_reference_assets)
-        : defaultRefIds,
+
+    const sceneId = scene.id || `scene-${idx + 1}`;
+    const resolveFrameInput = async (nodeType: "start" | "end"): Promise<string | undefined> => {
+      const snakeKey = `${nodeType}_asset_id`;
+      const camelKey = `${nodeType}AssetId`;
+      const fileKey = `${nodeType}_file`;
+      const rawId = rawObj[snakeKey] ?? rawObj[camelKey];
+      const rawFile = rawObj[fileKey];
+      if (rawObj[snakeKey] !== undefined && rawObj[camelKey] !== undefined && rawObj[snakeKey] !== rawObj[camelKey]) {
+        throw new CliError("invalid_arguments", `Scene '${sceneId}' has conflicting ${snakeKey} and ${camelKey}.`);
+      }
+      if (rawId !== undefined && rawFile !== undefined) {
+        throw new CliError("invalid_arguments", `Scene '${sceneId}' cannot specify both ${snakeKey} and ${fileKey}.`);
+      }
+      if (rawFile !== undefined) {
+        if (typeof rawFile !== "string" || !rawFile.trim()) {
+          throw new CliError("invalid_arguments", `Scene '${sceneId}' ${fileKey} must be a non-empty path.`);
+        }
+        const resolvedFile = path.isAbsolute(rawFile) ? rawFile : path.resolve(scenesDir, rawFile);
+        const uploaded = await uploadDeduplicatedProjectImage({
+          workspaceDir: context.workspaceDir,
+          client: context.client,
+          projectId: context.projectId,
+          filePath: resolvedFile,
+          kind: "image",
+          sourceLabel: rawFile,
+          remoteAssetsCache: context.remoteAssetsCache,
+          uploadedBySha: context.uploadedBySha,
+        });
+        localNodeSources.set(`${sceneId}:${nodeType}`, resolvedFile);
+        return uploaded.asset.id;
+      }
+      return rawId as string | undefined;
     };
-  });
+
+    const startAssetId = await resolveFrameInput("start");
+    const endAssetId = await resolveFrameInput("end");
+
+    const {
+      start_file: _startFile,
+      end_file: _endFile,
+      startAssetId: _startCamel,
+      endAssetId: _endCamel,
+      start_asset_id: _startSnake,
+      end_asset_id: _endSnake,
+      ...restScene
+    } = scene as StoryboardScene & Record<string, unknown>;
+
+    scenes.push({
+      ...restScene,
+      id: sceneId,
+      reference_asset_ids: Array.isArray(scene.reference_asset_ids)
+        ? scene.reference_asset_ids
+        : defaultRefIds,
+      ...(startAssetId !== undefined ? { start_asset_id: startAssetId } : {}),
+      ...(endAssetId !== undefined ? { end_asset_id: endAssetId } : {}),
+    });
+  }
 
   const totalDurationSeconds = scenes.reduce((acc, s) => acc + s.duration_seconds, 0);
-  return { scenes, totalDurationSeconds, category, dependencyExplanation, assets };
+  return { scenes, localNodeSources, totalDurationSeconds, category, dependencyExplanation, assets };
 }
 
 function renderStoryboardMarkdown(

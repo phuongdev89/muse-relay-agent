@@ -115,14 +115,17 @@ export interface ManifestScene {
   referenceAssetIds: string[];
   /** Local relative path for start keyframe (e.g. `assets/scene-1/start.png`) */
   startImagePath?: string;
+  startAssetId?: string;
   startSelectedJobId?: string;
   startSelectedRoundJobIds?: string[];
   /** Local relative path for end keyframe (e.g. `assets/scene-1/end.png`) */
   endImagePath?: string;
+  endAssetId?: string;
   endSelectedJobId?: string;
   endSelectedRoundJobIds?: string[];
   /** Local relative path for video clip (e.g. `assets/scene-1/clip.mp4`) */
   videoPath?: string;
+  videoAssetId?: string;
   videoSelectedJobId?: string;
   videoSelectedRoundJobIds?: string[];
   imageCount?: number;
@@ -363,6 +366,8 @@ export interface StoryboardScene {
   requires_external_first_last_frame?: boolean;
   external_service_note?: string;
   reference_asset_ids?: string[];
+  start_asset_id?: string;
+  end_asset_id?: string;
   start_frame?: {
     asset_id?: string | null;
     file_path?: string | null;

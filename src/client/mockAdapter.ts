@@ -103,6 +103,7 @@ interface StoredIdempotencyEntry {
 interface InternalJobMeta {
   pollCount: number;
   durationSeconds: number;
+  enqueuedStateRevision?: number;
   excludeAgentIds?: string[];
   triedAgentIds?: string[];
   failoverCount?: number;
@@ -117,6 +118,7 @@ interface MockProjectState {
   storyboardCategory?: string;
   dependencyExplanation?: string;
   totalDurationSeconds?: number;
+  selectedStateRevisions?: Record<string, Partial<Record<NodeType, number>>>;
   jobs: Record<string, GatewayJob>;
   jobMeta: Record<string, InternalJobMeta>;
   assets: Record<string, GatewayAsset>;
@@ -935,19 +937,143 @@ export class MockDeskGatewayClient implements DeskGatewayClient {
     }
 
     const now = new Date().toISOString();
+    const maxRefAssets = entry.project.studio_type === "ingredients" ? 5 : 2;
+    const validateFrameAssetId = (
+      rawId: unknown,
+      sceneId: string,
+      nodeType: "start" | "end",
+    ): GatewayAsset => {
+      if (typeof rawId !== "string" || !isMockValidAssetId(rawId)) {
+        throw new GatewayError(400, {
+          code: "invalid_asset_id",
+          message: `${nodeType}_asset_id must be a valid asset ID`,
+          retryable: false,
+          details: { asset_id: rawId, scene_id: sceneId, node_type: nodeType },
+        });
+      }
+      const asset = entry.assets[rawId];
+      if (!asset) {
+        throw new GatewayError(404, {
+          code: "asset_not_found",
+          message: `Referenced frame asset '${rawId}' was not found in project '${projectId}'`,
+          retryable: false,
+          details: { asset_id: rawId, scene_id: sceneId, node_type: nodeType },
+        });
+      }
+      if (asset.kind === "export" || !/^image\/(png|jpeg|webp|gif|bmp|tiff|avif|heic|heif)$/i.test(asset.content_type)) {
+        throw new GatewayError(400, {
+          code: "invalid_frame_asset",
+          message: "Referenced frame asset must be a valid image",
+          retryable: false,
+          details: { asset_id: rawId, scene_id: sceneId, node_type: nodeType },
+        });
+      }
+      return asset;
+    };
+
+    const validatedSelections: Array<{
+      startAsset?: GatewayAsset;
+      endAsset?: GatewayAsset;
+    }> = [];
+    for (const scene of request.scenes) {
+      if (Array.isArray(scene.reference_asset_ids) && scene.reference_asset_ids.length > maxRefAssets) {
+        throw new GatewayError(400, {
+          code: "reference_asset_limit_exceeded",
+          message: `Reference asset count (${scene.reference_asset_ids.length}) exceeds max_reference_assets (${maxRefAssets})`,
+          retryable: false,
+          details: { max_reference_assets: maxRefAssets, received_count: scene.reference_asset_ids.length, scene_id: scene.id },
+        });
+      }
+      const rawObj = scene as unknown as Record<string, unknown>;
+      const rawStart = rawObj.start_asset_id ?? rawObj.startAssetId;
+      const rawEnd = rawObj.end_asset_id ?? rawObj.endAssetId;
+      if (rawObj.start_asset_id !== undefined && rawObj.startAssetId !== undefined && rawObj.start_asset_id !== rawObj.startAssetId) {
+        throw new GatewayError(400, { code: "invalid_asset_id", message: "start_asset_id and startAssetId conflict", retryable: false });
+      }
+      if (rawObj.end_asset_id !== undefined && rawObj.endAssetId !== undefined && rawObj.end_asset_id !== rawObj.endAssetId) {
+        throw new GatewayError(400, { code: "invalid_asset_id", message: "end_asset_id and endAssetId conflict", retryable: false });
+      }
+      validatedSelections.push({
+        ...(rawStart !== undefined ? { startAsset: validateFrameAssetId(rawStart, scene.id, "start") } : {}),
+        ...(rawEnd !== undefined ? { endAsset: validateFrameAssetId(rawEnd, scene.id, "end") } : {}),
+      });
+    }
+
+    const nextRevision = entry.project.state_revision + 1;
+    entry.selectedStateRevisions = entry.selectedStateRevisions ?? {};
     const prevById = new Map(entry.project.scenes.map((s) => [s.id, s]));
+    const cancelTargets = new Set<string>();
     entry.project.topic = request.topic;
-    entry.project.scenes = structuredClone(request.scenes).map((scene) => {
+    entry.project.scenes = structuredClone(request.scenes).map((scene, idx) => {
       const prev = prevById.get(scene.id);
-      return {
+      const sel = validatedSelections[idx]!;
+      const rawObj = scene as unknown as Record<string, unknown>;
+      delete rawObj.start_asset_id;
+      delete rawObj.startAssetId;
+      delete rawObj.end_asset_id;
+      delete rawObj.endAssetId;
+
+      const sceneRevMap = entry.selectedStateRevisions![scene.id] ?? {};
+      const nextScene: StoryboardScene = {
         ...scene,
         ...(scene.start_frame !== undefined ? {} : prev?.start_frame !== undefined ? { start_frame: structuredClone(prev.start_frame) } : {}),
         ...(scene.end_frame !== undefined ? {} : prev?.end_frame !== undefined ? { end_frame: structuredClone(prev.end_frame) } : {}),
         ...(scene.video !== undefined ? {} : prev?.video !== undefined ? { video: structuredClone(prev.video) } : {}),
       };
+
+      const startChanged = Boolean(sel.startAsset && prev?.start_frame?.asset_id !== sel.startAsset.id);
+      const endChanged = Boolean(sel.endAsset && prev?.end_frame?.asset_id !== sel.endAsset.id);
+
+      if (sel.startAsset && startChanged) {
+        nextScene.start_frame = {
+          asset_id: sel.startAsset.id,
+          file_path: sel.startAsset.content_url ?? null,
+        };
+        sceneRevMap.start = nextRevision;
+        cancelTargets.add(`${scene.id}:start`);
+        cancelTargets.add(`${scene.id}:video`);
+        nextScene.video = { asset_id: null, file_path: null };
+        const startWasSelected = Boolean(prev?.start_frame?.asset_id || prev?.start_frame?.file_path);
+        if (entry.project.studio_type !== "ingredients") {
+          cancelTargets.add(`${scene.id}:end`);
+          if (startWasSelected && !sel.endAsset) {
+            nextScene.end_frame = { asset_id: null, file_path: null };
+          }
+        }
+      }
+
+      if (sel.endAsset && endChanged) {
+        nextScene.end_frame = {
+          asset_id: sel.endAsset.id,
+          file_path: sel.endAsset.content_url ?? null,
+        };
+        sceneRevMap.end = nextRevision;
+        cancelTargets.add(`${scene.id}:end`);
+        cancelTargets.add(`${scene.id}:video`);
+        nextScene.video = { asset_id: null, file_path: null };
+      }
+
+      if (Object.keys(sceneRevMap).length > 0) {
+        entry.selectedStateRevisions![scene.id] = sceneRevMap;
+      }
+      return nextScene;
     });
+
+    for (const job of Object.values(entry.jobs)) {
+      if (
+        (job.status === "queued" || job.status === "running") &&
+        cancelTargets.has(`${job.scene_id}:${job.node_type}`)
+      ) {
+        job.status = "cancelled";
+        job.error_code = "cancelled_by_owner";
+        job.error_message = "Cancelled after keyframe update";
+        job.completed_at = now;
+        job.updated_at = now;
+      }
+    }
+
     entry.project.storyboard_revision += 1;
-    entry.project.state_revision += 1;
+    entry.project.state_revision = nextRevision;
     entry.project.updated_at = now;
     entry.storyboardCategory = request.category;
     entry.dependencyExplanation = request.dependency_explanation;
@@ -1353,6 +1479,27 @@ export class MockDeskGatewayClient implements DeskGatewayClient {
       }
     }
 
+    if (
+      request.job_type === "video" &&
+      request.video_mode === "frames" &&
+      (scene?.start_frame?.asset_id || scene?.end_frame?.asset_id)
+    ) {
+      const startId = scene?.start_frame?.asset_id;
+      const endId = scene?.end_frame?.asset_id;
+      const refs = request.reference_asset_ids ?? [];
+      if (
+        refs.length !== 2 ||
+        (startId && refs[0] !== startId) ||
+        (endId && refs[1] !== endId)
+      ) {
+        throw new GatewayError(422, {
+          code: "invalid_input",
+          message: "video_mode='frames' requires reference_asset_ids to match approved [start_frame, end_frame]",
+          retryable: false,
+        });
+      }
+    }
+
     const existingSameTarget = Object.values(entry.jobs).find(
       (j) =>
         j.scene_id === request.scene_id &&
@@ -1469,6 +1616,7 @@ export class MockDeskGatewayClient implements DeskGatewayClient {
     entry.jobMeta[jobId] = {
       pollCount: 0,
       durationSeconds: request.duration_seconds ?? scene?.duration_seconds ?? 8,
+      enqueuedStateRevision: entry.project.state_revision,
       excludeAgentIds: [...excludeIds],
       triedAgentIds: [chosenAgent.id],
       failoverCount: 0,
@@ -1570,6 +1718,15 @@ export class MockDeskGatewayClient implements DeskGatewayClient {
     const inCurrentRound = roundJobs.some((j) => j.id === job.id);
 
     const mockScene = entry.project.scenes.find((s) => s.id === job.scene_id);
+    const approvedRev = entry.selectedStateRevisions?.[job.scene_id]?.[job.node_type];
+    const enqueuedRev = entry.jobMeta[job.id]?.enqueuedStateRevision ?? 0;
+    if (approvedRev !== undefined && enqueuedRev < approvedRev) {
+      throw new GatewayError(409, {
+        code: "frame_candidate_stale",
+        message: "Candidate belongs to a round prior to keyframe approval.",
+        retryable: false,
+      });
+    }
     const nodeRefKey =
       job.node_type === "start" ? "start_frame" : job.node_type === "end" ? "end_frame" : "video";
     const existingRef = mockScene?.[nodeRefKey];

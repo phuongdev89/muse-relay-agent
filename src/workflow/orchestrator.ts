@@ -187,6 +187,15 @@ export function isNodeLocallyVerified(
         ? scene.endImagePath
         : scene.videoPath;
   if (!relPath) return false;
+  const explicitAssetId =
+    nodeType === "start"
+      ? scene.startAssetId
+      : nodeType === "end"
+        ? scene.endAssetId
+        : scene.videoAssetId;
+  if (explicitAssetId && manifest.assets[explicitAssetId]?.verified) {
+    return true;
+  }
   return Object.values(manifest.assets).some(
     (asset) =>
       asset.sceneId === scene.id &&

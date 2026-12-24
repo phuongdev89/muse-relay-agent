@@ -1,6 +1,17 @@
-import { readManifest, registerVerifiedAsset, resolveWorkspacePath, updateManifest } from "../manifest.js";
-import type { ManifestScene, NodeType, ProjectManifest } from "../types.js";
-import { verifyMediaFile } from "../workflow/mediaVerify.js";
+import path from "node:path";
+import {
+  readManifest,
+  reconcileStoryboard,
+  registerVerifiedAsset,
+  resolveWorkspacePath,
+  updateManifest,
+} from "../manifest.js";
+import type { ManifestScene, NodeType, ProjectManifest, StoryboardScene } from "../types.js";
+import {
+  materializeVerifiedNodeAsset,
+  uploadDeduplicatedProjectImage,
+  verifyMediaFile,
+} from "../workflow/mediaVerify.js";
 import {
   getCurrentRoundJobsForNode,
   getRequiredNodes,
@@ -48,14 +59,214 @@ export async function runSelectFrameCommand(argv: string[]): Promise<Record<stri
     job: { type: "string" },
     asset: { type: "string" },
     reject: { type: "boolean" },
+    scene: { type: "string" },
+    node: { type: "string" },
+    file: { type: "string" },
   });
   const runtime = await buildCommandRuntime(parsed.values);
   if (runtime.flags.help) {
-    return { usage: "desk select-frame --workspace <dir> --job <jobId> [--asset <assetId>] [--reject]" };
+    return {
+      usage:
+        "desk select-frame --workspace <dir> (--job <jobId> [--asset <assetId>] [--reject] | --scene <sceneId> --node <start|end> (--file <path> | --asset <assetId>))",
+    };
   }
   const jobId = asString(parsed.values.job);
   const assetId = asString(parsed.values.asset);
   const reject = Boolean(parsed.values.reject);
+  const sceneId = asString(parsed.values.scene);
+  const nodeArg = asString(parsed.values.node);
+  const fileArg = asString(parsed.values.file);
+
+  const hasAttachMode = Boolean(sceneId || nodeArg || fileArg);
+  const hasJobMode = Boolean(jobId || reject);
+  if (hasAttachMode && hasJobMode) {
+    throw new CliError(
+      "invalid_arguments",
+      "Cannot combine --job/--reject with direct attachment options (--scene, --node, --file).",
+    );
+  }
+
+  if (hasAttachMode) {
+    if (!sceneId || (nodeArg !== "start" && nodeArg !== "end")) {
+      throw new CliError(
+        "invalid_arguments",
+        "Direct attachment requires --scene <sceneId> and --node start|end.",
+      );
+    }
+    if ((fileArg && assetId) || (!fileArg && !assetId)) {
+      throw new CliError(
+        "invalid_arguments",
+        "Direct attachment requires exactly one of --file <path> or --asset <assetId>.",
+      );
+    }
+
+    const workspaceDir = runtime.flags.workspaceDir;
+    const manifest = await readManifest(workspaceDir);
+    const projectId = manifest.projectId;
+    if (!projectId) {
+      throw new CliError(
+        "invalid_arguments",
+        "Workspace has no projectId. Run `desk init` and `desk plan` first.",
+      );
+    }
+
+    const client = await runtime.getClient();
+    const remoteProject = await withTransientRetry(() => client.getProject(projectId));
+    if (remoteProject.scenes.length === 0) {
+      throw new CliError(
+        "invalid_arguments",
+        "Project has no storyboard scenes on Gateway. Run `desk plan` first.",
+      );
+    }
+    const targetRemoteScene = remoteProject.scenes.find((s) => s.id === sceneId);
+    if (!targetRemoteScene) {
+      throw new CliError(
+        "unknown_scene",
+        `Scene '${sceneId}' does not exist in project storyboard.`,
+      );
+    }
+
+    let resolvedAssetId: string;
+    let sourceFilePath: string | undefined;
+    if (fileArg) {
+      sourceFilePath = path.resolve(fileArg);
+      const uploaded = await uploadDeduplicatedProjectImage({
+        workspaceDir,
+        client,
+        projectId,
+        filePath: sourceFilePath,
+        kind: "image",
+        sourceLabel: path.basename(sourceFilePath),
+      });
+      resolvedAssetId = uploaded.asset.id;
+    } else {
+      resolvedAssetId = assetId!;
+    }
+
+    const localScene = manifest.scenes.find((s) => s.id === sceneId);
+    const prevAssetId =
+      nodeArg === "start"
+        ? (targetRemoteScene.start_frame?.asset_id ?? localScene?.startAssetId ?? null)
+        : (targetRemoteScene.end_frame?.asset_id ?? localScene?.endAssetId ?? null);
+
+    const storyboardScenes: StoryboardScene[] = remoteProject.scenes.map((s) => ({
+      id: s.id,
+      name: s.name,
+      role: s.role,
+      duration_seconds: s.duration_seconds,
+      ...(s.editorial_trim_notes !== undefined ? { editorial_trim_notes: s.editorial_trim_notes } : {}),
+      start_prompt: s.start_prompt,
+      end_prompt: s.end_prompt,
+      video_prompt: s.video_prompt,
+      ...(s.scale_anchor_desc !== undefined ? { scale_anchor_desc: s.scale_anchor_desc } : {}),
+      ...(s.screen_direction !== undefined ? { screen_direction: s.screen_direction } : {}),
+      ...(s.state_change !== undefined ? { state_change: s.state_change } : {}),
+      ...(Array.isArray(s.reference_asset_ids) ? { reference_asset_ids: s.reference_asset_ids } : {}),
+      ...(s.id === sceneId
+        ? nodeArg === "start"
+          ? { start_asset_id: resolvedAssetId }
+          : { end_asset_id: resolvedAssetId }
+        : {}),
+    }));
+
+    const totalDurationSeconds = storyboardScenes.reduce((acc, s) => acc + s.duration_seconds, 0);
+    const response = await withTransientRetry(() =>
+      client.putStoryboard(projectId, {
+        expected_revision: remoteProject.state_revision,
+        topic: remoteProject.topic ?? manifest.brief.topic,
+        category: "animated-short",
+        total_duration_seconds: totalDurationSeconds,
+        dependency_explanation:
+          manifest.brief.summary || remoteProject.topic || manifest.brief.title,
+        scenes: storyboardScenes,
+      }),
+    );
+
+    await reconcileStoryboard(workspaceDir, response);
+    const { relativePath } = await materializeVerifiedNodeAsset({
+      workspaceDir,
+      client,
+      projectId,
+      assetId: resolvedAssetId,
+      sceneId,
+      nodeType: nodeArg,
+      sourceFilePath,
+    });
+
+    const replaced = Boolean(prevAssetId && prevAssetId !== resolvedAssetId);
+    const idempotentSame = prevAssetId === resolvedAssetId;
+    const resetNodes = replaced ? downstreamNodesToReset(manifest.brief.studioType, nodeArg) : [];
+    const staleDownstream = idempotentSame
+      ? []
+      : downstreamNodesToReset(manifest.brief.studioType, nodeArg);
+    const resetNodeSet = new Set<NodeType>(resetNodes);
+    const staleNodeSet = new Set<NodeType>(staleDownstream);
+    const now = new Date().toISOString();
+
+    await updateManifest(workspaceDir, (current) => {
+      const nextJobs = { ...current.jobs };
+      for (const [id, existingJob] of Object.entries(nextJobs)) {
+        if (existingJob.sceneId !== sceneId) continue;
+        if (existingJob.nodeType === nodeArg || staleNodeSet.has(existingJob.nodeType)) {
+          nextJobs[id] = {
+            ...existingJob,
+            stale: true,
+            ...(existingJob.status === "running" || existingJob.status === "queued"
+              ? { status: "cancelled" as const, completedAt: now, updatedAt: now }
+              : {}),
+          };
+        }
+      }
+
+      const nextScenes = current.scenes.map((curScene) => {
+        if (curScene.id !== sceneId) return curScene;
+        const updatedScene: ManifestScene = { ...curScene };
+        if (nodeArg === "start") {
+          updatedScene.startImagePath = relativePath;
+          updatedScene.startAssetId = resolvedAssetId;
+          delete updatedScene.startSelectedJobId;
+          delete updatedScene.startSelectedRoundJobIds;
+        } else {
+          updatedScene.endImagePath = relativePath;
+          updatedScene.endAssetId = resolvedAssetId;
+          delete updatedScene.endSelectedJobId;
+          delete updatedScene.endSelectedRoundJobIds;
+        }
+        if (resetNodeSet.has("end")) {
+          delete updatedScene.endImagePath;
+          delete updatedScene.endAssetId;
+          delete updatedScene.endSelectedJobId;
+          delete updatedScene.endSelectedRoundJobIds;
+        }
+        if (resetNodeSet.has("video")) {
+          delete updatedScene.videoPath;
+          delete updatedScene.videoAssetId;
+          delete updatedScene.videoSelectedJobId;
+          delete updatedScene.videoSelectedRoundJobIds;
+        }
+        return updatedScene;
+      });
+
+      return { ...current, jobs: nextJobs, scenes: nextScenes };
+    });
+
+    const caps = await withTransientRetry(() => client.getCapabilities()).catch(() => undefined);
+    const requiredNodes = caps ? getRequiredNodes(caps) : (["start", "end", "video"] as NodeType[]);
+    await syncSceneStatuses(workspaceDir, requiredNodes);
+
+    return {
+      mode: "attach",
+      sceneId,
+      nodeType: nodeArg,
+      assetId: resolvedAssetId,
+      path: relativePath,
+      replaced,
+      resetNodes,
+      stateRevision: response.state_revision,
+      storyboardRevision: response.storyboard_revision,
+    };
+  }
+
   if (!jobId || (!reject && !assetId)) {
     throw new CliError("invalid_arguments", "Select a job and asset from frameCandidates using --job and --asset (or pass --reject to reject candidates).");
   }

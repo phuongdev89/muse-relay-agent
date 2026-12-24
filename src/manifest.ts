@@ -444,12 +444,15 @@ function mergeProjectSnapshot(manifest: ProjectManifest, project: GatewayProject
             stateChange: scene.state_change,
             referenceAssetIds: scene.reference_asset_ids ?? prev?.referenceAssetIds ?? [],
             startImagePath: prev?.startImagePath,
+            ...(prev?.startAssetId ? { startAssetId: prev.startAssetId } : {}),
             ...(prev?.startSelectedJobId ? { startSelectedJobId: prev.startSelectedJobId } : {}),
             ...(prev?.startSelectedRoundJobIds ? { startSelectedRoundJobIds: prev.startSelectedRoundJobIds } : {}),
             endImagePath: prev?.endImagePath,
+            ...(prev?.endAssetId ? { endAssetId: prev.endAssetId } : {}),
             ...(prev?.endSelectedJobId ? { endSelectedJobId: prev.endSelectedJobId } : {}),
             ...(prev?.endSelectedRoundJobIds ? { endSelectedRoundJobIds: prev.endSelectedRoundJobIds } : {}),
             videoPath: prev?.videoPath,
+            ...(prev?.videoAssetId ? { videoAssetId: prev.videoAssetId } : {}),
             ...(prev?.videoSelectedJobId ? { videoSelectedJobId: prev.videoSelectedJobId } : {}),
             ...(prev?.videoSelectedRoundJobIds ? { videoSelectedRoundJobIds: prev.videoSelectedRoundJobIds } : {}),
             ...(prev?.imageCount !== undefined ? { imageCount: prev.imageCount } : {}),
@@ -518,6 +521,54 @@ export async function reconcileStoryboard(
 
   const scenes: ManifestScene[] = storyboard.scenes.map((scene, idx) => {
     const prev = existingById.get(scene.id);
+    const startCleared =
+      scene.start_frame !== undefined &&
+      !scene.start_frame?.asset_id &&
+      !scene.start_frame?.file_path;
+    const endCleared =
+      scene.end_frame !== undefined &&
+      !scene.end_frame?.asset_id &&
+      !scene.end_frame?.file_path;
+    const videoCleared =
+      scene.video !== undefined &&
+      !scene.video?.asset_id &&
+      !scene.video?.file_path;
+    const startAssetId =
+      scene.start_frame !== undefined
+        ? (scene.start_frame?.asset_id ?? undefined)
+        : prev?.startAssetId;
+    const endAssetId =
+      scene.end_frame !== undefined
+        ? (scene.end_frame?.asset_id ?? undefined)
+        : prev?.endAssetId;
+    const videoAssetId =
+      scene.video !== undefined
+        ? (scene.video?.asset_id ?? undefined)
+        : prev?.videoAssetId;
+    const startSelectedJobId = startCleared
+      ? undefined
+      : scene.start_frame?.selected_job_id ??
+        (startAssetId && startAssetId === prev?.startAssetId ? prev?.startSelectedJobId : undefined);
+    const startSelectedRoundJobIds = startCleared
+      ? undefined
+      : scene.start_frame?.selected_round_job_ids ??
+        (startAssetId && startAssetId === prev?.startAssetId ? prev?.startSelectedRoundJobIds : undefined);
+    const endSelectedJobId = endCleared
+      ? undefined
+      : scene.end_frame?.selected_job_id ??
+        (endAssetId && endAssetId === prev?.endAssetId ? prev?.endSelectedJobId : undefined);
+    const endSelectedRoundJobIds = endCleared
+      ? undefined
+      : scene.end_frame?.selected_round_job_ids ??
+        (endAssetId && endAssetId === prev?.endAssetId ? prev?.endSelectedRoundJobIds : undefined);
+    const videoSelectedJobId = videoCleared
+      ? undefined
+      : scene.video?.selected_job_id ??
+        (videoAssetId && videoAssetId === prev?.videoAssetId ? prev?.videoSelectedJobId : undefined);
+    const videoSelectedRoundJobIds = videoCleared
+      ? undefined
+      : scene.video?.selected_round_job_ids ??
+        (videoAssetId && videoAssetId === prev?.videoAssetId ? prev?.videoSelectedRoundJobIds : undefined);
     return {
       id: scene.id,
       index: idx,
@@ -533,15 +584,18 @@ export async function reconcileStoryboard(
       ...(scene.requires_external_first_last_frame ? { requiresExternalFirstLastFrame: true } : {}),
       ...(scene.external_service_note ? { externalServiceNote: scene.external_service_note } : {}),
       referenceAssetIds: scene.reference_asset_ids ?? prev?.referenceAssetIds ?? [],
-      startImagePath: prev?.startImagePath,
-      ...(prev?.startSelectedJobId ? { startSelectedJobId: prev.startSelectedJobId } : {}),
-      ...(prev?.startSelectedRoundJobIds ? { startSelectedRoundJobIds: prev.startSelectedRoundJobIds } : {}),
-      endImagePath: prev?.endImagePath,
-      ...(prev?.endSelectedJobId ? { endSelectedJobId: prev.endSelectedJobId } : {}),
-      ...(prev?.endSelectedRoundJobIds ? { endSelectedRoundJobIds: prev.endSelectedRoundJobIds } : {}),
-      videoPath: prev?.videoPath,
-      ...(prev?.videoSelectedJobId ? { videoSelectedJobId: prev.videoSelectedJobId } : {}),
-      ...(prev?.videoSelectedRoundJobIds ? { videoSelectedRoundJobIds: prev.videoSelectedRoundJobIds } : {}),
+      startImagePath: startCleared ? undefined : prev?.startImagePath,
+      ...(startAssetId ? { startAssetId } : {}),
+      ...(startSelectedJobId ? { startSelectedJobId } : {}),
+      ...(startSelectedRoundJobIds ? { startSelectedRoundJobIds } : {}),
+      endImagePath: endCleared ? undefined : prev?.endImagePath,
+      ...(endAssetId ? { endAssetId } : {}),
+      ...(endSelectedJobId ? { endSelectedJobId } : {}),
+      ...(endSelectedRoundJobIds ? { endSelectedRoundJobIds } : {}),
+      videoPath: videoCleared ? undefined : prev?.videoPath,
+      ...(videoAssetId ? { videoAssetId } : {}),
+      ...(videoSelectedJobId ? { videoSelectedJobId } : {}),
+      ...(videoSelectedRoundJobIds ? { videoSelectedRoundJobIds } : {}),
       ...(prev?.imageCount !== undefined ? { imageCount: prev.imageCount } : {}),
       ...(prev?.videoCount !== undefined ? { videoCount: prev.videoCount } : {}),
       status: prev?.status ?? "planned",

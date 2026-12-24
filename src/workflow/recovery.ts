@@ -20,7 +20,10 @@ import type {
   PendingIntent,
   ProjectManifest,
 } from "../types.js";
-import { downloadVerifyAndRegisterAsset } from "./mediaVerify.js";
+import {
+  downloadVerifyAndRegisterAsset,
+  materializeVerifiedNodeAsset,
+} from "./mediaVerify.js";
 import {
   dispatchAndPollSceneJobs,
   dispatchSingleNodeJob,
@@ -72,6 +75,8 @@ export async function syncProjectSnapshot(
 
   const projectId = manifest.projectId;
   const project = await withTransientRetry(() => client.getProject(projectId));
+  const beforeSyncManifest = await readManifest(workspaceDir);
+  const beforeSyncById = new Map(beforeSyncManifest.scenes.map((s) => [s.id, s]));
   manifest = await reconcileProjectSnapshot(workspaceDir, project);
 
   // If storyboard revision or group_id advanced on Relay while intents were pending, commit them
@@ -141,9 +146,16 @@ export async function syncProjectSnapshot(
       nodeType: "start" as const,
       getRemote: (s: (typeof project.scenes)[number]) => s.start_frame,
       getPath: (s: ProjectManifest["scenes"][number]) => s.startImagePath,
-      applyPath: (s: ProjectManifest["scenes"][number], p: string | undefined, ref?: NonNullable<(typeof project.scenes)[number]["start_frame"]>) => ({
+      getAssetId: (s: ProjectManifest["scenes"][number]) => s.startAssetId,
+      applyPath: (
+        s: ProjectManifest["scenes"][number],
+        p: string | undefined,
+        assetId: string | undefined,
+        ref?: NonNullable<(typeof project.scenes)[number]["start_frame"]>,
+      ) => ({
         ...s,
         startImagePath: p,
+        ...(p && assetId ? { startAssetId: assetId } : { startAssetId: undefined }),
         ...(p && ref?.selected_job_id ? { startSelectedJobId: ref.selected_job_id } : {}),
         ...(p && ref?.selected_round_job_ids ? { startSelectedRoundJobIds: ref.selected_round_job_ids } : {}),
         ...(!p ? { startSelectedJobId: undefined, startSelectedRoundJobIds: undefined } : {}),
@@ -153,9 +165,16 @@ export async function syncProjectSnapshot(
       nodeType: "end" as const,
       getRemote: (s: (typeof project.scenes)[number]) => s.end_frame,
       getPath: (s: ProjectManifest["scenes"][number]) => s.endImagePath,
-      applyPath: (s: ProjectManifest["scenes"][number], p: string | undefined, ref?: NonNullable<(typeof project.scenes)[number]["end_frame"]>) => ({
+      getAssetId: (s: ProjectManifest["scenes"][number]) => s.endAssetId,
+      applyPath: (
+        s: ProjectManifest["scenes"][number],
+        p: string | undefined,
+        assetId: string | undefined,
+        ref?: NonNullable<(typeof project.scenes)[number]["end_frame"]>,
+      ) => ({
         ...s,
         endImagePath: p,
+        ...(p && assetId ? { endAssetId: assetId } : { endAssetId: undefined }),
         ...(p && ref?.selected_job_id ? { endSelectedJobId: ref.selected_job_id } : {}),
         ...(p && ref?.selected_round_job_ids ? { endSelectedRoundJobIds: ref.selected_round_job_ids } : {}),
         ...(!p ? { endSelectedJobId: undefined, endSelectedRoundJobIds: undefined } : {}),
@@ -165,9 +184,16 @@ export async function syncProjectSnapshot(
       nodeType: "video" as const,
       getRemote: (s: (typeof project.scenes)[number]) => s.video,
       getPath: (s: ProjectManifest["scenes"][number]) => s.videoPath,
-      applyPath: (s: ProjectManifest["scenes"][number], p: string | undefined, ref?: NonNullable<(typeof project.scenes)[number]["video"]>) => ({
+      getAssetId: (s: ProjectManifest["scenes"][number]) => s.videoAssetId,
+      applyPath: (
+        s: ProjectManifest["scenes"][number],
+        p: string | undefined,
+        assetId: string | undefined,
+        ref?: NonNullable<(typeof project.scenes)[number]["video"]>,
+      ) => ({
         ...s,
         videoPath: p,
+        ...(p && assetId ? { videoAssetId: assetId } : { videoAssetId: undefined }),
         ...(p && ref?.selected_job_id ? { videoSelectedJobId: ref.selected_job_id } : {}),
         ...(p && ref?.selected_round_job_ids ? { videoSelectedRoundJobIds: ref.selected_round_job_ids } : {}),
         ...(!p ? { videoSelectedJobId: undefined, videoSelectedRoundJobIds: undefined } : {}),
@@ -176,7 +202,14 @@ export async function syncProjectSnapshot(
   ];
 
   manifest = await readManifest(workspaceDir);
-  const nodePathUpdates = new Map<string, { path: string | undefined; remoteRef?: { selected_job_id?: string | null; selected_round_job_ids?: string[] } }>();
+  const nodePathUpdates = new Map<
+    string,
+    {
+      path: string | undefined;
+      assetId: string | undefined;
+      remoteRef?: { selected_job_id?: string | null; selected_round_job_ids?: string[] };
+    }
+  >();
   const staleNodes = new Map<string, string | null | undefined>();
 
   for (const scene of project.scenes) {
@@ -204,12 +237,26 @@ export async function syncProjectSnapshot(
       }
 
       const updateKey = `${scene.id}:${cfg.nodeType}`;
+      const beforeScene = beforeSyncById.get(scene.id);
+      const mScene = manifest.scenes.find((s) => s.id === scene.id);
+      const prevLocalPath = beforeScene ? cfg.getPath(beforeScene) : undefined;
+      const prevLocalAssetId = beforeScene ? cfg.getAssetId(beforeScene) : undefined;
+      const currentLocalPath = mScene ? cfg.getPath(mScene) : undefined;
+      const currentLocalAssetId = mScene ? cfg.getAssetId(mScene) : undefined;
+      const canonicalPrefix = `assets/${scene.id}/${cfg.nodeType}.`;
+
       if (targetAssetId) {
-        if (
+        const needsMaterialize =
           options.downloadSucceededAssets !== false &&
-          !manifest.assets[targetAssetId]?.verified
-        ) {
-          const { relativePath } = await downloadVerifyAndRegisterAsset({
+          (!manifest.assets[targetAssetId]?.verified ||
+            !currentLocalPath ||
+            !currentLocalPath.startsWith(canonicalPrefix) ||
+            currentLocalAssetId !== targetAssetId);
+
+        let resolvedPath = currentLocalPath;
+        if (needsMaterialize) {
+          const hadAssetBefore = Boolean(manifest.assets[targetAssetId]?.verified);
+          const { relativePath } = await materializeVerifiedNodeAsset({
             workspaceDir,
             client,
             projectId,
@@ -219,29 +266,44 @@ export async function syncProjectSnapshot(
             nodeType: cfg.nodeType,
             remoteAsset: targetAsset,
           });
-          assetsDownloaded.push(relativePath);
-          manifest = await readManifest(workspaceDir);
-          if (remoteRef?.selected_job_id) {
-            nodePathUpdates.set(updateKey, { path: relativePath, remoteRef });
+          if (!hadAssetBefore) {
+            assetsDownloaded.push(relativePath);
           }
+          manifest = await readManifest(workspaceDir);
+          resolvedPath = relativePath;
         } else {
           const verifiedAsset = manifest.assets[targetAssetId];
-          if (verifiedAsset?.verified) {
-            const expectedPath = verifiedAsset.relativePath;
-            const mScene = manifest.scenes.find((s) => s.id === scene.id);
-            if (mScene && cfg.getPath(mScene) !== expectedPath) {
-              nodePathUpdates.set(updateKey, { path: expectedPath, remoteRef });
-              if (cfg.getPath(mScene) !== undefined) {
-                staleNodes.set(updateKey, remoteRef?.selected_job_id);
-              }
-            }
+          if (verifiedAsset?.verified && verifiedAsset.relativePath.startsWith(canonicalPrefix)) {
+            resolvedPath = verifiedAsset.relativePath;
+          }
+        }
+
+        if (
+          mScene &&
+          resolvedPath &&
+          (prevLocalPath !== resolvedPath ||
+            prevLocalAssetId !== targetAssetId ||
+            currentLocalPath !== resolvedPath ||
+            currentLocalAssetId !== targetAssetId)
+        ) {
+          nodePathUpdates.set(updateKey, { path: resolvedPath, assetId: targetAssetId, remoteRef });
+          if (
+            prevLocalPath !== undefined &&
+            (prevLocalPath !== resolvedPath || (prevLocalAssetId && prevLocalAssetId !== targetAssetId))
+          ) {
+            staleNodes.set(updateKey, remoteRef?.selected_job_id);
           }
         }
       } else if (!canonicalAssetId && !canonicalFilePath) {
         // Gateway explicitly cleared/reset this node (e.g. Canvas unselect or downstream invalidation)
-        const mScene = manifest.scenes.find((s) => s.id === scene.id);
-        if (mScene && cfg.getPath(mScene) !== undefined) {
-          nodePathUpdates.set(updateKey, { path: undefined, remoteRef });
+        if (
+          mScene &&
+          (prevLocalPath !== undefined ||
+            prevLocalAssetId !== undefined ||
+            currentLocalPath !== undefined ||
+            currentLocalAssetId !== undefined)
+        ) {
+          nodePathUpdates.set(updateKey, { path: undefined, assetId: undefined, remoteRef });
           staleNodes.set(updateKey, null);
         }
       }
@@ -265,7 +327,7 @@ export async function syncProjectSnapshot(
         for (const cfg of canonicalNodeConfigs) {
           const upd = nodePathUpdates.get(`${s.id}:${cfg.nodeType}`);
           if (upd) {
-            updatedScene = cfg.applyPath(updatedScene, upd.path, upd.remoteRef);
+            updatedScene = cfg.applyPath(updatedScene, upd.path, upd.assetId, upd.remoteRef);
           }
         }
         return updatedScene;

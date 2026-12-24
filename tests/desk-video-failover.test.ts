@@ -891,6 +891,38 @@ test("orchestrator auto-fixes fixable invalid_input once and stops on unfixable 
           headers: { "content-type": "application/json" },
         });
       }
+      if (method === "PATCH" && pathname.endsWith("/projects/proj-fix-1/scenes/scene-1")) {
+        const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        const nextRefs = Array.isArray(body.reference_asset_ids)
+          ? (body.reference_asset_ids as string[])
+          : ["start-id", "extra-id"];
+        projectPayload.state_revision += 1;
+        projectPayload.state.storyboard.scenes[0]!.referenceAssetIds = nextRefs;
+        projectPayload.state.scenes[0]!.plan.referenceAssetIds = nextRefs;
+        return new Response(
+          JSON.stringify({
+            project_id: "proj-fix-1",
+            project: projectPayload,
+            scene_id: "scene-1",
+            scene: {
+              id: "scene-1",
+              name: "Scene 1",
+              role: "hook",
+              duration_seconds: 8,
+              start_prompt: "Start",
+              end_prompt: "End",
+              video_prompt: "Video",
+              reference_asset_ids: nextRefs,
+            },
+            state_revision: projectPayload.state_revision,
+            storyboard_revision: 1,
+            total_duration_seconds: 8,
+            changed_fields: ["reference_asset_ids"],
+            nodes_to_retry: [],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
       if (method === "POST" && pathname.endsWith("/projects/proj-fix-1/jobs")) {
         const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
         createBodies.push(body);

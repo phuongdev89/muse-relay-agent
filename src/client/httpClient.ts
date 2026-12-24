@@ -146,6 +146,8 @@ interface RelayScene {
   requiresExternalFirstLastFrame?: boolean;
   externalServiceNote?: string;
   referenceAssetIds?: string[];
+  startAssetId?: string;
+  endAssetId?: string;
   startFrame?: {
     prompt?: string;
     selected?: {
@@ -1791,6 +1793,8 @@ function mapStoryboardSceneToRelay(scene: StoryboardScene): RelayScene {
     ...(Array.isArray(scene.reference_asset_ids)
       ? { referenceAssetIds: scene.reference_asset_ids }
       : {}),
+    ...(scene.start_asset_id !== undefined ? { start_asset_id: scene.start_asset_id } : {}),
+    ...(scene.end_asset_id !== undefined ? { end_asset_id: scene.end_asset_id } : {}),
   };
 }
 

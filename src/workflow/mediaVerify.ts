@@ -4,10 +4,14 @@ import { mkdir, open, readFile, rename, unlink } from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
 import type { DeskGatewayClient } from "../client/types.js";
+import { CliError } from "../commands/context.js";
 import {
+  deterministicIdempotencyKey,
   readManifest,
+  recordIntent,
   registerVerifiedAsset,
   resolveWorkspacePath,
+  updateIntentStatus,
 } from "../manifest.js";
 import type {
   AssetKind,
@@ -15,7 +19,11 @@ import type {
   NodeType,
   ProjectManifest,
 } from "../types.js";
-import { withTransientRetry } from "./payloads.js";
+import {
+  intentStatusForError,
+  listAllAssets,
+  withTransientRetry,
+} from "./payloads.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -189,6 +197,175 @@ export interface DownloadVerifyRegisterOptions {
   candidate?: boolean;
 }
 
+export interface MaterializeNodeAssetOptions {
+  workspaceDir: string;
+  client: DeskGatewayClient;
+  projectId: string;
+  assetId: string;
+  sceneId: string;
+  nodeType: NodeType;
+  jobId?: string | null;
+  sourceFilePath?: string;
+  remoteAsset?: GatewayAsset;
+}
+
+async function writeVerifiedMediaFile(options: {
+  workspaceDir: string;
+  relPath: string;
+  ext: string;
+  data: Buffer;
+  contentType: string;
+  expectedSha256?: string;
+}): Promise<void> {
+  const { workspaceDir, relPath, ext, data, contentType, expectedSha256 } = options;
+  const finalAbs = resolveWorkspacePath(workspaceDir, relPath);
+  const assetsRoot = resolveWorkspacePath(workspaceDir, "assets");
+  const tmpAbs = path.join(assetsRoot, `.tmp-${randomUUID()}${ext}`);
+
+  await mkdir(assetsRoot, { recursive: true });
+  await mkdir(path.dirname(finalAbs), { recursive: true });
+
+  let handle: Awaited<ReturnType<typeof open>> | null = null;
+  try {
+    handle = await open(tmpAbs, "w", 0o644);
+    await handle.writeFile(data);
+    await handle.sync();
+    await handle.close();
+    handle = null;
+
+    await verifyMediaFile(tmpAbs, contentType, expectedSha256);
+    await rename(tmpAbs, finalAbs);
+  } catch (err) {
+    if (handle) {
+      await handle.close().catch(() => undefined);
+    }
+    await unlink(tmpAbs).catch(() => undefined);
+    throw err;
+  }
+}
+
+/**
+ * Materializes an already-uploaded/approved Gateway asset into the canonical
+ * scene node path `assets/<sceneId>/<nodeType>.<ext>` using local bytes when
+ * available (e.g., `refs/` or `--file`) or downloading from Gateway otherwise,
+ * without overwriting an existing `kind: "reference"` or sibling scene entry.
+ */
+export async function materializeVerifiedNodeAsset(
+  options: MaterializeNodeAssetOptions,
+): Promise<{ manifest: ProjectManifest; relativePath: string }> {
+  const { workspaceDir, client, projectId, assetId, sceneId, nodeType, jobId, sourceFilePath } = options;
+  const existingManifest = await readManifest(workspaceDir);
+  const existingAsset = existingManifest.assets[assetId];
+  const canonicalPrefix = `assets/${sceneId}/${nodeType}.`;
+
+  if (existingAsset?.verified && existingAsset.relativePath.startsWith(canonicalPrefix)) {
+    try {
+      const existingAbs = resolveWorkspacePath(workspaceDir, existingAsset.relativePath);
+      await verifyMediaFile(existingAbs, existingAsset.contentType, existingAsset.sha256);
+      return { manifest: existingManifest, relativePath: existingAsset.relativePath };
+    } catch {
+      // Missing or corrupted canonical file — re-materialize below.
+    }
+  }
+
+  let data: Buffer | null = null;
+  let contentType = existingAsset?.contentType ?? options.remoteAsset?.content_type ?? "";
+  let filename = options.remoteAsset?.filename;
+  let kind: AssetKind = existingAsset?.kind ?? options.remoteAsset?.kind ?? (nodeType === "video" ? "video" : "image");
+  let expectedSha256 = options.remoteAsset?.sha256 || existingAsset?.sha256 || undefined;
+
+  if (sourceFilePath) {
+    try {
+      const bytes = await readFile(sourceFilePath);
+      const extFromSource = path.extname(sourceFilePath).toLowerCase();
+      if (!contentType) {
+        contentType =
+          extFromSource === ".jpg" || extFromSource === ".jpeg"
+            ? "image/jpeg"
+            : extFromSource === ".webp"
+              ? "image/webp"
+              : extFromSource === ".mp4"
+                ? "video/mp4"
+                : "image/png";
+      }
+      filename = filename ?? path.basename(sourceFilePath);
+      const digest = createHash("sha256").update(bytes).digest("hex");
+      if (!expectedSha256 || digest === expectedSha256) {
+        data = bytes;
+        expectedSha256 = expectedSha256 ?? digest;
+      }
+    } catch {
+      data = null;
+    }
+  }
+
+  if (!data && existingAsset?.verified) {
+    try {
+      const existingAbs = resolveWorkspacePath(workspaceDir, existingAsset.relativePath);
+      const checked = await verifyMediaFile(existingAbs, existingAsset.contentType, existingAsset.sha256);
+      data = await readFile(existingAbs);
+      expectedSha256 = expectedSha256 ?? checked.sha256;
+      filename = filename ?? path.basename(existingAsset.relativePath);
+    } catch {
+      data = null;
+    }
+  }
+
+  let assetMeta = options.remoteAsset;
+  if (!data) {
+    assetMeta = assetMeta ?? (await withTransientRetry(() => client.getAsset(projectId, assetId)));
+    const downloaded = await withTransientRetry(() => client.downloadAssetContent(projectId, assetId));
+    data = downloaded.data;
+    contentType =
+      downloaded.contentType && downloaded.contentType !== "application/octet-stream"
+        ? downloaded.contentType
+        : assetMeta.content_type || downloaded.contentType;
+    filename = downloaded.filename ?? assetMeta.filename;
+    kind = existingAsset?.kind ?? assetMeta.kind;
+    expectedSha256 = downloaded.sha256 || assetMeta.sha256 || expectedSha256;
+  } else if (!contentType) {
+    assetMeta = assetMeta ?? (await withTransientRetry(() => client.getAsset(projectId, assetId)));
+    contentType = assetMeta.content_type;
+    filename = filename ?? assetMeta.filename;
+    kind = existingAsset?.kind ?? assetMeta.kind;
+  }
+
+  const ext = inferExtension(contentType, filename, kind);
+  const relPath = `assets/${sceneId}/${nodeType}${ext}`;
+
+  await writeVerifiedMediaFile({
+    workspaceDir,
+    relPath,
+    ext,
+    data,
+    contentType,
+    expectedSha256,
+  });
+
+  const shouldPreserveExistingEntry = Boolean(
+    existingAsset?.verified &&
+      (existingAsset.kind === "reference" ||
+        (existingAsset.sceneId && existingAsset.sceneId !== sceneId)),
+  );
+  if (shouldPreserveExistingEntry) {
+    return { manifest: existingManifest, relativePath: relPath };
+  }
+
+  const manifest = await registerVerifiedAsset(workspaceDir, {
+    assetId,
+    projectId,
+    sceneId,
+    jobId: jobId ?? existingAsset?.jobId ?? null,
+    kind,
+    nodeType,
+    relativePath: relPath,
+    contentType,
+    expectedSha256,
+    downloadedAt: new Date().toISOString(),
+  });
+  return { manifest, relativePath: relPath };
+}
+
 /**
  * Downloads an asset into `assets/.tmp-<uuid>` inside the workspace, verifies
  * non-empty size, SHA-256, and media format, atomically renames to
@@ -236,33 +413,15 @@ export async function downloadVerifyAndRegisterAsset(
         ? `assets/${sceneId}/${assetId}${ext}`
         : `assets/${assetId}${ext}`;
 
-  const finalAbs = resolveWorkspacePath(workspaceDir, relPath);
-  const assetsRoot = resolveWorkspacePath(workspaceDir, "assets");
-  const tmpAbs = path.join(assetsRoot, `.tmp-${randomUUID()}${ext}`);
-
-  await mkdir(assetsRoot, { recursive: true });
-  await mkdir(path.dirname(finalAbs), { recursive: true });
-
   const expectedSha256 = downloaded.sha256 || assetMeta.sha256 || undefined;
-
-  let handle: Awaited<ReturnType<typeof open>> | null = null;
-  try {
-    handle = await open(tmpAbs, "w", 0o644);
-    await handle.writeFile(downloaded.data);
-    await handle.sync();
-    await handle.close();
-    handle = null;
-
-    await verifyMediaFile(tmpAbs, contentType, expectedSha256);
-
-    await rename(tmpAbs, finalAbs);
-  } catch (err) {
-    if (handle) {
-      await handle.close().catch(() => undefined);
-    }
-    await unlink(tmpAbs).catch(() => undefined);
-    throw err;
-  }
+  await writeVerifiedMediaFile({
+    workspaceDir,
+    relPath,
+    ext,
+    data: downloaded.data,
+    contentType,
+    expectedSha256,
+  });
 
   const manifest = await registerVerifiedAsset(workspaceDir, {
     assetId,
@@ -279,4 +438,212 @@ export async function downloadVerifyAndRegisterAsset(
   });
 
   return { manifest, relativePath: relPath };
+}
+
+const IMAGE_UPLOAD_MIME_BY_EXT: Record<string, string> = {
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".webp": "image/webp",
+  ".gif": "image/gif",
+  ".bmp": "image/bmp",
+  ".tiff": "image/tiff",
+  ".avif": "image/avif",
+  ".heic": "image/heic",
+  ".heif": "image/heif",
+};
+
+export interface UploadDeduplicatedImageOptions {
+  workspaceDir: string;
+  client: DeskGatewayClient;
+  projectId: string;
+  filePath: string;
+  kind?: "reference" | "image";
+  verifyMedia?: boolean;
+  registerRelPath?: string;
+  sourceLabel?: string;
+  remoteAssetsCache?: GatewayAsset[];
+  uploadedBySha?: Map<string, GatewayAsset>;
+}
+
+/**
+ * Verifies a local raster image, deduplicates against local/remote project assets
+ * by SHA-256, and uploads it to Gateway when not yet present.
+ */
+export async function uploadDeduplicatedProjectImage(
+  options: UploadDeduplicatedImageOptions,
+): Promise<{ asset: GatewayAsset; sha256: string; deduplicated: boolean }> {
+  const {
+    workspaceDir,
+    client,
+    projectId,
+    filePath,
+    kind = "image",
+    verifyMedia = true,
+    registerRelPath,
+    sourceLabel,
+    uploadedBySha,
+  } = options;
+  const absPath = path.isAbsolute(filePath)
+    ? filePath
+    : resolveWorkspacePath(workspaceDir, filePath);
+  const ext = path.extname(absPath).toLowerCase();
+  const contentType = IMAGE_UPLOAD_MIME_BY_EXT[ext];
+  if (!contentType) {
+    throw new CliError(
+      "invalid_frame_asset",
+      `Unsupported image format '${ext || "(none)"}' for ${filePath}; expected a raster image.`,
+    );
+  }
+
+  let bytes: Buffer;
+  try {
+    bytes = await readFile(absPath);
+  } catch (err) {
+    throw new CliError(
+      "file_not_found",
+      `Image file could not be read: ${absPath}`,
+      undefined,
+    );
+  }
+
+  if (bytes.byteLength === 0) {
+    throw new CliError("invalid_frame_asset", `Image file is empty: ${absPath}`);
+  }
+  const sha256 = verifyMedia
+    ? (await verifyMediaFile(absPath, contentType)).sha256
+    : createHash("sha256").update(bytes).digest("hex");
+  const filename = path.basename(absPath);
+
+  const cachedBySha = uploadedBySha?.get(sha256);
+  if (cachedBySha) {
+    if (registerRelPath) {
+      await registerVerifiedAsset(workspaceDir, {
+        assetId: cachedBySha.id,
+        projectId,
+        sceneId: null,
+        jobId: null,
+        kind: "reference",
+        relativePath: registerRelPath,
+        contentType: cachedBySha.content_type,
+        expectedSha256: cachedBySha.sha256,
+        uploadedAt: cachedBySha.created_at,
+      });
+    }
+    return { asset: cachedBySha, sha256, deduplicated: true };
+  }
+
+  const manifest = await readManifest(workspaceDir);
+  const existingLocal = registerRelPath
+    ? Object.values(manifest.assets).find(
+        (a) =>
+          a.projectId === projectId &&
+          a.kind === "reference" &&
+          a.sha256 === sha256 &&
+          a.verified,
+      )
+    : undefined;
+  if (existingLocal) {
+    const remoteMatch = options.remoteAssetsCache?.find((a) => a.id === existingLocal.assetId);
+    if (remoteMatch) {
+      uploadedBySha?.set(sha256, remoteMatch);
+      return { asset: remoteMatch, sha256, deduplicated: true };
+    }
+    const localAsAsset: GatewayAsset = {
+      id: existingLocal.assetId,
+      project_id: projectId,
+      scene_id: existingLocal.sceneId,
+      job_id: existingLocal.jobId,
+      kind: existingLocal.kind,
+      filename,
+      content_type: existingLocal.contentType,
+      size_bytes: bytes.byteLength,
+      sha256,
+      is_export: false,
+      content_url: "",
+      created_at: existingLocal.uploadedAt ?? existingLocal.downloadedAt ?? new Date().toISOString(),
+    };
+    uploadedBySha?.set(sha256, localAsAsset);
+    return { asset: localAsAsset, sha256, deduplicated: true };
+  }
+
+  const remoteAssets =
+    options.remoteAssetsCache ??
+    (await listAllAssets(client, projectId));
+  const existingRemote = remoteAssets.find(
+    (a) =>
+      a.sha256 === sha256 &&
+      a.kind !== "export" &&
+      a.content_type.startsWith("image/"),
+  );
+  if (existingRemote) {
+    uploadedBySha?.set(sha256, existingRemote);
+    if (registerRelPath) {
+      await registerVerifiedAsset(workspaceDir, {
+        assetId: existingRemote.id,
+        projectId,
+        sceneId: null,
+        jobId: null,
+        kind: "reference",
+        relativePath: registerRelPath,
+        contentType: existingRemote.content_type,
+        expectedSha256: existingRemote.sha256,
+        uploadedAt: existingRemote.created_at,
+      });
+    }
+    return { asset: existingRemote, sha256, deduplicated: true };
+  }
+
+  const uploadPayload = {
+    kind,
+    filename,
+    content_type: contentType,
+    sha256,
+    content_base64: bytes.toString("base64"),
+    metadata: { source_path: sourceLabel ?? registerRelPath ?? filename },
+  };
+  const scope = kind === "reference" ? `ref-${projectId}` : `img-${projectId}`;
+  const idempotencyKey = deterministicIdempotencyKey(scope, {
+    filename,
+    sha256,
+  });
+
+  const { intent } = await recordIntent(workspaceDir, {
+    kind: "upload_asset",
+    idempotencyKey,
+    payload: { filename, sha256, kind },
+  });
+
+  try {
+    const uploaded = await withTransientRetry(() =>
+      client.uploadAsset(projectId, uploadPayload, idempotencyKey),
+    );
+    await updateIntentStatus(workspaceDir, intent.intentId, "committed", {
+      resolvedId: uploaded.id,
+    });
+    uploadedBySha?.set(sha256, uploaded);
+    options.remoteAssetsCache?.push(uploaded);
+    if (registerRelPath) {
+      await registerVerifiedAsset(workspaceDir, {
+        assetId: uploaded.id,
+        projectId,
+        sceneId: null,
+        jobId: null,
+        kind,
+        relativePath: registerRelPath,
+        contentType: uploaded.content_type,
+        expectedSha256: uploaded.sha256,
+        uploadedAt: uploaded.created_at,
+      });
+    }
+    return { asset: uploaded, sha256, deduplicated: false };
+  } catch (err) {
+    await updateIntentStatus(
+      workspaceDir,
+      intent.intentId,
+      intentStatusForError(err),
+      { error: (err as Error).message },
+    );
+    throw err;
+  }
 }
