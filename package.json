@@ -1,6 +1,6 @@
 {
   "name": "muse-relay-agent",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Local Desk agent client, workspace manager, and gateway contract for Muse Relay Studio",
   "type": "module",
   "engines": {

@@ -427,10 +427,9 @@ export async function dispatchAndPollSceneJobs(
               )?.assetId
             : undefined;
           const sceneKeyframes = findSceneKeyframeAssetIds(manifest, scene.id);
-          const ingredientsCap = manifest.orchestrator === "desk" ? 3 : 5;
-          const effectiveIngredientsMax = Math.min(
-            capabilities.video.max_reference_assets,
-            ingredientsCap,
+          const effectiveIngredientsMax = Math.max(
+            0,
+            Math.min(capabilities.video.max_reference_assets, 5),
           );
           if (
             startAssetId &&

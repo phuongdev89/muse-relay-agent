@@ -262,11 +262,10 @@ export function buildCreateJobPayload(
     }
   }
 
-  const ingredientsCap = manifest.orchestrator === "desk" ? 3 : 5;
   const effectiveMax = isVideo
     ? videoMode === "frames"
       ? (supportsVideoFrameReferences(capabilities) ? Math.min(maxRefs, 2) : 0)
-      : Math.min(maxRefs, ingredientsCap)
+      : Math.max(0, Math.min(maxRefs, 5))
     : maxRefs;
   if (isVideo && videoMode === "ingredients") {
     const startAsset = findVerifiedSceneAssetId(manifest, scene.id, scene.startImagePath);

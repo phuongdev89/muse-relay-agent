@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.1.2] - 2026-12-24
+
+- Đồng bộ giới hạn tham chiếu chế độ `ingredients` theo `capabilities.video.max_reference_assets` thực tế của Gateway (tối đa `5`, hoặc thấp hơn/`0` khi Gateway quảng bá mức thấp) tại `src/commands/attachAsset.ts`, `src/workflow/orchestrator.ts`, `src/workflow/payloads.ts` và `src/workflow/planner.ts`, bỏ trần cứng `3` dành riêng cho `orchestrator === "desk"` trong khi giữ nguyên trần `2` cho chế độ `frames` và quy tắc đặt `start` lên đầu danh sách tham chiếu.
+- Cập nhật `skills/muse-desk/references/cli-workflow.md` và bộ kiểm thử `tests/desk-ingredients-default.test.ts`, `tests/desk-qa-20s.test.ts` cho các mức `0`/`3`/`5` (gồm 4–5 tham chiếu).
+- Tăng phiên bản `muse-relay-agent` lên `0.1.2`.
+
 ## [Unreleased] - Lệnh `desk asset-node` cho Asset Node độc lập trên Canvas
 
 - Thêm `supports_asset_nodes` và CRUD `listAssetNodes` / `createAssetNode` / `updateAssetNode` / `deleteAssetNode` vào `DeskGatewayClient`, `HttpGatewayClient` và `MockGatewayAdapter`.

@@ -238,7 +238,7 @@ export async function planProject(
 
   const isIngredients = manifest.brief.studioType === "ingredients";
   const sceneRefLimit = isIngredients
-    ? Math.min(3, Math.max(0, capabilities.video.max_reference_assets))
+    ? Math.min(5, Math.max(0, capabilities.video.max_reference_assets))
     : Math.max(0, capabilities.video.max_reference_assets);
   const sceneRefIds = uploadedReferenceAssetIds.slice(0, sceneRefLimit);
 

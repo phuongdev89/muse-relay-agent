@@ -145,7 +145,7 @@ test("ingredients workflow never requires end node and never sends end-frame ass
   assert.deepEqual(payload.reference_asset_ids, ["start-id", "char-angle-1", "char-angle-2"]);
 });
 
-test("planProject in ingredients mode caps default scene refs at 3 and renders external first/last frame warning", async () => {
+test("planProject in ingredients mode uses gateway video.max_reference_assets (up to 5) and renders external first/last frame warning", async () => {
   const ws = await mkdtemp(path.join(os.tmpdir(), "desk-ing-plan-"));
   const statePath = path.join(ws, "mock-state.json");
   try {
@@ -192,9 +192,29 @@ test("planProject in ingredients mode caps default scene refs at 3 and renders e
     await reconcileProjectSnapshot(ws, remote);
 
     const planned = await planProject({ workspaceDir: ws, client });
-    assert.equal(planned.manifest.scenes[0]!.referenceAssetIds.length, 3);
+    assert.equal(planned.manifest.scenes[0]!.referenceAssetIds.length, 4);
     assert.equal(planned.manifest.scenes[0]!.endPrompt, "");
     assert.match(planned.manifest.scenes[0]!.videoPrompt, /end state:/i);
+
+    // Lower gateway cap (3) and zero cap (0) are respected in planProject
+    client.getCapabilities = async () => {
+      const caps = await origCaps();
+      return { ...caps, video: { ...caps.video, max_reference_assets: 3 } };
+    };
+    const plannedCap3 = await planProject({ workspaceDir: ws, client, force: true, confirmPrompt: true });
+    assert.equal(plannedCap3.manifest.scenes[0]!.referenceAssetIds.length, 3);
+
+    client.getCapabilities = async () => {
+      const caps = await origCaps();
+      return { ...caps, video: { ...caps.video, max_reference_assets: 0 } };
+    };
+    const plannedCap0 = await planProject({ workspaceDir: ws, client, force: true, confirmPrompt: true });
+    assert.equal(plannedCap0.manifest.scenes[0]!.referenceAssetIds.length, 0);
+
+    client.getCapabilities = async () => {
+      const caps = await origCaps();
+      return { ...caps, video: { ...caps.video, max_reference_assets: 5 } };
+    };
 
     const customScenesPath = path.join(ws, "custom-scenes.json");
     await writeFile(
@@ -216,7 +236,7 @@ test("planProject in ingredients mode caps default scene refs at 3 and renders e
       }),
     );
 
-    await planProject({ workspaceDir: ws, client, scenesFile: customScenesPath, force: true });
+    await planProject({ workspaceDir: ws, client, scenesFile: customScenesPath, force: true, confirmPrompt: true });
     const scriptMd = await readFile(path.join(ws, "storyboard/script.md"), "utf8");
     assert.match(scriptMd, /External First\/Last Frame Required/);
     assert.match(scriptMd, /dịch vụ ngoài/i);
@@ -225,7 +245,7 @@ test("planProject in ingredients mode caps default scene refs at 3 and renders e
   }
 });
 
-test("Desk ingredients payload caps start + 3 refs and excess custom/revised refs at 3 while non-desk provider keeps 5", async () => {
+test("Desk ingredients payload allows up to 5 refs (start + 4 refs) per gateway capability and enforces lower/zero caps", async () => {
   const ws = await mkdtemp(path.join(os.tmpdir(), "desk-ing-cap-"));
   const statePath = path.join(ws, "mock-state.json");
   try {
@@ -294,10 +314,20 @@ test("Desk ingredients payload caps start + 3 refs and excess custom/revised ref
     });
     assert.equal(revised.manifest.scenes[0]!.referenceAssetIds.length, 5);
 
-    // Desk payload boundary still enforces <= 3 (no start verified yet)
+    // Desk payload preserves up to 5 refs when gateway advertises max_reference_assets=5
     const deskNoStart = buildCreateJobPayload(revised.manifest, revised.manifest.scenes[0]!, "video", caps);
     assert.equal(deskNoStart.video_mode, "ingredients");
-    assert.deepEqual(deskNoStart.reference_asset_ids, uploadedIds.slice(0, 3));
+    assert.deepEqual(deskNoStart.reference_asset_ids, uploadedIds.slice(0, 5));
+
+    // Lower gateway cap (3) clamps Desk payload to 3
+    const caps3 = { ...caps, video: { ...caps.video, max_reference_assets: 3 } };
+    const deskCap3 = buildCreateJobPayload(revised.manifest, revised.manifest.scenes[0]!, "video", caps3);
+    assert.deepEqual(deskCap3.reference_asset_ids, uploadedIds.slice(0, 3));
+
+    // Zero gateway cap (0) clamps Desk payload to []/undefined when no start frame
+    const caps0 = { ...caps, video: { ...caps.video, max_reference_assets: 0 } };
+    const deskCap0 = buildCreateJobPayload(revised.manifest, revised.manifest.scenes[0]!, "video", caps0);
+    assert.deepEqual(deskCap0.reference_asset_ids ?? [], []);
 
     // Non-desk provider payload preserves general cap 5
     const managerNoStart = buildCreateJobPayload(
@@ -308,13 +338,13 @@ test("Desk ingredients payload caps start + 3 refs and excess custom/revised ref
     );
     assert.deepEqual(managerNoStart.reference_asset_ids, uploadedIds);
 
-    // Verified start image + 3 explicit identity refs -> Desk payload emits [start, r1, r2] (3 total, never 4)
+    // Verified start image + 4 explicit identity refs -> Desk payload emits [start, r1, r2, r3, r4] (5 total)
     const manifestWithStart: ProjectManifest = {
       ...revised.manifest,
       scenes: [
         {
           ...revised.manifest.scenes[0]!,
-          referenceAssetIds: uploadedIds.slice(0, 3),
+          referenceAssetIds: uploadedIds.slice(0, 5),
           startImagePath: "assets/scene-1/start.png",
         },
       ],
@@ -336,8 +366,14 @@ test("Desk ingredients payload caps start + 3 refs and excess custom/revised ref
         },
       },
     };
-    const deskWithStartAnd3 = buildCreateJobPayload(manifestWithStart, manifestWithStart.scenes[0]!, "video", caps);
-    assert.deepEqual(deskWithStartAnd3.reference_asset_ids, ["start-verified-id", uploadedIds[0]!, uploadedIds[1]!]);
+    const deskWithStartAnd4 = buildCreateJobPayload(manifestWithStart, manifestWithStart.scenes[0]!, "video", caps);
+    assert.deepEqual(deskWithStartAnd4.reference_asset_ids, ["start-verified-id", ...uploadedIds.slice(0, 4)]);
+    const deskWithStartCap3 = buildCreateJobPayload(manifestWithStart, manifestWithStart.scenes[0]!, "video", caps3);
+    assert.deepEqual(deskWithStartCap3.reference_asset_ids, ["start-verified-id", uploadedIds[0]!, uploadedIds[1]!]);
+    assert.throws(
+      () => buildCreateJobPayload(manifestWithStart, manifestWithStart.scenes[0]!, "video", caps0),
+      /do not allow frame references/,
+    );
   } finally {
     await rm(ws, { recursive: true, force: true });
   }

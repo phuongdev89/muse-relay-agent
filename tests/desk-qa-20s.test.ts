@@ -526,7 +526,7 @@ test("buildCreateJobPayload selects frames (max 2, no character sheet) vs ingred
   assert.equal(framesPayload.video_mode, "frames");
   assert.deepEqual(framesPayload.reference_asset_ids, ["start-id", "end-id"]);
 
-  // 2. Ingredients: Desk payload boundary caps at 3 refs while non-desk provider keeps cap 5
+  // 2. Ingredients: Desk payload respects gateway max_reference_assets up to 5
   const ingPayload = buildCreateJobPayload(
     { ...baseManifest, brief: { ...baseManifest.brief, studioType: "ingredients" } },
     {
@@ -545,7 +545,7 @@ test("buildCreateJobPayload selects frames (max 2, no character sheet) vs ingred
     { video: { max_reference_assets: 6 } } as unknown as Parameters<typeof buildCreateJobPayload>[3],
   );
   assert.equal(ingPayload.video_mode, "ingredients");
-  assert.deepEqual(ingPayload.reference_asset_ids, ["r1", "r2", "r3"]);
+  assert.deepEqual(ingPayload.reference_asset_ids, ["r1", "r2", "r3", "r4", "r5"]);
 
   const nonDeskIngPayload = buildCreateJobPayload(
     {
@@ -860,7 +860,7 @@ test("Ingredients selects ordered 4/10 refs from any scene node, and Start-End b
     updatedAt: new Date().toISOString(),
   };
 
-  // 1. Desk Ingredients caps ordered 4/10 refs at 3, while non-desk provider preserves 4/5
+  // 1. Desk Ingredients preserves ordered 4/10 refs up to 5 when gateway allows 6
   const replacedFour = [selectedFour[0]!, "other-scene-node-id", selectedFour[2]!, selectedFour[3]!];
   const ingPayload = buildCreateJobPayload(
     manifest,
@@ -880,7 +880,7 @@ test("Ingredients selects ordered 4/10 refs from any scene node, and Start-End b
     { video: { max_reference_assets: 6 } } as unknown as Parameters<typeof buildCreateJobPayload>[3],
   );
   assert.equal(ingPayload.video_mode, "ingredients");
-  assert.deepEqual(ingPayload.reference_asset_ids, replacedFour.slice(0, 3));
+  assert.deepEqual(ingPayload.reference_asset_ids, replacedFour);
 
   const providerIngPayload = buildCreateJobPayload(
     { ...manifest, orchestrator: "cinema_manager" as const },

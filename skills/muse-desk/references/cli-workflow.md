@@ -44,7 +44,7 @@ Validation & script authoring rules:
 - Every `scene.duration_seconds` must exist in `capabilities.video.supported_durations_seconds`.
 - `role` must be one of `"hook"`, `"setup"`, `"body"`, `"reward"`.
 - **Default `ingredients` reference discipline (current video service):** provide **1 opening image** per scene + **at most 2 same-character angle references** when needed for identity lock. **Never** put an end-target image into `reference_asset_ids`, and describe the target end state thoroughly in `video_prompt`. For any scene that strictly requires exact end-frame matching, set `"requires_external_first_last_frame": true` and `"external_service_note"` so the owner knows to run that scene on an external first/last-frame service.
-- If `reference_asset_ids` is omitted on a scene, `desk plan` attaches uploaded `refs/*` asset IDs (up to `3` in `ingredients` mode, or `capabilities.video.max_reference_assets` otherwise).
+- If `reference_asset_ids` is omitted on a scene, `desk plan` attaches uploaded `refs/*` asset IDs (up to `Math.min(5, capabilities.video.max_reference_assets)` in `ingredients` mode, or `capabilities.video.max_reference_assets` otherwise).
 - `assets[].uses_character_ref` (`usesCharacterRef` on Canvas/API): asset nodes (`asset_k`) inherit the `root` character reference **only** when `uses_character_ref` (`usesCharacterRef`) is `true`. Set `uses_character_ref: false` for standalone products, props, or backgrounds unless the character must appear in that asset. Direct `character_* -> asset_k` Canvas edges always apply regardless of `uses_character_ref`.
 
 ### Canvas Multi-Character Nodes, Scoped Deduplication & Frames Limits

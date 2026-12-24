@@ -121,8 +121,7 @@ export async function runAttachAssetCommand(argv: string[]): Promise<Record<stri
         "Cannot attach a reference image to --node video in start_end_frames mode (video uses start and end keyframes only). Use --node start or --node end.",
       );
     }
-    const ingredientsCap = manifest.orchestrator === "desk" ? 3 : 5;
-    effectiveVideoMaxRefs = Math.min(capabilities.video.max_reference_assets, ingredientsCap);
+    effectiveVideoMaxRefs = Math.max(0, Math.min(capabilities.video.max_reference_assets, 5));
     const alreadyInSceneRefs = Object.values(manifest.assets).some(
       (a) =>
         a.verified &&
