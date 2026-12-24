@@ -232,14 +232,20 @@ export async function planProject(
     throw new Error("Relay capabilities indicate video generation is disabled");
   }
 
-  const remoteAssetsCache = await listAllAssets(client, manifest.projectId!);
+  let remoteAssetsCache: GatewayAsset[] | undefined;
+  const getRemoteAssetsCache = async (): Promise<GatewayAsset[]> => {
+    if (!remoteAssetsCache) {
+      remoteAssetsCache = await listAllAssets(client, manifest.projectId!);
+    }
+    return remoteAssetsCache;
+  };
   const uploadedBySha = new Map<string, GatewayAsset>();
   const uploadedReferenceAssetIds = await syncReferenceAssets(
     workspaceDir,
     client,
     manifest,
     capabilities,
-    remoteAssetsCache,
+    getRemoteAssetsCache,
     uploadedBySha,
   );
   manifest = await readManifest(workspaceDir);
@@ -270,7 +276,7 @@ export async function planProject(
         workspaceDir,
         client,
         projectId: manifest.projectId!,
-        remoteAssetsCache,
+        getRemoteAssetsCache,
         uploadedBySha,
       },
     );
@@ -391,6 +397,7 @@ export async function planProject(
       const ref = nodeType === "start" ? remoteScene.start_frame : remoteScene.end_frame;
       const assetId = ref?.asset_id?.trim();
       if (!assetId) continue;
+      const cachedRemoteAssets = remoteAssetsCache ?? (await getRemoteAssetsCache());
       const { relativePath } = await materializeVerifiedNodeAsset({
         workspaceDir,
         client,
@@ -400,7 +407,7 @@ export async function planProject(
         nodeType,
         jobId: ref?.selected_job_id ?? null,
         sourceFilePath: localNodeSources.get(`${remoteScene.id}:${nodeType}`),
-        remoteAsset: remoteAssetsCache.find((a) => a.id === assetId),
+        remoteAsset: cachedRemoteAssets.find((a) => a.id === assetId),
       });
       nodeMaterializations.set(`${remoteScene.id}:${nodeType}`, { path: relativePath, assetId });
     }
@@ -735,14 +742,16 @@ async function syncReferenceAssets(
   client: DeskGatewayClient,
   manifest: ProjectManifest,
   _capabilities: GatewayCapabilities,
-  remoteAssetsCache?: GatewayAsset[],
+  getRemoteAssetsCache?: () => Promise<GatewayAsset[]>,
   uploadedBySha?: Map<string, GatewayAsset>,
 ): Promise<string[]> {
   const projectId = manifest.projectId!;
   const refPaths = await discoverReferenceFiles(workspaceDir, manifest);
   if (refPaths.length === 0) return [];
 
-  const remoteAssets = remoteAssetsCache ?? (await listAllAssets(client, projectId));
+  const remoteAssets = getRemoteAssetsCache
+    ? await getRemoteAssetsCache()
+    : await listAllAssets(client, projectId);
   const shaCache = uploadedBySha ?? new Map<string, GatewayAsset>();
   const assetIds: string[] = [];
 
@@ -1060,7 +1069,7 @@ async function loadCustomScenesFile(
     workspaceDir: string;
     client: DeskGatewayClient;
     projectId: string;
-    remoteAssetsCache: GatewayAsset[];
+    getRemoteAssetsCache: () => Promise<GatewayAsset[]>;
     uploadedBySha: Map<string, GatewayAsset>;
   },
 ): Promise<{
@@ -1172,6 +1181,7 @@ async function loadCustomScenesFile(
           throw new CliError("invalid_arguments", `Scene '${sceneId}' ${fileKey} must be a non-empty path.`);
         }
         const resolvedFile = path.isAbsolute(rawFile) ? rawFile : path.resolve(scenesDir, rawFile);
+        const remoteAssetsCache = await context.getRemoteAssetsCache();
         const uploaded = await uploadDeduplicatedProjectImage({
           workspaceDir: context.workspaceDir,
           client: context.client,
@@ -1179,7 +1189,7 @@ async function loadCustomScenesFile(
           filePath: resolvedFile,
           kind: "image",
           sourceLabel: rawFile,
-          remoteAssetsCache: context.remoteAssetsCache,
+          remoteAssetsCache,
           uploadedBySha: context.uploadedBySha,
         });
         localNodeSources.set(`${sceneId}:${nodeType}`, resolvedFile);

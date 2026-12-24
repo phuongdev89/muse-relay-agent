@@ -430,11 +430,14 @@ export async function dispatchAndPollSceneJobs(
           nodeType === "video" &&
           manifest.brief.studioType === "ingredients"
         ) {
-          const startAssetId = scene.startImagePath
-            ? Object.values(manifest.assets).find(
-                (a) => a.sceneId === scene.id && a.relativePath === scene.startImagePath && a.verified,
-              )?.assetId
-            : undefined;
+          const startAssetId =
+            scene.startAssetId && manifest.assets[scene.startAssetId]?.verified
+              ? scene.startAssetId
+              : scene.startImagePath
+                ? Object.values(manifest.assets).find(
+                    (a) => a.sceneId === scene.id && a.relativePath === scene.startImagePath && a.verified,
+                  )?.assetId
+                : undefined;
           const sceneKeyframes = findSceneKeyframeAssetIds(manifest, scene.id);
           const effectiveIngredientsMax = Math.max(
             0,
